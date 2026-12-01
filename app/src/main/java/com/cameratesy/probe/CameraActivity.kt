@@ -3,12 +3,22 @@ package com.cameratesy.probe
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageFormat
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RenderEffect
+import android.graphics.Shader
+import android.graphics.SurfaceTexture
 import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.*
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
@@ -19,14 +29,18 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Size
+import android.view.GestureDetector
 import android.view.Gravity
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -34,7 +48,7 @@ import java.io.File
 import java.util.concurrent.Executor
 import kotlin.math.abs
 
-/** Capture screen: back camera preview, 0.6x/1x/3x lenses, shutter, gallery import. */
+/** Capture screen: preview over a live blurred backdrop, tap to focus, pinch / 0.6x·1x·3x zoom, gallery import. */
 class CameraActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
@@ -42,112 +56,137 @@ class CameraActivity : Activity() {
     private val camH = Handler(camThread.looper)
     private val exec = Executor { camH.post(it) }
     private lateinit var mgr: CameraManager
-    private lateinit var surface: SurfaceView
-    private lateinit var status: TextView
+    private lateinit var chars: CameraCharacteristics
+    private lateinit var preview: TextureView
+    private lateinit var backdrop: ImageView
+    private lateinit var reticle: Reticle
     private val zoomButtons = mutableListOf<TextView>()
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
-    private var zoom = 1f
+    private var previewSurface: Surface? = null
+    @Volatile private var zoom = 1f
+    private var zoomRange = 0.6f..10f
     private var baseEq = 23f
     private var sensorOrientation = 90
-    private var surfaceReady = false
+    private var afRegions: Array<MeteringRectangle>? = null
+    private var focusNorm = floatArrayOf(0.5f, 0.5f)    // where the user focused, in upright photo coordinates
     private val camId = "0"
     private val dp by lazy { resources.displayMetrics.density }
+    private val accent = Color.rgb(255, 110, 60)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
-        val c = mgr.getCameraCharacteristics(camId)
-        baseEq = CameraProbe.equiv35(c).takeIf { it > 0 } ?: 23f
-        sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-        buildUi(c)
-        DepthEngine.warmUp(this)       // start NPU compile/cache load in the background right away
-        pollStatus()
+        chars = mgr.getCameraCharacteristics(camId)
+        baseEq = CameraProbe.equiv35(chars).takeIf { it > 0 } ?: 23f
+        sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zoomRange = it.lower..minOf(it.upper, 10f) }
+        buildUi()
+        DepthEngine.warmUp(this)   // NPU compile / cache load starts now, in the background
     }
 
-    private fun pill(text: String, onClick: () -> Unit) = TextView(this).apply {
-        this.text = text; setTextColor(Color.WHITE); textSize = 14f; gravity = Gravity.CENTER
-        setPadding((14 * dp).toInt(), (8 * dp).toInt(), (14 * dp).toInt(), (8 * dp).toInt())
-        background = GradientDrawable().apply { cornerRadius = 40 * dp; setColor(Color.argb(150, 30, 30, 34)) }
+    private fun pill(text: String, size: Float = 12.5f, onClick: () -> Unit) = TextView(this).apply {
+        this.text = text; setTextColor(Color.WHITE); textSize = size; gravity = Gravity.CENTER
+        setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+        background = GradientDrawable().apply { cornerRadius = 40 * dp; setColor(Color.argb(110, 0, 0, 0)) }
         setOnClickListener { onClick() }
     }
 
-    private fun buildUi(c: CameraCharacteristics) {
+    @SuppressLint("ClickableViewAccessibility")
+    private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        surface = SurfaceView(this)
-        // 3:4 portrait preview box, centred.
-        val w = resources.displayMetrics.widthPixels
-        root.addView(surface, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (90 * dp).toInt() })
-        surface.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(hd: SurfaceHolder) { hd.setFixedSize(1440, 1080); }
-            override fun surfaceChanged(hd: SurfaceHolder, f: Int, ww: Int, hh: Int) { if (!surfaceReady) { surfaceReady = true; openCamera() } }
-            override fun surfaceDestroyed(hd: SurfaceHolder) { surfaceReady = false; closeCamera() }
-        })
-
-        status = TextView(this).apply {
-            setTextColor(Color.rgb(200, 200, 205)); textSize = 12f; typeface = android.graphics.Typeface.MONOSPACE
-            setPadding((16 * dp).toInt(), (44 * dp).toInt(), (16 * dp).toInt(), 0)
+        backdrop = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(90f, 90f, Shader.TileMode.CLAMP))
+            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.55f, 0.55f, 0.55f, 1f) })
         }
-        root.addView(status, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
+        root.addView(backdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val w = resources.displayMetrics.widthPixels
+        val box = FrameLayout(this)
+        preview = TextureView(this)
+        box.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        reticle = Reticle(this)
+        box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (64 * dp).toInt() })
+        preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { st.setDefaultBufferSize(1440, 1080); openCamera() }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { closeCamera(); return true }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+
+        // gestures on the preview: tap = focus here, double tap = back to auto focus, pinch = zoom
+        val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                setZoom((zoom * d.scaleFactor).coerceIn(zoomRange.start, zoomRange.endInclusive)); return true
+            }
+        })
+        val taps = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapUp(e: MotionEvent): Boolean { focusAt(e.x / preview.width, e.y / preview.height); return true }
+            override fun onDoubleTap(e: MotionEvent): Boolean { resetFocus(); return true }
+        })
+        box.setOnTouchListener { _, e -> scale.onTouchEvent(e); if (!scale.isInProgress) taps.onTouchEvent(e); true }
 
         val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
         val zooms = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
-        val range = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        val options = listOf(0.6f, 1f, 3f).filter { range == null || (it >= range.lower - 0.01f && it <= range.upper) }
-        for (z in options) {
-            val b = pill(if (z < 1f) ".6x" else "${z.toInt()}x") { setZoom(z) }
+        for (z in listOf(0.6f, 1f, 3f).filter { it >= zoomRange.start - 0.01f && it <= zoomRange.endInclusive }) {
+            val b = pill(if (z < 1f) ".6x" else "${z.toInt()}x", 12f) { setZoom(z) }
             b.tag = z; zoomButtons += b
-            zooms.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { setMargins((6 * dp).toInt(), 0, (6 * dp).toInt(), 0) })
+            zooms.addView(b, LinearLayout.LayoutParams((44 * dp).toInt(), (30 * dp).toInt()).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
         }
         bottom.addView(zooms)
-
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val gallery = pill("Gallery") { pickFromGallery() }
+        val gallery = pill("Gallery", 13f) { pickFromGallery() }
         val shutter = View(this).apply {
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((5 * dp).toInt(), Color.rgb(90, 90, 95)) }
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((4 * dp).toInt(), Color.argb(160, 255, 255, 255)) }
             setOnClickListener { takePicture() }
         }
-        val probe = pill("Probe") { startActivity(Intent(this, ProbeActivity::class.java)) }
-        row.addView(gallery, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((20 * dp).toInt(), 0, (20 * dp).toInt(), 0) })
-        row.addView(shutter, LinearLayout.LayoutParams((76 * dp).toInt(), (76 * dp).toInt()))
-        row.addView(probe, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((20 * dp).toInt(), 0, (20 * dp).toInt(), 0) })
-        bottom.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (18 * dp).toInt() })
-        root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (40 * dp).toInt() })
+        val probe = pill("Probe", 13f) { startActivity(Intent(this, ProbeActivity::class.java)) }
+        row.addView(gallery, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
+        row.addView(shutter, LinearLayout.LayoutParams((64 * dp).toInt(), (64 * dp).toInt()))
+        row.addView(probe, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((28 * dp).toInt(), 0, (36 * dp).toInt(), 0) })
+        bottom.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (14 * dp).toInt() })
+        root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (34 * dp).toInt() })
         setContentView(root)
         highlightZoom()
+        refreshBackdrop()
+    }
+
+    /** Live blurred backdrop sampled from the preview (tiny bitmap; the blur hides the low resolution). */
+    private fun refreshBackdrop() {
+        if (isFinishing) return
+        if (preview.isAvailable) preview.getBitmap(48, 64)?.let { backdrop.setImageBitmap(it) }
+        ui.postDelayed({ refreshBackdrop() }, 300)
     }
 
     private fun highlightZoom() = zoomButtons.forEach { b ->
-        val on = abs((b.tag as Float) - zoom) < 0.01f
-        (b.background as GradientDrawable).setColor(if (on) Color.argb(230, 255, 110, 60) else Color.argb(150, 30, 30, 34))
-    }
-
-    private fun pollStatus() {
-        val eq = baseEq * zoom
-        status.text = "${DepthEngine.status}\nLens ${"%.0f".format(eq)}mm eq · JPEG 4:3"
-        ui.postDelayed({ if (!isFinishing) pollStatus() }, 500)
+        val on = abs((b.tag as Float) - zoom) < 0.05f
+        (b.background as GradientDrawable).setColor(if (on) accent else Color.argb(110, 0, 0, 0))
+        b.text = if (on && abs(zoom - (b.tag as Float)) > 0.01f) String.format("%.1fx", zoom)
+                 else if ((b.tag as Float) < 1f) ".6x" else "${(b.tag as Float).toInt()}x"
     }
 
     override fun onResume() {
         super.onResume()
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
-        else if (surfaceReady && device == null) openCamera()
+        else if (preview.isAvailable && device == null) openCamera()
     }
 
     override fun onPause() { closeCamera(); super.onPause() }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
-        if (g.firstOrNull() == PackageManager.PERMISSION_GRANTED) { if (surfaceReady) openCamera() }
+        if (g.firstOrNull() == PackageManager.PERMISSION_GRANTED) { if (preview.isAvailable) openCamera() }
         else Toast.makeText(this, "Camera permission needed (Gallery still works)", Toast.LENGTH_LONG).show()
     }
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
         if (device != null || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
-        val map = mgr.getCameraCharacteristics(camId).get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         val jpegSize = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 }
             .maxByOrNull { it.width.toLong() * it.height } ?: Size(4000, 3000)
         jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
@@ -160,7 +199,10 @@ class CameraActivity : Activity() {
 
     private fun startSession() {
         val d = device ?: return
-        val outs = listOf(OutputConfiguration(surface.holder.surface), OutputConfiguration(jpegReader!!.surface))
+        val st = preview.surfaceTexture ?: return
+        st.setDefaultBufferSize(1440, 1080)
+        val surf = Surface(st).also { previewSurface = it }
+        val outs = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec,
             object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
@@ -169,35 +211,77 @@ class CameraActivity : Activity() {
     }
 
     private fun CaptureRequest.Builder.common() = apply {
-        set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+        val regions = afRegions
+        if (regions != null) {
+            set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_REGIONS, regions)
+            set(CaptureRequest.CONTROL_AE_REGIONS, regions)
+        } else set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
     }
 
+    private fun previewRequest() = device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+        addTarget(previewSurface!!); common()
+    }
+
     private fun repeat() {
-        val d = device ?: return; val s = session ?: return
-        try {
-            s.setRepeatingRequest(d.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(surface.holder.surface); common()
-            }.build(), null, camH)
-        } catch (t: Throwable) { toast("Preview: ${t.message}") }
+        val s = session ?: return
+        if (device == null || previewSurface == null) return
+        try { s.setRepeatingRequest(previewRequest().build(), null, camH) } catch (t: Throwable) { toast("Preview: ${t.message}") }
     }
 
     private fun setZoom(z: Float) { zoom = z; highlightZoom(); camH.post { repeat() } }
 
+    /** Tap-to-focus: (nx, ny) in the upright preview; converted to the (zoom-adjusted) active-array coordinates. */
+    private fun focusAt(nx: Float, ny: Float) {
+        focusNorm = floatArrayOf(nx, ny)
+        reticle.show(nx, ny)
+        val act = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val (sx, sy) = when (sensorOrientation) {
+            90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny
+        }
+        val half = 0.07f
+        val r = Rect(((sx - half).coerceIn(0f, 1f) * act.width()).toInt(), ((sy - half).coerceIn(0f, 1f) * act.height()).toInt(),
+            ((sx + half).coerceIn(0f, 1f) * act.width()).toInt(), ((sy + half).coerceIn(0f, 1f) * act.height()).toInt())
+        val canAf = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0) > 0
+        if (!canAf) return
+        afRegions = arrayOf(MeteringRectangle(r, MeteringRectangle.METERING_WEIGHT_MAX - 1))
+        camH.post {
+            val s = session ?: return@post
+            try {
+                s.stopRepeating()
+                s.capture(previewRequest().apply { set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL) }.build(), null, camH)
+                s.capture(previewRequest().apply { set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START) }.build(), null, camH)
+                repeat()
+            } catch (t: Throwable) { toast("Focus: ${t.message}") }
+        }
+    }
+
+    private fun resetFocus() {
+        afRegions = null; focusNorm = floatArrayOf(0.5f, 0.5f); reticle.hide()
+        camH.post {
+            try {
+                session?.capture(previewRequest().apply { set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL) }.build(), null, camH)
+            } catch (_: Throwable) {}
+            repeat()
+        }
+    }
+
     private fun takePicture() {
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
         val eq = baseEq * zoom
+        val focus = focusNorm.copyOf()
         r.setOnImageAvailableListener({ rd ->
             rd.acquireNextImage()?.use { img ->
                 val b = img.planes[0].buffer; val bytes = ByteArray(b.remaining()).also { b.get(it) }
                 val f = File(cacheDir, "capture.jpg").apply { writeBytes(bytes) }
-                ui.post { openEditor(Uri.fromFile(f), eq) }
+                ui.post { openEditor(Uri.fromFile(f), eq, focus) }
             }
         }, camH)
         s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
             addTarget(r.surface); common()
             set(CaptureRequest.JPEG_QUALITY, 97.toByte())
-            set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)   // phone held upright
+            set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
         }.build(), null, camH)
     }
 
@@ -208,20 +292,36 @@ class CameraActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let { openEditor(it, 0f) }
+        if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let { openEditor(it, 0f, null) }
     }
 
-    private fun openEditor(uri: Uri, eq: Float) {
+    private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?) {
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq)
+            .apply { if (focus != null) putExtra("focus", focus) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
     private fun closeCamera() {
         try { session?.close() } catch (_: Throwable) {}
         session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null
+        previewSurface?.release(); previewSurface = null
     }
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
     override fun onDestroy() { camThread.quitSafely(); super.onDestroy() }
+
+    /** Focus square that appears where you tap and fades out. */
+    private class Reticle(ctx: Context) : View(ctx) {
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 110, 60); style = Paint.Style.STROKE; strokeWidth = 1.6f * ctx.resources.displayMetrics.density }
+        private var x = -1f; private var y = -1f
+        private val s = 30 * ctx.resources.displayMetrics.density
+        fun show(nx: Float, ny: Float) { x = nx; y = ny; alpha = 1f; invalidate(); animate().cancel(); animate().alpha(0.35f).setStartDelay(1200).setDuration(600).start() }
+        fun hide() { x = -1f; invalidate() }
+        override fun onDraw(c: Canvas) {
+            if (x < 0) return
+            val cx = x * width; val cy = y * height
+            c.drawRect(cx - s, cy - s, cx + s, cy + s, p)
+        }
+    }
 }

@@ -7,6 +7,10 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -19,7 +23,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.ScaleGestureDetector
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -29,6 +35,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
@@ -62,7 +69,10 @@ class EditorActivity : Activity() {
     private lateinit var subtitle: TextView
     private lateinit var image: ImageView
     private lateinit var overlay: Overlay
-    private lateinit var pillText: TextView
+    private lateinit var backdrop: ImageView
+    private lateinit var spinner: ProgressBar
+    private val zoomM = Matrix()          // user pinch-zoom/pan on top of the fit-to-view matrix
+    private var zoomScale = 1f
     private lateinit var tabRow: LinearLayout
     private lateinit var panel: FrameLayout
     private var currentTab = "PRESET"
@@ -75,7 +85,7 @@ class EditorActivity : Activity() {
         buildUi()
         val uri = intent.data ?: run { finish(); return }
         phoneEq = intent.getFloatExtra("phoneEq", 0f)
-        setPill("Loading photo…")
+        intent.getFloatArrayExtra("focus")?.let { if (it.size == 2) focusUv = it }
         work.execute { load(uri) }
     }
 
@@ -89,21 +99,15 @@ class EditorActivity : Activity() {
             val s = 1440f / max(bmp.width, bmp.height)
             val pv = if (s < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true) else bmp
             preview = pv
-            ui.post { image.setImageBitmap(pv) }
-            setPill("${DepthEngine.status}")
-            val waitStart = System.currentTimeMillis()
-            while (!DepthEngine.warmUp(this).isDone) {
-                setPill("${DepthEngine.status} ${(System.currentTimeMillis() - waitStart) / 1000}s"); Thread.sleep(250)
-            }
-            setPill("Estimating depth…")
+            ui.post { image.setImageBitmap(pv); applyMatrix(); setBackdrop(pv) }
+            DepthEngine.warmUp(this).get()
             val d = DepthEngine.estimate(this, pv, phoneEq)
             depth = d
             renderer = GlRenderer(this).also { it.setImage(pv); it.setDepth(d, pv) }
             params.focusD = d.metersAt(focusUv[0], focusUv[1])
-            ui.post { selectLens(lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]) }
+            ui.post { spinner.visibility = View.GONE; overlay.invalidate(); selectLens(lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]) }
         } catch (t: Throwable) {
-            setPill("Error: ${t.message}")
-            ui.post { Toast.makeText(this, "Failed: ${t.message}", Toast.LENGTH_LONG).show() }
+            ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Failed: ${t.message}", Toast.LENGTH_LONG).show() }
         }
     }
 
@@ -181,7 +185,7 @@ class EditorActivity : Activity() {
 
     private fun save() {
         val r = renderer ?: return; val l = lens ?: return; val f = full ?: return; val pv = preview ?: return
-        setPill("Rendering full resolution ${f.width}×${f.height}…")
+        spinner.visibility = View.VISIBLE
         work.execute {
             try {
                 r.setImage(f)
@@ -194,10 +198,9 @@ class EditorActivity : Activity() {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraTesy")
                 })!!
                 contentResolver.openOutputStream(uri)!!.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                setPill("Saved ${out.width}×${out.height} in ${(System.currentTimeMillis() - t0) / 1000.0}s → Pictures/CameraTesy")
-                ui.post { Toast.makeText(this, "Saved to Pictures/CameraTesy", Toast.LENGTH_SHORT).show() }
+                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved to Pictures/CameraTesy", Toast.LENGTH_SHORT).show() }
             } catch (t: Throwable) {
-                setPill("Save failed: ${t.message}")
+                ui.post { spinner.visibility = View.GONE }; setPill("Save failed: ${t.message}")
                 try { r.trim(); r.setImage(pv) } catch (_: Throwable) {}
             }
         }
@@ -205,11 +208,13 @@ class EditorActivity : Activity() {
 
     // ------------------------------------------------------------------ UI
 
-    private fun setPill(s: String) = ui.post { pillText.text = s }
+    /** Errors only; no on-screen log. */
+    private fun setPill(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
-    private fun updatePill() {
-        val d = depth ?: return
-        pillText.text = String.format(Locale.US, "● %s %d ms · %.2f m · %d ms", d.backend, d.ms, params.focusD, lastRenderMs)
+    private fun updatePill() {}
+
+    private fun setBackdrop(pv: Bitmap) {
+        backdrop.setImageBitmap(Bitmap.createScaledBitmap(pv, 48, max(1, 48 * pv.height / pv.width), true))
     }
 
     private fun updateTitle() {
@@ -229,53 +234,59 @@ class EditorActivity : Activity() {
     }
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(10, 10, 12)) }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        // context-aware backdrop: the photo itself, heavily blurred and dimmed, fills every empty area
+        backdrop = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setRenderEffect(RenderEffect.createBlurEffect(90f, 90f, Shader.TileMode.CLAMP))
+            colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.5f, 0.5f, 0.5f, 1f) })
+        }
+        root.addView(backdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(col, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         // top bar
-        val bar = FrameLayout(this).apply { setPadding((14 * dp).toInt(), (40 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt()) }
-        val back = text("‹", 30f, Color.WHITE).apply {
-            gravity = Gravity.CENTER; background = roundBg(Color.rgb(28, 28, 31), 30f); setOnClickListener { finish() }
+        val bar = FrameLayout(this).apply { setPadding((12 * dp).toInt(), (34 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt()) }
+        val back = text("‹", 20f, Color.WHITE).apply {
+            gravity = Gravity.CENTER; background = roundBg(Color.argb(90, 0, 0, 0), 20f); setOnClickListener { finish() }
         }
-        bar.addView(back, FrameLayout.LayoutParams((52 * dp).toInt(), (52 * dp).toInt(), Gravity.START or Gravity.CENTER_VERTICAL))
+        bar.addView(back, FrameLayout.LayoutParams((36 * dp).toInt(), (36 * dp).toInt(), Gravity.START or Gravity.CENTER_VERTICAL))
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
-        title = text("", 17f, Color.WHITE, true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
-        subtitle = text("", 10.5f, Color.rgb(150, 150, 155)).apply { typeface = Typeface.MONOSPACE; letterSpacing = 0.12f }
+        title = text("", 13f, Color.WHITE, true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
+        subtitle = text("", 8.5f, Color.argb(170, 255, 255, 255)).apply { typeface = Typeface.MONOSPACE; letterSpacing = 0.12f }
         titles.addView(title); titles.addView(subtitle)
         bar.addView(titles, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
-        val saveBtn = text("Save", 16f, accent, true).apply {
-            gravity = Gravity.CENTER; background = roundBg(Color.rgb(28, 28, 31), 30f); setOnClickListener { save() }
+        val saveBtn = text("Save", 13f, accent, true).apply {
+            gravity = Gravity.CENTER; background = roundBg(Color.argb(90, 0, 0, 0), 20f); setOnClickListener { save() }
         }
-        bar.addView(saveBtn, FrameLayout.LayoutParams((72 * dp).toInt(), (52 * dp).toInt(), Gravity.END or Gravity.CENTER_VERTICAL))
-        root.addView(bar)
+        bar.addView(saveBtn, FrameLayout.LayoutParams((58 * dp).toInt(), (36 * dp).toInt(), Gravity.END or Gravity.CENTER_VERTICAL))
+        col.addView(bar)
 
-        // image
+        // image (pinch to zoom, two fingers to pan, double tap to reset, tap/drag to focus, hold to compare)
         val box = FrameLayout(this)
-        image = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
+        image = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX }
+        image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMatrix() }
         box.addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         overlay = Overlay(this)
         box.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        pillText = text("", 12f, Color.WHITE).apply {
-            typeface = Typeface.MONOSPACE; background = roundBg(Color.argb(190, 18, 18, 20), 8f, 1, Color.rgb(60, 60, 64))
-            setPadding((10 * dp).toInt(), (5 * dp).toInt(), (10 * dp).toInt(), (5 * dp).toInt())
-        }
-        box.addView(pillText, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
-            setMargins((12 * dp).toInt(), (8 * dp).toInt(), 0, 0) })
-        root.addView(box, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        spinner = ProgressBar(this).apply { isIndeterminate = true }
+        box.addView(spinner, FrameLayout.LayoutParams((26 * dp).toInt(), (26 * dp).toInt(), Gravity.CENTER))
+        col.addView(box, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((10 * dp).toInt(), (14 * dp).toInt(), (10 * dp).toInt(), (6 * dp).toInt()) }
+        tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
         for (t in listOf("PRESET", "BLUR", "CHROMA", "SWIRL", "SHAPE", "LIGHT")) {
-            tabRow.addView(text(t, 15f, Color.rgb(170, 170, 175), true).apply {
-                tag = t; setPadding((16 * dp).toInt(), (8 * dp).toInt(), (16 * dp).toInt(), (8 * dp).toInt())
+            tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
+                tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
             })
         }
         tabScroll.addView(tabRow)
-        root.addView(tabScroll)
+        col.addView(tabScroll)
 
-        panel = FrameLayout(this).apply { setPadding(0, (6 * dp).toInt(), 0, (28 * dp).toInt()) }
-        root.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (210 * dp).toInt()))
+        panel = FrameLayout(this).apply { setPadding(0, (4 * dp).toInt(), 0, (14 * dp).toInt()) }
+        col.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (132 * dp).toInt()))
         setContentView(root)
         selectTab("PRESET")
     }
@@ -285,8 +296,8 @@ class EditorActivity : Activity() {
         for (i in 0 until tabRow.childCount) {
             val v = tabRow.getChildAt(i) as TextView
             val on = v.tag == t
-            v.setTextColor(if (on) Color.WHITE else Color.rgb(160, 160, 165))
-            v.background = if (on) roundBg(Color.rgb(36, 36, 40), 20f, 1, Color.rgb(70, 70, 75)) else null
+            v.setTextColor(if (on) Color.WHITE else Color.argb(160, 255, 255, 255))
+            v.background = if (on) roundBg(Color.argb(70, 255, 255, 255), 14f) else null
         }
         panel.removeAllViews()
         if (t == "PRESET") panel.addView(lensStrip()) else panel.addView(controlPanel(t))
@@ -314,19 +325,19 @@ class EditorActivity : Activity() {
             val on = l.id == lens?.id
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt())
-                background = if (on) roundBg(Color.rgb(38, 38, 41), 16f) else null
+                setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
+                background = if (on) roundBg(Color.argb(70, 255, 255, 255), 14f) else null
                 setOnClickListener { selectLens(l) }
             }
             item.addView(ImageView(this).apply {
                 setImageBitmap(lensBitmap(l.id)); scaleType = ImageView.ScaleType.FIT_CENTER
-            }, LinearLayout.LayoutParams((96 * dp).toInt(), (96 * dp).toInt()))
-            item.addView(text(l.label, 14.5f, Color.WHITE, true).apply {
-                gravity = Gravity.CENTER; maxLines = 1; setPadding(0, (10 * dp).toInt(), 0, (2 * dp).toInt())
+            }, LinearLayout.LayoutParams((56 * dp).toInt(), (56 * dp).toInt()))
+            item.addView(text(l.label, 11f, Color.WHITE, true).apply {
+                gravity = Gravity.CENTER; maxLines = 1; setPadding(0, (6 * dp).toInt(), 0, (1 * dp).toInt())
             })
-            item.addView(text(if (l.isNative) "phone" else "${l.focal.toInt()}mm", 13.5f, Color.rgb(160, 160, 165)).apply { gravity = Gravity.CENTER })
-            item.addView(text(if (l.isNative) "no effect" else "f/${fmtF(l.maxF)}", 13.5f, Color.rgb(160, 160, 165)).apply { gravity = Gravity.CENTER })
-            row.addView(item, LinearLayout.LayoutParams((124 * dp).toInt(), WRAP_CONTENT).apply { setMargins((2 * dp).toInt(), 0, (2 * dp).toInt(), 0) })
+            item.addView(text(if (l.isNative) "phone" else "${l.focal.toInt()}mm", 10f, Color.argb(160, 255, 255, 255)).apply { gravity = Gravity.CENTER })
+            item.addView(text(if (l.isNative) "—" else "f/${fmtF(l.maxF)}", 10f, Color.argb(160, 255, 255, 255)).apply { gravity = Gravity.CENTER })
+            row.addView(item, LinearLayout.LayoutParams((86 * dp).toInt(), WRAP_CONTENT).apply { setMargins((1 * dp).toInt(), 0, (1 * dp).toInt(), 0) })
             if (on) selectedView = item
         }
         sc.addView(row)
@@ -381,17 +392,17 @@ class EditorActivity : Activity() {
         val sel = (subSel[tab] ?: 0).coerceIn(0, ctls.size - 1)
         val c = ctls[sel]
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val valueLabel = text("", 14f, accent, true).apply { typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(0, 0, (22 * dp).toInt(), 0) }
+        val valueLabel = text("", 11f, accent, true).apply { typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(0, 0, (18 * dp).toInt(), 0) }
         col.addView(valueLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         if (c.toggle != null) {
-            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((20 * dp).toInt(), (14 * dp).toInt(), (20 * dp).toInt(), (14 * dp).toInt()) }
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (10 * dp).toInt()) }
             for ((i, lbl) in listOf(c.toggle.first, c.toggle.second).withIndex()) {
                 val on = (i == 0) == params.equiv
-                row.addView(text(lbl, 15f, if (on) Color.WHITE else Color.rgb(160, 160, 165), true).apply {
+                row.addView(text(lbl, 11.5f, if (on) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
                     gravity = Gravity.CENTER
-                    background = roundBg(if (on) Color.rgb(36, 36, 40) else Color.rgb(20, 20, 23), 10f, if (on) 2 else 1, if (on) accent else Color.rgb(48, 48, 52))
+                    background = roundBg(if (on) Color.argb(70, 255, 255, 255) else Color.argb(60, 0, 0, 0), 10f, if (on) 1 else 0, accent)
                     setOnClickListener { params.equiv = i == 0; updateTitle(); requestRender(); selectTab(tab) }
-                }, LinearLayout.LayoutParams(0, (52 * dp).toInt(), 1f).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
+                }, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
             }
             valueLabel.text = if (params.equiv) "same framing as the real lens" else "physical distances, phone FOV"
             col.addView(row)
@@ -410,10 +421,10 @@ class EditorActivity : Activity() {
         ctls.forEachIndexed { i, k ->
             subs.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), 0)
-                addView(text(k.label, 13.5f, if (i == sel) Color.WHITE else Color.rgb(150, 150, 155), i == sel))
+                setPadding((10 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), 0)
+                addView(text(k.label, 10.5f, if (i == sel) Color.WHITE else Color.argb(150, 255, 255, 255), i == sel))
                 addView(View(this@EditorActivity).apply { setBackgroundColor(if (i == sel) accent else Color.TRANSPARENT) },
-                    LinearLayout.LayoutParams((22 * dp).toInt(), (3 * dp).toInt()).apply { topMargin = (6 * dp).toInt() })
+                    LinearLayout.LayoutParams((16 * dp).toInt(), (2 * dp).toInt()).apply { topMargin = (4 * dp).toInt() })
                 setOnClickListener { subSel[tab] = i; selectTab(tab) }
             })
         }
@@ -424,53 +435,92 @@ class EditorActivity : Activity() {
 
     // ------------------------------------------------------------------ overlay: focus reticle, tap, hold-to-compare
 
+    /** Fit-to-view matrix for the current bitmap. */
+    private fun fitMatrix(): Matrix {
+        val d = image.drawable ?: return Matrix()
+        val bw = d.intrinsicWidth.toFloat(); val bh = d.intrinsicHeight.toFloat()
+        if (image.width == 0 || bw <= 0) return Matrix()
+        val sc = min(image.width / bw, image.height / bh)
+        return Matrix().apply { setScale(sc, sc); postTranslate((image.width - bw * sc) / 2, (image.height - bh * sc) / 2) }
+    }
+
+    private fun applyMatrix() {
+        val m = fitMatrix(); m.postConcat(zoomM); image.imageMatrix = m; image.invalidate(); overlay.invalidate()
+    }
+
     private fun imageRect(): RectF? {
         val d = image.drawable ?: return null
-        val bw = d.intrinsicWidth.toFloat(); val bh = d.intrinsicHeight.toFloat()
-        val s = min(image.width / bw, image.height / bh)
-        val w = bw * s; val h = bh * s
-        return RectF((image.width - w) / 2, (image.height - h) / 2, (image.width + w) / 2, (image.height + h) / 2)
+        return RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat()).also { image.imageMatrix.mapRect(it) }
+    }
+
+    /** Keep the zoomed image covering the view (or centred when smaller). */
+    private fun clampZoom() {
+        val m = fitMatrix(); m.postConcat(zoomM)
+        val d = image.drawable ?: return
+        val r = RectF(0f, 0f, d.intrinsicWidth.toFloat(), d.intrinsicHeight.toFloat()).also { m.mapRect(it) }
+        val vw = image.width.toFloat(); val vh = image.height.toFloat()
+        val dx = if (r.width() <= vw) vw / 2 - r.centerX() else if (r.left > 0) -r.left else if (r.right < vw) vw - r.right else 0f
+        val dy = if (r.height() <= vh) vh / 2 - r.centerY() else if (r.top > 0) -r.top else if (r.bottom < vh) vh - r.bottom else 0f
+        zoomM.postTranslate(dx, dy)
     }
 
     private inner class Overlay(ctx: Context) : View(ctx) {
-        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; style = Paint.Style.STROKE; strokeWidth = 2.2f * dp }
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; style = Paint.Style.STROKE; strokeWidth = 1.6f * dp }
         private val dot = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
         private var downAt = 0L
-        private var downX = 0f; private var downY = 0f; private var dragging = false
+        private var downX = 0f; private var downY = 0f; private var dragging = false; private var multi = false
+        private var lastFx = 0f; private var lastFy = 0f
+
+        private val scaleDet = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean { lastFx = d.focusX; lastFy = d.focusY; return true }
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                val nz = (zoomScale * d.scaleFactor).coerceIn(1f, 8f); val f = nz / zoomScale; zoomScale = nz
+                zoomM.postScale(f, f, d.focusX, d.focusY)
+                zoomM.postTranslate(d.focusX - lastFx, d.focusY - lastFy); lastFx = d.focusX; lastFy = d.focusY
+                if (zoomScale <= 1.001f) zoomM.reset() else clampZoom()
+                applyMatrix(); return true
+            }
+        })
+        private val taps = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean { zoomScale = 1f; zoomM.reset(); applyMatrix(); return true }
+        })
 
         override fun onDraw(c: Canvas) {
             val r = imageRect() ?: return
-            if (comparing) return
+            if (comparing || depth == null) return
             val x = r.left + focusUv[0] * r.width(); val y = r.top + focusUv[1] * r.height()
-            val s = 24 * dp
+            val s = 18 * dp
             c.drawRect(x - s, y - s, x + s, y + s, p)
-            c.drawCircle(x, y, 3.2f * dp, dot)
+            c.drawCircle(x, y, 2.4f * dp, dot)
         }
 
         @SuppressLint("ClickableViewAccessibility")
         override fun onTouchEvent(e: MotionEvent): Boolean {
+            scaleDet.onTouchEvent(e); taps.onTouchEvent(e)
+            if (e.pointerCount > 1 || scaleDet.isInProgress) { multi = true; removeCallbacks(holdCheck); return true }
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    multi = false
                     downAt = System.currentTimeMillis(); downX = e.x; downY = e.y; dragging = false
                     postDelayed(holdCheck, 350)
-                    return true
                 }
-                MotionEvent.ACTION_MOVE -> if (!comparing) {
+                MotionEvent.ACTION_MOVE -> if (!comparing && !multi) {
                     if (!dragging && Math.hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()) > 12 * dp) dragging = true
                     if (dragging) setFocus(e.x, e.y)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(holdCheck)
                     if (comparing) { comparing = false; lastFrame?.let { image.setImageBitmap(it) }; invalidate() }
-                    else if (System.currentTimeMillis() - downAt < 350) setFocus(e.x, e.y)
+                    else if (!multi && System.currentTimeMillis() - downAt < 350) setFocus(e.x, e.y)
+                    multi = false
                 }
             }
             return true
         }
 
         private val holdCheck = Runnable {
-            comparing = true; preview?.let { image.setImageBitmap(it) }
-            pillText.text = "ORIGINAL"; invalidate()
+            if (multi) return@Runnable
+            comparing = true; preview?.let { image.setImageBitmap(it) }; invalidate()
         }
 
         private var lastMoveFocus = 0L
@@ -483,7 +533,7 @@ class EditorActivity : Activity() {
             if (now - lastMoveFocus < 60) return
             lastMoveFocus = now
             params.focusD = d.metersAt(focusUv[0], focusUv[1])
-            updatePill(); requestRender()
+            requestRender()
         }
     }
 
