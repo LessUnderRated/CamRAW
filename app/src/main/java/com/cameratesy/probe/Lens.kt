@@ -8,7 +8,7 @@ import kotlin.math.min
 
 /** A lens preset from assets/lenses.json. */
 data class Lens(
-    val id: String, val maker: String, val name: String,
+    val id: String, val maker: String, val name: String, val label: String,
     val focal: Float, val maxF: Float, val sensorW: Float,
     val blades: Float, val round: Float, val rot: Float, val cat: Float, val swirl: Float, val rim: Float,
     val disp: Float, val lateral: Float, val highlights: Float, val bloom: Float, val vignette: Float, val grain: Float,
@@ -26,7 +26,7 @@ data class Lens(
             return (0 until arr.length()).map { i ->
                 val o = arr.getJSONObject(i)
                 fun f(k: String) = o.getDouble(k).toFloat()
-                Lens(o.getString("id"), o.getString("maker"), o.getString("name"), f("focal"), f("maxF"), f("sensorW"),
+                Lens(o.getString("id"), o.getString("maker"), o.getString("name"), o.optString("label", o.getString("name")), f("focal"), f("maxF"), f("sensorW"),
                     f("blades"), f("round"), f("rot"), f("cat"), f("swirl"), f("rim"), f("disp"), f("lateral"),
                     f("highlights"), f("bloom"), f("vignette"), f("grain"))
             }

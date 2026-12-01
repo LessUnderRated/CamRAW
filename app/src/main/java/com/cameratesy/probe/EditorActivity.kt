@@ -300,26 +300,37 @@ class EditorActivity : Activity() {
         requestRender()
     }
 
+    private val lensBitmaps = HashMap<String, Bitmap?>()
+    private fun lensBitmap(id: String): Bitmap? = lensBitmaps.getOrPut(id) {
+        try { assets.open("lensimg/$id.webp").use { BitmapFactory.decodeStream(it) } } catch (_: Throwable) { null }
+    }
+
+    /** Lens strip: product image, then name / focal / aperture; the selected lens sits on a soft grey panel. */
     private fun lensStrip(): View {
         val sc = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((12 * dp).toInt(), (10 * dp).toInt(), (12 * dp).toInt(), 0) }
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), 0) }
+        var selectedView: View? = null
         for (l in lenses) {
             val on = l.id == lens?.id
-            val card = LinearLayout(this).apply {
+            val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((14 * dp).toInt(), (12 * dp).toInt(), (14 * dp).toInt(), (12 * dp).toInt())
-                background = roundBg(if (on) Color.rgb(34, 34, 38) else Color.rgb(20, 20, 23), 14f, if (on) 2 else 1,
-                    if (on) accent else Color.rgb(48, 48, 52))
+                setPadding((6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt())
+                background = if (on) roundBg(Color.rgb(38, 38, 41), 16f) else null
                 setOnClickListener { selectLens(l) }
             }
-            card.addView(LensGlyph(this, l, on), LinearLayout.LayoutParams((78 * dp).toInt(), (78 * dp).toInt()))
-            card.addView(text(l.maker.uppercase(Locale.US), 10.5f, Color.rgb(150, 150, 155)).apply { letterSpacing = 0.1f; setPadding(0, (8 * dp).toInt(), 0, 0) })
-            card.addView(text(l.name, 14.5f, Color.WHITE, true))
-            card.addView(text(if (l.isNative) "phone" else "${l.focal.toInt()}mm", 12.5f, if (on) accent else Color.rgb(170, 170, 175)))
-            card.addView(text(if (l.isNative) "no effect" else "f/${fmtF(l.maxF)} · ${l.format}", 12.5f, if (on) accent else Color.rgb(170, 170, 175)))
-            row.addView(card, LinearLayout.LayoutParams((128 * dp).toInt(), WRAP_CONTENT).apply { setMargins((5 * dp).toInt(), 0, (5 * dp).toInt(), 0) })
+            item.addView(ImageView(this).apply {
+                setImageBitmap(lensBitmap(l.id)); scaleType = ImageView.ScaleType.FIT_CENTER
+            }, LinearLayout.LayoutParams((96 * dp).toInt(), (96 * dp).toInt()))
+            item.addView(text(l.label, 14.5f, Color.WHITE, true).apply {
+                gravity = Gravity.CENTER; maxLines = 1; setPadding(0, (10 * dp).toInt(), 0, (2 * dp).toInt())
+            })
+            item.addView(text(if (l.isNative) "phone" else "${l.focal.toInt()}mm", 13.5f, Color.rgb(160, 160, 165)).apply { gravity = Gravity.CENTER })
+            item.addView(text(if (l.isNative) "no effect" else "f/${fmtF(l.maxF)}", 13.5f, Color.rgb(160, 160, 165)).apply { gravity = Gravity.CENTER })
+            row.addView(item, LinearLayout.LayoutParams((124 * dp).toInt(), WRAP_CONTENT).apply { setMargins((2 * dp).toInt(), 0, (2 * dp).toInt(), 0) })
+            if (on) selectedView = item
         }
         sc.addView(row)
+        selectedView?.let { v -> sc.post { sc.scrollTo((v.left - (sc.width - v.width) / 2).coerceAtLeast(0), 0) } }
         return sc
     }
 
@@ -473,22 +484,6 @@ class EditorActivity : Activity() {
             lastMoveFocus = now
             params.focusD = d.metersAt(focusUv[0], focusUv[1])
             updatePill(); requestRender()
-        }
-    }
-
-    /** Simple drawn lens icon (front element with coloured coating reflections). */
-    private class LensGlyph(ctx: Context, val l: Lens, val on: Boolean) : View(ctx) {
-        private val p = Paint(Paint.ANTI_ALIAS_FLAG)
-        override fun onDraw(c: Canvas) {
-            val cx = width / 2f; val cy = height / 2f; val r = min(width, height) / 2f
-            p.style = Paint.Style.FILL; p.color = Color.rgb(24, 24, 26); c.drawCircle(cx, cy, r, p)
-            p.color = Color.rgb(48, 48, 52); c.drawCircle(cx, cy, r * 0.86f, p)
-            p.color = Color.rgb(10, 12, 16); c.drawCircle(cx, cy, r * 0.62f, p)
-            val hue = (l.id.hashCode() and 0xff) / 255f * 360f
-            p.color = Color.HSVToColor(140, floatArrayOf(hue, 0.6f, 0.9f)); c.drawCircle(cx - r * 0.18f, cy - r * 0.16f, r * 0.2f, p)
-            p.color = Color.HSVToColor(110, floatArrayOf((hue + 140) % 360, 0.6f, 0.9f)); c.drawCircle(cx + r * 0.16f, cy + r * 0.14f, r * 0.13f, p)
-            p.style = Paint.Style.STROKE; p.strokeWidth = r * 0.04f; p.color = if (on) Color.rgb(255, 110, 60) else Color.rgb(80, 80, 86)
-            c.drawCircle(cx, cy, r * 0.94f, p)
         }
     }
 
