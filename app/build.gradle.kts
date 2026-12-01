@@ -1,0 +1,50 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.cameratesy.probe"
+    compileSdk = 36
+
+    defaultConfig {
+        applicationId = "com.cameratesy.probe"
+        minSdk = 31
+        targetSdk = 36
+        versionCode = 1
+        versionName = "0.1-probe"
+        ndk { abiFilters += listOf("arm64-v8a") }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            // Personal sideload build: sign with the debug key so it installs without setup.
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    // Models are large; never compress them so they can be streamed out of the APK.
+    androidResources { noCompress += listOf("onnx", "tflite", "bin") }
+
+    packaging {
+        // QNN HTP needs real .so files on disk (DSP loads the skel libs by path).
+        jniLibs { useLegacyPackaging = true }
+    }
+}
+
+kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
+
+dependencies {
+    // ONNX Runtime with the Qualcomm QNN execution provider (NPU/HTP + QNN GPU) + CPU.
+    implementation("com.microsoft.onnxruntime:onnxruntime-android-qnn:1.29.0")
+    // LiteRT (TFLite) for the CPU (XNNPACK) and GPU delegate path.
+    implementation("com.google.ai.edge.litert:litert:1.4.1")
+    implementation("com.google.ai.edge.litert:litert-gpu:1.4.1")
+    implementation("com.google.ai.edge.litert:litert-gpu-api:1.4.1")
+}
