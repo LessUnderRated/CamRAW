@@ -44,6 +44,9 @@ void main() {
 
     vec3 lin = toLin(c) * exp2(uExposure);
     float m = max(max(c.r, c.g), c.b);
-    lin *= 1.0 + uHighlights * 40.0 * pow(smoothstep(0.85, 1.0, m), 3.0);
+    // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
+    // glints keep their original value, so sharp areas never glow or sparkle.
+    float defocus = smoothstep(1.5, 8.0, abs(coc));
+    lin *= 1.0 + uHighlights * 12.0 * defocus * pow(smoothstep(0.88, 1.0, m), 3.0);
     o = vec4(lin, coc);
 }

@@ -9,5 +9,5 @@ void main() {
     vec2 t = 0.25 / uRes;
     vec3 c = 0.25 * (texture(uSrc, uv + vec2(-t.x, -t.y)).rgb + texture(uSrc, uv + vec2(t.x, -t.y)).rgb
                    + texture(uSrc, uv + vec2(-t.x, t.y)).rgb + texture(uSrc, uv + vec2(t.x, t.y)).rgb);
-    o = vec4(max(c - 0.7, 0.0), 1.0);
+    o = vec4(max(c - 1.0, 0.0) * 0.6, 1.0);   // only energy above white (boosted bokeh highlights)
 }

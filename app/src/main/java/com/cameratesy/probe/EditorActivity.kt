@@ -285,8 +285,8 @@ class EditorActivity : Activity() {
         tabScroll.addView(tabRow)
         col.addView(tabScroll)
 
-        panel = FrameLayout(this).apply { setPadding(0, (4 * dp).toInt(), 0, (14 * dp).toInt()) }
-        col.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (132 * dp).toInt()))
+        panel = FrameLayout(this).apply { setPadding(0, (2 * dp).toInt(), 0, (16 * dp).toInt()) }
+        col.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (150 * dp).toInt()))
         setContentView(root)
         selectTab("PRESET")
     }

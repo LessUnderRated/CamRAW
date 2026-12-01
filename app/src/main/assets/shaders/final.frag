@@ -38,7 +38,7 @@ void main() {
     col.r = smoothFetch(uv + dr, k).r;
     col.g = smoothFetch(uv, k).g;
     col.b = smoothFetch(uv - dr, k).b;
-    col += uBloomAmt * 0.9 * texture(uBloom, uv).rgb;
+    col += uBloomAmt * 0.5 * texture(uBloom, uv).rgb;
     vec2 f = cpos * vec2(uRes.x / uRes.y, 1.0) / (0.5 * length(vec2(uRes.x / uRes.y, 1.0)));
     float r2 = dot(f, f);
     float cos4 = 1.0 / pow(1.0 + r2 * 0.45, 2.0);
