@@ -58,7 +58,12 @@ class CameraActivity : Activity() {
     private lateinit var mgr: CameraManager
     private lateinit var chars: CameraCharacteristics
     private lateinit var preview: TextureView
-    private lateinit var backdrop: ImageView
+    private lateinit var backdrop: ImageView          // fallback: periodic snapshot (if 3 streams aren't allowed)
+    private lateinit var liveBackdrop: TextureView    // primary: second camera stream, GPU-stretched + blurred, every frame
+    private var liveSurface: Surface? = null
+    private var liveOk = true
+    private var backdropSize = Size(320, 240)
+    private var fpsRange: android.util.Range<Int>? = null
     private lateinit var reticle: Reticle
     private val zoomButtons = mutableListOf<TextView>()
     private var device: CameraDevice? = null
@@ -83,6 +88,11 @@ class CameraActivity : Activity() {
         baseEq = CameraProbe.equiv35(chars).takeIf { it > 0 } ?: 23f
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { zoomRange = it.lower..minOf(it.upper, 10f) }
+        // 60 fps preview when the HAL offers it (lowest floor so AE can still slow down in the dark)
+        fpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.filter { it.upper == 60 }?.minByOrNull { it.lower }
+        chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(SurfaceTexture::class.java)
+            ?.filter { it.width * 3 == it.height * 4 && it.width >= 160 }?.minByOrNull { it.width }?.let { backdropSize = it }
         buildUi()
         DepthEngine.warmUp(this)   // NPU compile / cache load starts now, in the background
     }
@@ -103,6 +113,22 @@ class CameraActivity : Activity() {
             colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.55f, 0.55f, 0.55f, 1f) })
         }
         root.addView(backdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        liveBackdrop = TextureView(this).apply {
+            // tiny frames stretched over the whole screen, then blurred + dimmed on the GPU (RenderNode effect)
+            setRenderEffect(RenderEffect.createColorFilterEffect(
+                ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.55f, 0.55f, 0.55f, 1f) }),
+                RenderEffect.createBlurEffect(70f, 70f, Shader.TileMode.CLAMP)))
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) {
+                    st.setDefaultBufferSize(backdropSize.width, backdropSize.height)
+                    if (device != null) camH.post { startSession() }
+                }
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) {}
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { liveSurface?.release(); liveSurface = null; return true }
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        root.addView(liveBackdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         val w = resources.displayMetrics.widthPixels
         val box = FrameLayout(this)
@@ -158,8 +184,8 @@ class CameraActivity : Activity() {
     /** Live blurred backdrop sampled from the preview (tiny bitmap; the blur hides the low resolution). */
     private fun refreshBackdrop() {
         if (isFinishing) return
-        if (preview.isAvailable) preview.getBitmap(48, 64)?.let { backdrop.setImageBitmap(it) }
-        ui.postDelayed({ refreshBackdrop() }, 300)
+        if (!liveOk && preview.isAvailable) preview.getBitmap(48, 64)?.let { backdrop.setImageBitmap(it) }
+        ui.postDelayed({ refreshBackdrop() }, if (liveOk) 1000 else 120)
     }
 
     private fun highlightZoom() = zoomButtons.forEach { b ->
@@ -200,14 +226,29 @@ class CameraActivity : Activity() {
     private fun startSession() {
         val d = device ?: return
         val st = preview.surfaceTexture ?: return
+        try { session?.close() } catch (_: Throwable) {}
+        session = null
         st.setDefaultBufferSize(1440, 1080)
-        val surf = Surface(st).also { previewSurface = it }
-        val outs = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
-        d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec,
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
-                override fun onConfigureFailed(s: CameraCaptureSession) { toast("Camera session failed") }
-            }))
+        val surf = previewSurface ?: Surface(st).also { previewSurface = it }
+        val live = if (liveOk) liveBackdrop.surfaceTexture?.let { lt ->
+            lt.setDefaultBufferSize(backdropSize.width, backdropSize.height)
+            liveSurface ?: Surface(lt).also { liveSurface = it }
+        } else null
+        val base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
+        val cb = object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
+            override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (live != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() } }
+                else toast("Camera session failed")
+            }
+        }
+        var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR,
+            if (live != null) base + OutputConfiguration(live) else base, exec, cb)
+        if (live != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
+            liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
+            cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, base, exec, cb)
+        }
+        d.createCaptureSession(cfg)
     }
 
     private fun CaptureRequest.Builder.common() = apply {
@@ -221,7 +262,10 @@ class CameraActivity : Activity() {
     }
 
     private fun previewRequest() = device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-        addTarget(previewSurface!!); common()
+        addTarget(previewSurface!!)
+        if (liveOk) liveSurface?.let { addTarget(it) }
+        fpsRange?.let { set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        common()
     }
 
     private fun repeat() {
@@ -305,6 +349,7 @@ class CameraActivity : Activity() {
         try { session?.close() } catch (_: Throwable) {}
         session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null
         previewSurface?.release(); previewSurface = null
+        liveSurface?.release(); liveSurface = null
     }
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
