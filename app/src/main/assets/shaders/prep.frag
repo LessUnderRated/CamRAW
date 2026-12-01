@@ -1,0 +1,49 @@
+#version 300 es
+// Pass 1: linearize the photo, upsample Depth Pro 2 inverse depth with a joint-bilateral filter
+// guided by the photo, and compute each pixel's signed circle-of-confusion radius (px).
+// Output: rgb = scene-linear colour (highlights re-expanded), a = signed CoC (- front, + behind).
+precision highp float;
+uniform sampler2D uImage;   // sRGB photo, upright
+uniform sampler2D uDepth;   // normalized inverse depth, low res, upright
+uniform sampler2D uGuide;   // photo resized to depth resolution (sRGB)
+uniform vec2 uRes;
+uniform vec2 uDepthRes;
+uniform float uDK;          // metric depth D = uDK / depthTexel   (meters)
+uniform float uFocusD;      // focus distance S (meters)
+uniform float uCocK;        // CoC radius in px = uCocK * (1 - S/D)
+uniform float uMaxCoc;
+uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
+uniform float uExposure;    // stops
+out vec4 o;
+
+vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+
+void main() {
+    vec2 uv = gl_FragCoord.xy / uRes;
+    vec3 c = texture(uImage, uv).rgb;
+
+    vec2 dp = uv * uDepthRes - 0.5;
+    vec2 base = floor(dp);
+    float wsum = 0.0, isum = 0.0;
+    for (int j = -1; j <= 2; j++) {
+        for (int i = -1; i <= 2; i++) {
+            vec2 cell = base + vec2(float(i), float(j));
+            vec2 tuv = (cell + 0.5) / uDepthRes;
+            float inv = texture(uDepth, tuv).r;
+            vec3 g = texture(uGuide, tuv).rgb;
+            vec2 dd = cell - dp;
+            vec3 dc = g - c;
+            float w = exp(-dot(dd, dd) * 0.7) * exp(-dot(dc, dc) * 80.0) + 1e-6;
+            wsum += w;
+            isum += w * inv;
+        }
+    }
+    float inv = max(isum / wsum, 1e-6);
+    float D = uDK / inv;
+    float coc = clamp(uCocK * (1.0 - uFocusD / D), -uMaxCoc, uMaxCoc);
+
+    vec3 lin = toLin(c) * exp2(uExposure);
+    float m = max(max(c.r, c.g), c.b);
+    lin *= 1.0 + uHighlights * 40.0 * pow(smoothstep(0.85, 1.0, m), 3.0);
+    o = vec4(lin, coc);
+}

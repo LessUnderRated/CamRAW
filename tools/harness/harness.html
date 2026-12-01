@@ -1,0 +1,104 @@
+<!doctype html><html><body><canvas id="c"></canvas>
+<script src="lensmath.js"></script>
+<script>
+// WebGL2 mirror of app GlRenderer.kt, used to validate the shaders off-device.
+const gl = document.getElementById('c').getContext('webgl2', {preserveDrawingBuffer: true});
+if (!gl.getExtension('EXT_color_buffer_float')) throw new Error('no EXT_color_buffer_float');
+gl.getExtension('OES_texture_float_linear');
+const SH = {};
+async function loadText(u) { return (await fetch(u)).text(); }
+function compile(vs, fs) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+function tex(w, h, ifmt, fmt, type, data, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return {t, w, h};
+}
+function target(w, h, ifmt, filter) {
+  const isF = ifmt !== gl.RGBA8;
+  const T = tex(w, h, ifmt, isF ? (ifmt === gl.R16F ? gl.RED : gl.RGBA) : gl.RGBA, isF ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null, filter);
+  T.fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, T.fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('fbo');
+  return T;
+}
+function pass(prog, out, texs, u) {
+  gl.useProgram(prog); gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb); gl.viewport(0, 0, out.w, out.h);
+  let unit = 0;
+  for (const [name, T] of Object.entries(texs)) {
+    gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, T.t);
+    gl.uniform1i(gl.getUniformLocation(prog, name), unit++);
+  }
+  for (const [name, v] of Object.entries(u)) {
+    const loc = gl.getUniformLocation(prog, name); if (loc === null) continue;
+    if (Array.isArray(v)) gl.uniform2f(loc, v[0], v[1]);
+    else if (name === 'uTaps' || name === 'uRadius') gl.uniform1i(loc, v); else gl.uniform1f(loc, v);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+async function init() {
+  const vs = await loadText('shaders/fullscreen.vert');
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final'])
+    SH[n] = compile(vs, await loadText('shaders/' + n + '.frag'));
+  window.LENSES = (await (await fetch('lenses.json')).json()).lenses;
+  window.META = await (await fetch('data/meta.json')).json();
+  window.DEPTH = new Float32Array(await (await fetch('data/depth.bin')).arrayBuffer());
+  return 'ok';
+}
+async function loadImg(u) { const im = new Image(); im.src = u; await im.decode(); return im; }
+// render(photoUrl, W, lensId, params, focusUv) -> PNG data URL
+async function render(photo, W, lensId, p, focusUv, debug) {
+  const M = META, lens = LENSES.find(l => l.id === lensId);
+  const im = await loadImg(photo); const H = Math.round(W * im.height / im.width);
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H; cv.getContext('2d').drawImage(im, 0, 0, W, H);
+  const gv = document.createElement('canvas'); gv.width = M.dw; gv.height = M.dh; gv.getContext('2d').drawImage(im, 0, 0, M.dw, M.dh);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  const img = tex(W, H, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, cv, gl.LINEAR);
+  const guide = tex(M.dw, M.dh, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gv, gl.LINEAR);
+  const depth = tex(M.dw, M.dh, gl.R16F, gl.RED, gl.FLOAT, DEPTH, gl.LINEAR);
+  // focus distance from tapped point (median of 5x5 low-res window)
+  const fx = Math.round(focusUv[0] * (M.dw - 1)), fy = Math.round(focusUv[1] * (M.dh - 1)); const vals = [];
+  for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) vals.push(DEPTH[Math.min(M.dh - 1, Math.max(0, fy + j)) * M.dw + Math.min(M.dw - 1, Math.max(0, fx + i))]);
+  vals.sort((a, b) => a - b); const ds = p.depthScale || 1; const DK = M.uDK * ds; const focusD = DK / Math.max(vals[12], 1e-6);
+  p = Object.assign({}, p, {focusD});
+  const L = lensUniforms(lens, p, M.phoneEq, Math.max(W, H));
+  const t0 = performance.now();
+  const prep = target(W, H, gl.RGBA16F, gl.NEAREST);
+  pass(SH.prep, prep, {uImage: img, uDepth: depth, uGuide: guide}, {uRes: [W, H], uDepthRes: [M.dw, M.dh], uDK: DK,
+       uFocusD: focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uHighlights: p.highlights, uExposure: p.exposure});
+  gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  const tw = Math.ceil(W / 8), th = Math.ceil(H / 8);
+  const t1 = target(tw, th, gl.R16F, gl.NEAREST), t2 = target(tw, th, gl.R16F, gl.NEAREST);
+  pass(SH.tilemax, t1, {uSrc: prep}, {uSrcRes: [W, H]});
+  const rad = Math.ceil(L.maxCoc / 8) + 1;
+  pass(SH.dilate, t2, {uSrc: t1}, {uRes: [tw, th], uDir: [1, 0], uRadius: rad});
+  pass(SH.dilate, t1, {uSrc: t2}, {uRes: [tw, th], uDir: [0, 1], uRadius: rad});
+  const bok = target(W, H, gl.RGBA16F, gl.LINEAR);
+  pass(SH.bokeh, bok, {uSrc: prep, uTileMax: t1}, {uRes: [W, H], uTaps: p.taps, uSeed: 1.7, uBlades: p.blades,
+       uRot: p.rot * Math.PI / 180, uRound: p.round, uCat: p.cat, uSwirl: p.swirl, uRim: p.rim, uDisp: L.disp});
+  const bw = Math.ceil(W / 4), bh = Math.ceil(H / 4);
+  const b1 = target(bw, bh, gl.RGBA16F, gl.LINEAR), b2 = target(bw, bh, gl.RGBA16F, gl.LINEAR);
+  pass(SH.bright, b1, {uSrc: bok}, {uRes: [bw, bh]});
+  pass(SH.blur, b2, {uSrc: b1}, {uRes: [bw, bh], uDir: [1, 0]});
+  pass(SH.blur, b1, {uSrc: b2}, {uRes: [bw, bh], uDir: [0, 1]});
+  const fin = target(W, H, gl.RGBA8, gl.NEAREST);
+  pass(SH.final, fin, {uBokeh: bok, uSrc: prep, uBloom: b1}, {uRes: [W, H], uLateral: p.lateral, uBloomAmt: p.bloom,
+       uVignette: p.vignette, uGrain: p.grain, uSeed: 3.1});
+  const px = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  const ms = performance.now() - t0;
+  const oc = document.createElement('canvas'); oc.width = W; oc.height = H; const ctx = oc.getContext('2d');
+  ctx.putImageData(new ImageData(new Uint8ClampedArray(px.buffer), W, H), 0, 0);
+  return {url: oc.toDataURL('image/png'), focusD, cocK: L.cocK, ms, err: gl.getError()};
+}
+</script></body></html>

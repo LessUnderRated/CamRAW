@@ -1,9 +1,10 @@
-.gradle/
-build/
-app/build/
-local.properties
-*.iml
-.idea/
 # Exported model binaries are large and research-licensed; regenerate with tools/export_dp2.py
-app/src/main/assets/models/
 *.apk
+*.iml
+.gradle/
+.idea/
+app/build/
+app/src/main/assets/models/
+build/
+local.properties
+renderer_preview.jpg

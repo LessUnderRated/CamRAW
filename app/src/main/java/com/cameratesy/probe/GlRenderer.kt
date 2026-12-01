@@ -1,0 +1,227 @@
+package com.cameratesy.probe
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
+import android.opengl.GLES30.*
+import android.opengl.GLUtils
+import android.os.Handler
+import android.os.HandlerThread
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import kotlin.math.ceil
+import kotlin.math.max
+
+/**
+ * Off-screen GLES 3 lens renderer. Same passes as tools/harness/harness.html (keep in sync):
+ * prep -> tilemax -> dilate(x,y) -> bokeh -> bright -> blur(x,y) -> final.
+ * All GL calls happen on one private thread; public methods are blocking and thread-safe.
+ */
+class GlRenderer(private val ctx: Context) {
+
+    private val thread = HandlerThread("gl").apply { start() }
+    private val h = Handler(thread.looper)
+    private lateinit var dpy: EGLDisplay
+    private lateinit var eglCtx: EGLContext
+    private lateinit var surf: EGLSurface
+    private val progs = HashMap<String, Int>()
+
+    private class Tex(val id: Int, val w: Int, val h: Int, val fbo: Int = 0)
+
+    private var image: Tex? = null
+    private var guide: Tex? = null
+    private var depth: Tex? = null
+    private var depthMap: DepthEngine.DepthMap? = null
+    private val targets = HashMap<String, Tex>()
+
+    private fun <T> onGl(block: () -> T): T {
+        var result: Result<T>? = null
+        val latch = CountDownLatch(1)
+        h.post { result = runCatching(block); latch.countDown() }
+        latch.await()
+        return result!!.getOrThrow()
+    }
+
+    init { onGl { initEgl(); compileAll() } }
+
+    private fun initEgl() {
+        dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val v = IntArray(2); EGL14.eglInitialize(dpy, v, 0, v, 1)
+        val cfgs = arrayOfNulls<EGLConfig>(1); val n = IntArray(1)
+        EGL14.eglChooseConfig(dpy, intArrayOf(EGL14.EGL_RENDERABLE_TYPE, 0x40, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_PBUFFER_BIT, EGL14.EGL_NONE), 0, cfgs, 0, 1, n, 0)
+        eglCtx = EGL14.eglCreateContext(dpy, cfgs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
+        surf = EGL14.eglCreatePbufferSurface(dpy, cfgs[0], intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE), 0)
+        check(EGL14.eglMakeCurrent(dpy, surf, surf, eglCtx)) { "eglMakeCurrent failed" }
+        val ext = glGetString(GL_EXTENSIONS) ?: ""
+        check("GL_EXT_color_buffer_half_float" in ext || "GL_EXT_color_buffer_float" in ext) { "GPU lacks float render targets" }
+    }
+
+    private fun asset(name: String) = ctx.assets.open("shaders/$name").bufferedReader().readText()
+
+    private fun shader(type: Int, src: String, name: String): Int {
+        val s = glCreateShader(type); glShaderSource(s, src); glCompileShader(s)
+        val ok = IntArray(1); glGetShaderiv(s, GL_COMPILE_STATUS, ok, 0)
+        check(ok[0] != 0) { "shader $name: ${glGetShaderInfoLog(s)}" }
+        return s
+    }
+
+    private fun compileAll() {
+        val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final")) {
+            val p = glCreateProgram()
+            glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
+            val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
+            check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
+            progs[n] = p
+        }
+        val vao = IntArray(1); glGenVertexArrays(1, vao, 0); glBindVertexArray(vao[0])
+    }
+
+    private fun newTex(w: Int, h: Int, filter: Int): Int {
+        val t = IntArray(1); glGenTextures(1, t, 0); glBindTexture(GL_TEXTURE_2D, t[0])
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.takeIf { filter != GL_NEAREST } ?: GL_NEAREST)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        return t[0]
+    }
+
+    private fun del(t: Tex?) {
+        if (t == null) return
+        glDeleteTextures(1, intArrayOf(t.id), 0)
+        if (t.fbo != 0) glDeleteFramebuffers(1, intArrayOf(t.fbo), 0)
+    }
+
+    private fun upload(bmp: Bitmap): Tex {
+        val id = newTex(bmp.width, bmp.height, GL_LINEAR)
+        GLUtils.texImage2D(GL_TEXTURE_2D, 0, bmp, 0)
+        return Tex(id, bmp.width, bmp.height)
+    }
+
+    /** Render target; [fmt] is GL_RGBA16F, GL_R16F or GL_RGBA8. Re-used across renders of the same size. */
+    private fun target(key: String, w: Int, h: Int, fmt: Int, filter: Int): Tex {
+        targets[key]?.let { if (it.w == w && it.h == h) return it; del(it) }
+        val id = newTex(w, h, filter)
+        when (fmt) {
+            GL_RGBA8 -> glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null)
+            GL_R16F -> glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, w, h, 0, GL_RED, GL_HALF_FLOAT, null)
+            else -> glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, null)
+        }
+        val fb = IntArray(1); glGenFramebuffers(1, fb, 0); glBindFramebuffer(GL_FRAMEBUFFER, fb[0])
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, 0)
+        check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) { "FBO $key incomplete" }
+        return Tex(id, w, h, fb[0]).also { targets[key] = it }
+    }
+
+    private fun pass(name: String, out: Tex, texs: List<Pair<String, Tex>>, u: Map<String, Any>, scissorRows: Int = 0) {
+        val p = progs[name]!!
+        glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, out.fbo); glViewport(0, 0, out.w, out.h)
+        texs.forEachIndexed { i, (n, t) ->
+            glActiveTexture(GL_TEXTURE0 + i); glBindTexture(GL_TEXTURE_2D, t.id)
+            glUniform1i(glGetUniformLocation(p, n), i)
+        }
+        for ((n, v) in u) {
+            val loc = glGetUniformLocation(p, n); if (loc < 0) continue
+            when (v) {
+                is Int -> glUniform1i(loc, v)
+                is Float -> glUniform1f(loc, v)
+                is FloatArray -> glUniform2f(loc, v[0], v[1])
+                else -> error("uniform $n type")
+            }
+        }
+        if (scissorRows <= 0) { glDrawArrays(GL_TRIANGLES, 0, 3); return }
+        // Long passes are split into strips so no single GPU submission trips the driver watchdog.
+        glEnable(GL_SCISSOR_TEST)
+        var y = 0
+        while (y < out.h) {
+            glScissor(0, y, out.w, scissorRows); glDrawArrays(GL_TRIANGLES, 0, 3); glFinish(); y += scissorRows
+        }
+        glDisable(GL_SCISSOR_TEST)
+    }
+
+    /** Set the photo (upright). The depth guide is derived from it. */
+    fun setImage(bmp: Bitmap) = onGl {
+        del(image); image = upload(bmp)
+        depthMap?.let { setGuide(bmp, it) }
+    }
+
+    private fun setGuide(bmp: Bitmap, d: DepthEngine.DepthMap) {
+        del(guide); guide = upload(Bitmap.createScaledBitmap(bmp, d.w, d.h, true))
+    }
+
+    fun setDepth(d: DepthEngine.DepthMap, photo: Bitmap) = onGl {
+        depthMap = d
+        del(depth)
+        val id = newTex(d.w, d.h, GL_LINEAR)
+        val fb = ByteBuffer.allocateDirect(d.norm.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(d.norm).also { it.rewind() }
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, d.w, d.h, 0, GL_RED, GL_FLOAT, fb as FloatBuffer)
+        depth = Tex(id, d.w, d.h)
+        setGuide(photo, d)
+    }
+
+    class Frame(val bitmap: Bitmap, val ms: Long, val cocK: Float)
+
+    /** Render the current photo with [lens]/[p]. [taps] controls quality; [strips] splits heavy passes. */
+    fun render(lens: Lens, p: LensParams, phoneEq: Float, taps: Int, strips: Boolean = false): Frame = onGl {
+        val img = image ?: error("no image"); val dep = depth ?: error("no depth"); val gd = guide!!; val dm = depthMap!!
+        val t0 = System.nanoTime()
+        val w = img.w; val hh = img.h
+        val L = LensMath.uniforms(lens, p, phoneEq, max(w, hh))
+        val res = floatArrayOf(w.toFloat(), hh.toFloat())
+        val rows = if (strips) 192 else 0
+
+        val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
+        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
+            "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK,
+            "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))
+        glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
+
+        val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()
+        val t1 = target("tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target("tile2", tw, th, GL_R16F, GL_NEAREST)
+        pass("tilemax", t1, listOf("uSrc" to prep), mapOf("uSrcRes" to res))
+        val rad = ceil(L.maxCoc / 8f).toInt() + 1
+        pass("dilate", t2, listOf("uSrc" to t1), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(1f, 0f), "uRadius" to rad))
+        pass("dilate", t1, listOf("uSrc" to t2), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(0f, 1f), "uRadius" to rad))
+
+        val bok = target("bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
+        pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
+            "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
+            "uRound" to p.round, "uCat" to p.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp), rows)
+
+        val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
+        val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
+        val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
+        pass("bright", b1, listOf("uSrc" to bok), mapOf("uRes" to bres))
+        pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
+        pass("blur", b1, listOf("uSrc" to b2), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+
+        val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
+        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b1), mapOf(
+            "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to p.vignette,
+            "uGrain" to p.grain, "uSeed" to 3.1f), rows)
+
+        val buf = ByteBuffer.allocateDirect(w * hh * 4).order(ByteOrder.nativeOrder())
+        glBindFramebuffer(GL_FRAMEBUFFER, fin.fbo)
+        glReadPixels(0, 0, w, hh, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+        val err = glGetError()
+        check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)}" }
+        val bmp = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
+        Frame(bmp, (System.nanoTime() - t0) / 1_000_000, L.cocK)
+    }
+
+    /** Free the big full-resolution targets after an export. */
+    fun trim() = onGl { targets.values.forEach { del(it) }; targets.clear() }
+
+    fun release() {
+        onGl {
+            targets.values.forEach { del(it) }; del(image); del(guide); del(depth)
+            EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(dpy, surf); EGL14.eglDestroyContext(dpy, eglCtx)
+        }
+        thread.quitSafely()
+    }
+}

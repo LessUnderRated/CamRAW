@@ -1,0 +1,27 @@
+{
+  "_doc": "Lens presets. focal mm, maxF f-number, sensorW mm (36 FF, 23.5 APS-C, 22.3 Canon APS-C, 53.4 645). Effect params use the editor's ranges: blades (0=round), round 0..1, rot deg, cat 0..1, swirl 0..1, rim -1..1, disp 0..1, lateral -1..1, highlights 0..1, bloom 0..1, vignette 0..1, grain 0..1.",
+  "lenses": [
+    {"id": "native",   "maker": "Phone",      "name": "Native",          "focal": 0,   "maxF": 0,    "sensorW": 36,
+     "blades": 0,  "round": 1.0, "rot": 0,  "cat": 0.0,  "swirl": 0.0,  "rim": 0.0,  "disp": 0.0,  "lateral": 0.0,  "highlights": 0.0, "bloom": 0.0,  "vignette": 0.0,  "grain": 0.0},
+    {"id": "planar50", "maker": "Zeiss",      "name": "Planar 50",       "focal": 50,  "maxF": 1.4,  "sensorW": 36,
+     "blades": 6,  "round": 0.45,"rot": 15, "cat": 0.55, "swirl": 0.10, "rim": 0.55, "disp": 0.55, "lateral": 0.20, "highlights": 0.6, "bloom": 0.20, "vignette": 0.45, "grain": 0.10},
+    {"id": "summilux35","maker": "Leica",     "name": "Summilux 35",     "focal": 35,  "maxF": 1.4,  "sensorW": 36,
+     "blades": 11, "round": 0.85,"rot": 0,  "cat": 0.50, "swirl": 0.08, "rim": 0.25, "disp": 0.30, "lateral": 0.10, "highlights": 0.6, "bloom": 0.25, "vignette": 0.55, "grain": 0.10},
+    {"id": "planar85", "maker": "Zeiss",      "name": "Planar 85",       "focal": 85,  "maxF": 1.4,  "sensorW": 36,
+     "blades": 9,  "round": 0.60,"rot": 10, "cat": 0.40, "swirl": 0.05, "rim": 0.35, "disp": 0.60, "lateral": 0.10, "highlights": 0.6, "bloom": 0.15, "vignette": 0.35, "grain": 0.08},
+    {"id": "canon22",  "maker": "Canon",      "name": "EF-M 22 STM",     "focal": 22,  "maxF": 2.0,  "sensorW": 22.3,
+     "blades": 7,  "round": 0.70,"rot": 0,  "cat": 0.50, "swirl": 0.05, "rim": 0.30, "disp": 0.30, "lateral": 0.25, "highlights": 0.5, "bloom": 0.10, "vignette": 0.40, "grain": 0.10},
+    {"id": "xf35",     "maker": "Fujifilm",   "name": "XF35 R",          "focal": 35,  "maxF": 1.4,  "sensorW": 23.5,
+     "blades": 7,  "round": 0.55,"rot": 0,  "cat": 0.60, "swirl": 0.12, "rim": 0.45, "disp": 0.55, "lateral": 0.15, "highlights": 0.6, "bloom": 0.30, "vignette": 0.40, "grain": 0.12},
+    {"id": "xf56",     "maker": "Fujifilm",   "name": "XF56 WR",         "focal": 56,  "maxF": 1.2,  "sensorW": 23.5,
+     "blades": 11, "round": 0.95,"rot": 0,  "cat": 0.45, "swirl": 0.05, "rim": 0.20, "disp": 0.40, "lateral": 0.05, "highlights": 0.6, "bloom": 0.20, "vignette": 0.30, "grain": 0.08},
+    {"id": "hassel120","maker": "Hasselblad", "name": "HC 120",          "focal": 120, "maxF": 4.0,  "sensorW": 53.4,
+     "blades": 10, "round": 0.80,"rot": 0,  "cat": 0.20, "swirl": 0.00, "rim": 0.10, "disp": 0.20, "lateral": 0.05, "highlights": 0.5, "bloom": 0.10, "vignette": 0.25, "grain": 0.06},
+    {"id": "helios44", "maker": "KMZ",        "name": "Helios 44-2",     "focal": 58,  "maxF": 2.0,  "sensorW": 36,
+     "blades": 8,  "round": 0.25,"rot": 22, "cat": 0.75, "swirl": 0.85, "rim": 0.60, "disp": 0.65, "lateral": 0.30, "highlights": 0.7, "bloom": 0.55, "vignette": 0.50, "grain": 0.18},
+    {"id": "noct50",   "maker": "Canon",      "name": "50 f/0.95",       "focal": 50,  "maxF": 0.95, "sensorW": 36,
+     "blades": 10, "round": 0.80,"rot": 0,  "cat": 0.85, "swirl": 0.30, "rim": 0.75, "disp": 0.80, "lateral": 0.35, "highlights": 0.8, "bloom": 0.70, "vignette": 0.65, "grain": 0.15},
+    {"id": "gm135",    "maker": "Sony",       "name": "135 GM",          "focal": 135, "maxF": 1.8,  "sensorW": 36,
+     "blades": 11, "round": 1.00,"rot": 0,  "cat": 0.20, "swirl": 0.00, "rim": 0.00, "disp": 0.10, "lateral": 0.00, "highlights": 0.6, "bloom": 0.05, "vignette": 0.20, "grain": 0.05}
+  ]
+}

@@ -28,7 +28,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-class MainActivity : Activity() {
+class ProbeActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
     private lateinit var logView: TextView

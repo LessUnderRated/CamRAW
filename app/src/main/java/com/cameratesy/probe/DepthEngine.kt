@@ -1,0 +1,155 @@
+package com.cameratesy.probe
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtLoggingLevel
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Rect
+import android.system.Os
+import android.util.Log
+import java.io.File
+import java.nio.FloatBuffer
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import kotlin.math.hypot
+import kotlin.math.max
+
+/**
+ * Depth Pro 2 (S, 480x640) on the Snapdragon NPU via ONNX Runtime + QNN, with the compiled NPU graph
+ * cached on disk (first launch compiles ~40 s, later launches load in ~1 s). Falls back to the CPU.
+ */
+object DepthEngine {
+    private const val TAG = "DepthEngine"
+    const val MW = 640
+    const val MH = 480
+    private const val MODEL = "models/depthpro2-s_480x640.onnx"
+
+    /** Upright depth map: [norm] is inverse depth / invMax; metric depth D = uDK / norm (meters). */
+    class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String) {
+        fun metersAt(u: Float, v: Float): Float {
+            val x = (u * (w - 1)).toInt().coerceIn(0, w - 1); val y = (v * (h - 1)).toInt().coerceIn(0, h - 1)
+            val vals = ArrayList<Float>(25)
+            for (j in -2..2) for (i in -2..2) vals += norm[(y + j).coerceIn(0, h - 1) * w + (x + i).coerceIn(0, w - 1)]
+            vals.sort()
+            return uDK / max(vals[12], 1e-6f)
+        }
+    }
+
+    @Volatile var status: String = "Depth: not started"; private set
+    @Volatile var backend: String = "?"; private set
+    private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "depth").apply { isDaemon = true } }
+    private var session: OrtSession? = null
+    private var ready: Future<*>? = null
+    private val env by lazy { OrtEnvironment.getEnvironment(OrtLoggingLevel.ORT_LOGGING_LEVEL_WARNING, "lens") }
+
+    @Synchronized fun warmUp(ctx: Context): Future<*> {
+        ready?.let { return it }
+        val app = ctx.applicationContext
+        return exec.submit { load(app) }.also { ready = it }
+    }
+
+    private fun modelFile(ctx: Context): File {
+        val out = File(ctx.filesDir, MODEL)
+        val len = ctx.assets.openFd(MODEL).use { it.length }
+        if (!out.exists() || out.length() != len) {
+            out.parentFile?.mkdirs()
+            ctx.assets.open(MODEL).use { i -> out.outputStream().use { o -> i.copyTo(o, 1 shl 20) } }
+        }
+        return out
+    }
+
+    private fun qnnOptions(ctx: Context): OrtSession.SessionOptions {
+        val lib = ctx.applicationInfo.nativeLibraryDir
+        try { Os.setenv("ADSP_LIBRARY_PATH", "$lib;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/dsp", true) } catch (_: Throwable) {}
+        return OrtSession.SessionOptions().apply {
+            addQnn(mapOf(
+                "backend_path" to "$lib/libQnnHtp.so",
+                "htp_performance_mode" to "burst",
+                "enable_htp_fp16_precision" to "1",
+                "htp_graph_finalization_optimization_mode" to "3",
+            ))
+        }
+    }
+
+    private fun load(ctx: Context) {
+        val t0 = System.currentTimeMillis()
+        val model = modelFile(ctx)
+        // Cache key includes the APK version so a new model/QNN build never loads a stale binary.
+        val ver = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
+        val cache = File(ctx.filesDir, "dp2s_qnn_ctx_v$ver.onnx")
+        ctx.filesDir.listFiles { f -> f.name.startsWith("dp2s_qnn_ctx_") && f != cache }?.forEach { it.delete() }
+        if (cache.exists()) {
+            status = "Depth: loading cached NPU graph…"
+            try {
+                session = env.createSession(cache.absolutePath, qnnOptions(ctx)); backend = "NPU"
+                status = "Depth: NPU ready (${System.currentTimeMillis() - t0} ms)"; return
+            } catch (t: Throwable) { Log.w(TAG, "cached ctx failed", t); cache.delete() }
+        }
+        status = "Depth: compiling for NPU (first launch only, ~40 s)…"
+        try {
+            val o = qnnOptions(ctx).apply {
+                addConfigEntry("ep.context_enable", "1")
+                addConfigEntry("ep.context_embed_mode", "1")
+                addConfigEntry("ep.context_file_path", cache.absolutePath)
+            }
+            session = env.createSession(model.absolutePath, o); backend = "NPU"
+            status = "Depth: NPU ready (compiled in ${(System.currentTimeMillis() - t0) / 1000} s)"
+            return
+        } catch (t: Throwable) { Log.w(TAG, "QNN failed", t); cache.delete() }
+        session = env.createSession(model.absolutePath, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
+        backend = "CPU"; status = "Depth: CPU (NPU unavailable)"
+    }
+
+    /**
+     * Estimate depth for [bmp] (upright). [phoneEq] is the 35mm-equivalent focal length of the photo.
+     * Portrait photos are rotated to landscape for the model and the result rotated back.
+     */
+    fun estimate(ctx: Context, bmp: Bitmap, phoneEq: Float): DepthMap {
+        warmUp(ctx).get()
+        val s = session ?: throw IllegalStateException("depth session not loaded")
+        val portrait = bmp.height > bmp.width
+        val input = Bitmap.createBitmap(MW, MH, Bitmap.Config.ARGB_8888)
+        Canvas(input).apply {
+            if (portrait) { translate(MW.toFloat(), 0f); rotate(90f) }   // upright portrait -> landscape (CW)
+            val dst = if (portrait) Rect(0, 0, MH, MW) else Rect(0, 0, MW, MH)
+            drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
+        }
+        val px = IntArray(MW * MH).also { input.getPixels(it, 0, MW, 0, 0, MW, MH) }
+        val hw = MW * MH
+        val chw = FloatArray(3 * hw)
+        for (i in 0 until hw) {
+            val c = px[i]
+            chw[i] = ((c shr 16) and 255) / 255f; chw[hw + i] = ((c shr 8) and 255) / 255f; chw[2 * hw + i] = (c and 255) / 255f
+        }
+        val t0 = System.currentTimeMillis()
+        val inv = OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, MH.toLong(), MW.toLong())).use { t ->
+            s.run(mapOf("frame" to t)).use { r ->
+                val fb = (r[0] as OnnxTensor).floatBuffer; FloatArray(fb.remaining()).also { fb.get(it) }
+            }
+        }
+        val ms = System.currentTimeMillis() - t0
+        var invMax = 1e-6f
+        for (v in inv) if (v > invMax) invMax = v
+        // f in model pixels: equivalent focal over the 43.27 mm diagonal, scaled to the model's long side.
+        val longSide = max(bmp.width, bmp.height).toFloat()
+        val fpxModel = phoneEq * hypot(bmp.width.toFloat(), bmp.height.toFloat()) / 43.27f * (MW / longSide)
+        val uDK = fpxModel / (MW * invMax)
+        val w: Int; val h: Int; val norm = FloatArray(hw)
+        if (portrait) {
+            w = MH; h = MW
+            // landscape (x,y) came from portrait (px=y', py=MH-1-x')... invert the CW rotation:
+            for (y in 0 until MH) for (x in 0 until MW) {
+                val pxp = y; val pyp = MW - 1 - x
+                norm[pyp * w + pxp] = inv[y * MW + x] / invMax
+            }
+        } else {
+            w = MW; h = MH
+            for (i in 0 until hw) norm[i] = inv[i] / invMax
+        }
+        return DepthMap(w, h, norm, uDK, ms, backend)
+    }
+}
