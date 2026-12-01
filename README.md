@@ -27,7 +27,7 @@ Model files are not in git (size + Apple research license). Regenerate them:
 
 ```bash
 git clone https://github.com/apple-aiml-research/ml-depth-pro-2
-python -m venv venv && venv/bin/pip install torch torchvision "timm>=1.0.27,<1.1" onnx onnxruntime huggingface-hub click pillow numpy
+python -m venv venv && venv/bin/pip install torch torchvision "timm>=1.0.27,<1.1" onnx onnxsim onnxruntime huggingface-hub click pillow numpy
 tools/make_assets.sh venv/bin/python ml-depth-pro-2
 ./gradlew assembleRelease   # -> app/build/outputs/apk/release/app-release.apk
 ```

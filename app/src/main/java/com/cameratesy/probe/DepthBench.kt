@@ -122,7 +122,12 @@ class DepthBench(private val ctx: Context) {
 
     // ---------------- main ----------------
 
-    fun run(input: CaptureTest.DepthInput?, skip: Set<String>, onDepth: (String, Bitmap, Bitmap?) -> Unit): List<Result> {
+    @Volatile private var phase = ""
+
+    fun run(
+        input: CaptureTest.DepthInput?, skip: Set<String>, onStatus: (String) -> Unit,
+        onTimeout: (String) -> Unit, onDepth: (String, Bitmap, Bitmap?) -> Unit,
+    ): List<Result> {
         Report.section("5. DEPTH PRO 2 (S, 480x640) ON-DEVICE BENCHMARK")
         val onnx = asset(ONNX); val tfl = asset(TFLITE)
         val refIn = asset(REF_IN)?.let(::readFloats); val refOut = asset(REF_OUT)?.let(::readFloats)
@@ -137,23 +142,29 @@ class DepthBench(private val ctx: Context) {
         val camChw = input?.let { toChw(it.bitmap) }
         val plans = buildList<Pair<String, () -> Runner>> {
             add("ORT CPU fp32" to { ortRunner(OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) }, onnx) })
-            if (tfl != null) {
-                add("LiteRT CPU (XNNPACK)" to { tfliteRunner(tfl, gpu = false) })
-                add("LiteRT GPU fp16" to { tfliteRunner(tfl, gpu = true) })
-            }
             add("QNN NPU/HTP fp16 (strict, no CPU fallback)" to { ortRunner(qnnOpts("libQnnHtp.so", strict = true, gpu = false), onnx) })
             add("QNN NPU/HTP fp16 (CPU fallback allowed)" to { ortRunner(qnnOpts("libQnnHtp.so", strict = false, gpu = false), onnx) })
             add("QNN GPU" to { ortRunner(qnnOpts("libQnnGpu.so", strict = false, gpu = true), onnx) })
             add("NNAPI fp16 (deprecated API)" to { ortRunner(OrtSession.SessionOptions().apply { addNnapi(EnumSet.of(NNAPIFlags.USE_FP16)) }, onnx) })
+            if (tfl != null) {
+                add("LiteRT CPU (XNNPACK)" to { tfliteRunner(tfl, gpu = false) })
+                add("LiteRT GPU fp16" to { tfliteRunner(tfl, gpu = true) })
+            }
         }
 
         val results = mutableListOf<Result>()
         for ((name, make) in plans) {
             Report.line()
             Report.line("--- $name ---")
-            if (name in skip) { Report.line("  SKIPPED: this backend crashed the app on the previous run"); results += Result(name, false, error = "crashed app previously"); continue }
+            if (name in skip) { Report.line("  SKIPPED: this backend crashed/hung the app on a previous run (long-press RUN to retry it)"); results += Result(name, false, error = "skipped (crashed/hung before)"); continue }
+            if ("fallback" in name && results.any { it.ok && "strict" in it.name }) {
+                Report.line("  not needed: the strict run already placed the whole graph on the NPU"); continue
+            }
             Report.stage("depth:$name")
-            results += bench(name, make, refIn, refOut, camChw, input)
+            val budget = if ("QNN" in name || "NNAPI" in name) 240L else 120L
+            val r = guarded(name, budget, onStatus) { bench(name, make, refIn, refOut, camChw, input) }
+            if (r.error?.startsWith("TIMEOUT") == true) onTimeout(name)
+            results += r
             Report.kv("Thermal after", DeviceProbe.thermal(ctx))
             System.gc()
         }
@@ -174,12 +185,36 @@ class DepthBench(private val ctx: Context) {
         return results
     }
 
+    /** Run [body] on its own thread; give up (and say so) if it exceeds [budgetS] seconds. */
+    private fun guarded(name: String, budgetS: Long, onStatus: (String) -> Unit, body: () -> Result): Result {
+        var result: Result? = null
+        phase = "starting"
+        val th = Thread({
+            result = try { body() } catch (t: Throwable) {
+                Report.error(name, t); Result(name, false, error = "${t.javaClass.simpleName}: ${t.message}")
+            }
+        }, "bench").apply { isDaemon = true; start() }
+        val t0 = System.currentTimeMillis()
+        while (th.isAlive) {
+            th.join(1000)
+            val sec = (System.currentTimeMillis() - t0) / 1000
+            onStatus("5/5 $name — $phase — ${sec}s (limit ${budgetS}s)")
+            if (sec >= budgetS && th.isAlive) {
+                Report.line("  !! TIMEOUT: still '$phase' after ${sec}s — abandoned; it will be skipped next run")
+                return Result(name, false, error = "TIMEOUT after ${sec}s while $phase")
+            }
+        }
+        return result ?: Result(name, false, error = "no result")
+    }
+
     private fun bench(name: String, make: () -> Runner, refIn: FloatArray, refOut: FloatArray?, cam: FloatArray?, input: CaptureTest.DepthInput?): Result {
         return try {
             val t0 = System.nanoTime()
+            phase = "loading / compiling graph"
             make().use { runner ->
                 val loadMs = (System.nanoTime() - t0) / 1_000_000
                 Report.kv("Load/compile", "$loadMs ms")
+                phase = "first inference"
                 val t1 = System.nanoTime()
                 val out = runner.run(refIn)
                 val firstMs = (System.nanoTime() - t1) / 1_000_000
@@ -187,11 +222,13 @@ class DepthBench(private val ctx: Context) {
                 val err = refOut?.let { meanRelErr(out, it) } ?: Double.NaN
                 Report.kv("vs PyTorch reference", refOut?.let { "mean rel err ${(err * 100).f(3)}%, max rel err ${(maxRelErr(out, it) * 100).f(2)}%" })
                 val times = LongArray(TIMED_RUNS) {
+                    phase = "timed run ${it + 1}/$TIMED_RUNS"
                     val s = System.nanoTime(); runner.run(refIn); (System.nanoTime() - s) / 1_000_000
                 }
                 Report.kv("Timed runs (ms)", times.joinToString())
                 var center: Double? = null; var depth: FloatArray? = null
                 if (cam != null && input != null) {
+                    phase = "depth on camera photo"
                     depth = runner.run(cam)
                     center = centerMeters(depth, input.fPx)
                     Report.kv("Camera photo: center depth", "${center.f(2)} m" + (input.focusM?.let { " (AF focus distance says ~${it.f(2)} m)" } ?: ""))

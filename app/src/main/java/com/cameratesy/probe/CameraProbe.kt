@@ -76,7 +76,13 @@ object CameraProbe {
 
         val targets = mutableListOf<CamTarget>()
         val seenPhysical = mutableSetOf<String>()
+        val physicalOfListed = listed.flatMap { id ->
+            try { mgr.getCameraCharacteristics(id).physicalCameraIds } catch (_: Throwable) { emptySet() }
+        }.toSet()
         for (id in listed + hidden) {
+            // Hidden IDs that are just physical lenses of a listed logical camera can't be opened
+            // directly on Samsung (CAMERA_DISCONNECTED); they're reached via the logical camera.
+            if (id in hidden && id in physicalOfListed) continue
             val c = try { mgr.getCameraCharacteristics(id) } catch (t: Throwable) { Report.error("chars $id", t); continue }
             dump(id, c, hidden = id in hidden)
             targets += CamTarget(id, null, c, id in hidden)

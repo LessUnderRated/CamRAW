@@ -147,7 +147,12 @@ class MainActivity : Activity() {
             setStatus("5/5 Running Depth Pro 2 on CPU / GPU / NPU (first NPU compile can take a while)…")
             val skip = prefs.getStringSet("skip", emptySet())!!
             try {
-                DepthBench(this).run(input, skip) { name, depth: Bitmap, _ ->
+                DepthBench(this).run(input, skip,
+                    onStatus = { setStatus(it) },
+                    onTimeout = { name ->
+                        prefs.edit().putStringSet("skip", prefs.getStringSet("skip", emptySet())!! + name).apply()
+                    },
+                ) { name, depth: Bitmap, _ ->
                     ui.post { depthView.setImageBitmap(depth); status.text = "Depth map from: $name" }
                 }
             } catch (t: Throwable) { Report.error("depth bench", t) }

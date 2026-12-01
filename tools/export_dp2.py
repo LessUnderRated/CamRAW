@@ -62,8 +62,14 @@ for height, width in sizes:
             output_names=["inverse_depth"], opset_version=17, dynamo=False,
         )
     import onnx
-    m = onnx.load(str(onnx_path))
+    from onnxsim import simplify
+    # Static shapes: fold the ~90 Shape/Gather/Cast nodes torch emits for padding/reshapes.
+    # Without this QNN can't place those on the NPU and splits the graph into dozens of pieces.
+    m, ok = simplify(onnx.load(str(onnx_path)))
+    assert ok, "onnxsim check failed"
     onnx.checker.check_model(m)
+    onnx.save(m, str(onnx_path))
+    print(f"[{name}] simplified graph: {len(m.graph.node)} nodes")
     import onnxruntime as ort
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     t = time.time()
