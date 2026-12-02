@@ -49,7 +49,7 @@ void main() {
     // dissolving into the colour glow further away; in dark scenes (where that looks muddy) only the glow.
     vec3 mean = textureLod(uView, vec2(0.5), 12.0).rgb;
     float bright = smoothstep(0.16, 0.36, dot(mean, vec3(0.299, 0.587, 0.114)));
-    if (e < 0.0 && bright > 0.0) {
+    if (false) {   // image continuation disabled: it created a second gradient under the frame's own fade
         // short band only: the image continuation is gone ~10% of the viewfinder height below the frame
         float out01 = clamp(-e / (0.10 * uRect.w), 0.0, 1.0);
         vec3 img = mirrored(uv, out01) * mix(0.92, 0.8, out01);
