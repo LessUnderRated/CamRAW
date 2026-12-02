@@ -147,8 +147,18 @@ class LiveRenderer(
 
     private val texM = FloatArray(16)
 
+    @Volatile var errorListener: ((Throwable) -> Unit)? = null
+
     private fun onFrame() {
         if (released) return
+        try { frame() } catch (t: Throwable) {
+            CrashLog.record(ctx, t, "Live preview frame failed (LIVE turned off)")
+            enabled = false
+            errorListener?.invoke(t)
+        }
+    }
+
+    private fun frame() {
         camST.updateTexImage(); camST.getTransformMatrix(texM)
         val now = System.nanoTime()
         // 1) copy into the ring

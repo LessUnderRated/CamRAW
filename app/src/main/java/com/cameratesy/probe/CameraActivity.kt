@@ -123,6 +123,7 @@ class CameraActivity : Activity() {
         Shared.params?.let { copyInto(it, params) }
         buildUi()
         DepthEngine.warmUp(this)
+        CrashLog.showIfAny(this)
     }
 
     private fun copyInto(src: LensParams, dst: LensParams) {
@@ -321,7 +322,9 @@ class CameraActivity : Activity() {
 
     private fun startLive(st: SurfaceTexture, w: Int, h: Int) {
         live?.release()
-        live = LiveRenderer(this, st, w, h) { surf -> ui.post { camSurface = surf; openCamera() } }
+        live = LiveRenderer(this, st, w, h) { surf -> ui.post { camSurface = surf; openCamera() } }.also { r ->
+            r.errorListener = { t -> ui.post { liveOn = false; styleLive(); Toast.makeText(this, "Live preview error: ${t.message} (saved to crash log)", Toast.LENGTH_LONG).show() } }
+        }
         pushLive()
     }
 

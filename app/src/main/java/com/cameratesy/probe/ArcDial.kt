@@ -167,9 +167,11 @@ class ArcDial(ctx: Context) : View(ctx) {
 
     private fun haptic(major: Boolean) {
         val now = System.currentTimeMillis(); if (now - lastHaptic < 14) return; lastHaptic = now
-        if (richHaptics) vibrator?.vibrate(VibrationEffect.startComposition()
-            .addPrimitive(if (major) VibrationEffect.Composition.PRIMITIVE_TICK else VibrationEffect.Composition.PRIMITIVE_LOW_TICK, if (major) 0.9f else 0.55f).compose())
-        else performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        try {
+            if (richHaptics) { vibrator?.vibrate(VibrationEffect.startComposition()
+                .addPrimitive(if (major) VibrationEffect.Composition.PRIMITIVE_TICK else VibrationEffect.Composition.PRIMITIVE_LOW_TICK, if (major) 0.9f else 0.55f).compose()); return }
+        } catch (_: Throwable) { /* fall through to the view haptic, never crash on feedback */ }
+        performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
     }
 
     @SuppressLint("ClickableViewAccessibility")

@@ -6,6 +6,7 @@ import android.app.Application
 class LensApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        CrashLog.install(this)
         DepthEngine.warmUp(this)
     }
 }
