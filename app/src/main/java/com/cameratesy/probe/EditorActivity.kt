@@ -65,6 +65,14 @@ class EditorActivity : Activity() {
     private var focusUv = floatArrayOf(0.5f, 0.5f)
     private var lastFrame: Bitmap? = null
     private var lastRenderMs = 0L
+    // Adaptive quality: render every frame at full quality unless full-quality frames prove too slow.
+    private val fullTaps = 288
+    @Volatile private var fullMs = 0L            // last measured full-quality render time
+    private fun interactiveTaps(): Int = when {
+        fullMs == 0L || fullMs <= 110 -> fullTaps    // fast enough: never drop quality while dragging
+        fullMs <= 220 -> 192
+        else -> 144
+    }
     private var comparing = false
 
     // views
@@ -194,15 +202,17 @@ class EditorActivity : Activity() {
             val r = renderer; val l = lens
             if (r == null || l == null) { synchronized(renderLock) { renderRunning = false }; return }
             try {
-                val f = r.render(l, params.copy(), phoneEq, 96)
+                val taps = interactiveTaps()
+                val f = r.render(l, params.copy(), phoneEq, taps)
                 lastRenderMs = f.ms
+                if (taps == fullTaps && params.view == 0) fullMs = f.ms
                 ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate() }
             } catch (t: Throwable) { setPill("Render error: ${t.message}") }
             synchronized(renderLock) {
                 if (generation == gen) {
                     renderRunning = false
                     // idle: refine with more samples after a short pause
-                    ui.postDelayed({ refine(gen) }, 450)
+                    if (interactiveTaps() < fullTaps) ui.postDelayed({ refine(gen) }, 250)
                     return
                 }
             }
@@ -215,7 +225,8 @@ class EditorActivity : Activity() {
             try {
                 val r = renderer; val l = lens
                 if (r != null && l != null) {
-                    val f = r.render(l, params.copy(), phoneEq, 288)
+                    val f = r.render(l, params.copy(), phoneEq, fullTaps)
+                    if (params.view == 0) fullMs = f.ms
                     synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap) } }
                 }
             } finally {
