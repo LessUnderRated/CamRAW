@@ -3,6 +3,7 @@ package com.cameratesy.probe
 import android.content.Context
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.log2
 import kotlin.math.max
 import kotlin.math.min
 
@@ -12,7 +13,9 @@ data class Lens(
     val focal: Float, val maxF: Float, val sensorW: Float,
     val blades: Float, val round: Float, val rot: Float, val cat: Float, val swirl: Float, val rim: Float,
     val disp: Float, val lateral: Float, val highlights: Float, val bloom: Float, val vignette: Float, val grain: Float,
+    val minFocus: Float = 0f,          // m, published minimum focus distance
 ) {
+    val eq35 get() = if (isNative) 0f else focal * 36f / sensorW
     val isNative get() = focal <= 0f
     val format: String get() = when {
         sensorW >= 40f -> "645"
@@ -28,7 +31,7 @@ data class Lens(
                 fun f(k: String) = o.getDouble(k).toFloat()
                 Lens(o.getString("id"), o.getString("maker"), o.getString("name"), o.optString("label", o.getString("name")), f("focal"), f("maxF"), f("sensorW"),
                     f("blades"), f("round"), f("rot"), f("cat"), f("swirl"), f("rim"), f("disp"), f("lateral"),
-                    f("highlights"), f("bloom"), f("vignette"), f("grain"))
+                    f("highlights"), f("bloom"), f("vignette"), f("grain"), o.optDouble("minFocus", 0.0).toFloat())
             }
         }
     }
@@ -37,12 +40,19 @@ data class Lens(
 /** Everything the editor can change. Starts from a lens preset; sliders then override. */
 data class LensParams(
     var fNumber: Float = 2f,
-    var equiv: Boolean = true,
+    var mapping: Int = LensMath.EQUIV,   // EQUIV / REAL / FOV
     var strength: Float = 1f,
     var focusD: Float = 1f,          // meters (set by tapping)
     var blades: Float = 0f, var round: Float = 1f, var rot: Float = 0f,
     var cat: Float = 0f, var swirl: Float = 0f, var rim: Float = 0f,
     var disp: Float = 0f, var lateral: Float = 0f,
+    // Depth controls (see DEPTH tab; each maps to a documented knob)
+    var depthScale: Float = 1f,    // FOCAL CAL: Depth Pro 2 metric depth scales linearly with the focal length used
+    var farClip: Float = 1000f,    // FAR CLIP (m): README recommends clipping sky (km-scale) depths
+    var range: Float = 0f,         // FOCUS RANGE: sharp zone half-width, fraction of 1/S (Lens Blur style)
+    var edges: Float = 1f,         // EDGE SNAP: joint-bilateral range weight multiplier
+    var smooth: Float = 1f,        // SMOOTH: joint-bilateral spatial sigma multiplier
+    var view: Int = 0,             // 0 photo, 1 depth, 2 overlay
     var exposure: Float = 0f, var highlights: Float = 0f, var bloom: Float = 0f, var vignette: Float = 0f, var grain: Float = 0f,
 ) {
     fun applyLens(l: Lens) {
@@ -55,16 +65,28 @@ data class LensParams(
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */
 object LensMath {
-    data class U(val cocK: Float, val maxCoc: Float, val disp: Float)
+    const val EQUIV = 0   // phone framing; blur of the real lens at the distance giving the same framing
+    const val REAL = 1    // phone framing; the lens' format + f-number at your real distance
+    const val FOV = 2     // crop to the real lens' field of view; real lens at your real distance
+
+    data class U(val cocK: Float, val maxCoc: Float, val disp: Float, val round: Float, val cat: Float, val vignette: Float)
+
+    /** How much the photo is cropped in FOV mode (>= 1). */
+    fun cropFactor(lens: Lens, p: LensParams, phoneEq: Float) =
+        if (p.mapping == FOV && !lens.isNative) max(1f, lens.eq35 / phoneEq) else 1f
 
     fun uniforms(lens: Lens, p: LensParams, phoneEq: Float, longSide: Int): U {
-        val fEff = if (p.equiv) lens.focal else phoneEq * lens.sensorW / 36f
-        val m = if (p.equiv) (lens.focal * 36f / lens.sensorW) / phoneEq else 1f
+        val fEff = if (p.mapping == REAL) phoneEq * lens.sensorW / 36f else lens.focal
+        val m = if (p.mapping == EQUIV) lens.eq35 / phoneEq else 1f
         val a = fEff / p.fNumber
-        val smm = p.focusD * m * 1000f
+        val smm = max(p.focusD * m, lens.minFocus) * 1000f          // can't focus closer than the real lens
         val k = if (lens.isNative) 0f else p.strength * 0.5f * a * fEff / max(smm - fEff, 1f) / lens.sensorW * longSide
-        val maxCoc = 0.045f * longSide
-        return U(k, maxCoc, p.disp * 0.10f * min(abs(k), maxCoc))
+        val maxCoc = 0.12f * longSide
+        // Wide open the aperture is round and mechanical vignetting (cat's eye, falloff) is strongest;
+        // stopping down reveals the blade polygon and clears the corners (gone ~1.5 stops down).
+        val open = if (lens.maxF <= 0f) 1f else (1f - log2(p.fNumber / lens.maxF) / 1.5f).coerceIn(0f, 1f)
+        val round = p.round + (1f - p.round) * open
+        return U(k, maxCoc, p.disp * 0.10f * min(abs(k), maxCoc), round, p.cat * open, p.vignette * (0.3f + 0.7f * open))
     }
 
     /** Standard full-stop-ish aperture scale from the lens' max aperture down to f/16. */

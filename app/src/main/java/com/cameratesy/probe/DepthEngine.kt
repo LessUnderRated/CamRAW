@@ -30,6 +30,15 @@ object DepthEngine {
 
     /** Upright depth map: [norm] is inverse depth / invMax; metric depth D = uDK / norm (meters). */
     class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String) {
+        /** Centre crop by factor [c] (>= 1), keeping metric scale. */
+        fun crop(c: Float): DepthMap {
+            if (c <= 1.001f) return this
+            val cw = maxOf(8, Math.round(w / c)); val ch = maxOf(8, Math.round(h / c))
+            val x0 = (w - cw) / 2; val y0 = (h - ch) / 2
+            val out = FloatArray(cw * ch)
+            for (y in 0 until ch) System.arraycopy(norm, (y0 + y) * w + x0, out, y * cw, cw)
+            return DepthMap(cw, ch, out, uDK, ms, backend)
+        }
         fun metersAt(u: Float, v: Float): Float {
             val x = (u * (w - 1)).toInt().coerceIn(0, w - 1); val y = (v * (h - 1)).toInt().coerceIn(0, h - 1)
             val vals = ArrayList<Float>(25)
@@ -78,9 +87,10 @@ object DepthEngine {
     private fun load(ctx: Context) {
         val t0 = System.currentTimeMillis()
         val model = modelFile(ctx)
-        // Cache key includes the APK version so a new model/QNN build never loads a stale binary.
-        val ver = ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode
-        val cache = File(ctx.filesDir, "dp2s_qnn_ctx_v$ver.onnx")
+        // Cache key = model size + QNN HTP library size: app updates that don't change the model or the
+        // QNN runtime reuse the compiled NPU graph (no 40 s recompile after every install).
+        val htp = File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").length()
+        val cache = File(ctx.filesDir, "dp2s_qnn_ctx_${model.length()}_$htp.onnx")
         ctx.filesDir.listFiles { f -> f.name.startsWith("dp2s_qnn_ctx_") && f != cache }?.forEach { it.delete() }
         if (cache.exists()) {
             status = "Depth: loading cached NPU graph…"

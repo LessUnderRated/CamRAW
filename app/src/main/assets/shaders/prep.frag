@@ -14,6 +14,10 @@ uniform float uCocK;        // CoC radius in px = uCocK * (1 - S/D)
 uniform float uMaxCoc;
 uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
 uniform float uExposure;    // stops
+uniform float uEdge;        // joint-bilateral range weight (EDGE SNAP), default 80
+uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), default 0.7
+uniform float uFarClip;     // meters; distances beyond are clipped (sky)
+uniform float uRange;       // FOCUS RANGE: half-width of the sharp zone, as a fraction of 1/S
 out vec4 o;
 
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
@@ -33,14 +37,18 @@ void main() {
             vec3 g = texture(uGuide, tuv).rgb;
             vec2 dd = cell - dp;
             vec3 dc = g - c;
-            float w = exp(-dot(dd, dd) * 0.7) * exp(-dot(dc, dc) * 80.0) + 1e-6;
+            float w = exp(-dot(dd, dd) * uSpatial) * exp(-dot(dc, dc) * uEdge) + 1e-6;
             wsum += w;
             isum += w * inv;
         }
     }
     float inv = max(isum / wsum, 1e-6);
-    float D = uDK / inv;
-    float coc = clamp(uCocK * (1.0 - uFocusD / D), -uMaxCoc, uMaxCoc);
+    float D = min(uDK / inv, uFarClip);
+    // CoC = K (1 - S/D) = K S (1/S - 1/D); a focus range keeps |1/S - 1/D| <= band perfectly sharp.
+    float dInv = 1.0 / uFocusD - 1.0 / D;
+    float band = uRange / uFocusD;
+    float dEff = sign(dInv) * max(abs(dInv) - band, 0.0);
+    float coc = clamp(uCocK * uFocusD * dEff, -uMaxCoc, uMaxCoc);
 
     vec3 lin = toLin(c) * exp2(uExposure);
     float m = max(max(c.r, c.g), c.b);

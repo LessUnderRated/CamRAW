@@ -73,7 +73,7 @@ class GlRenderer(private val ctx: Context) {
 
     private fun compileAll() {
         val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
-        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final")) {
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz")) {
             val p = glCreateProgram()
             glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
@@ -153,8 +153,13 @@ class GlRenderer(private val ctx: Context) {
         del(guide); guide = upload(Bitmap.createScaledBitmap(bmp, d.w, d.h, true))
     }
 
+    private var invLo = 0f
+    private var invHi = 1f
+
     fun setDepth(d: DepthEngine.DepthMap, photo: Bitmap) = onGl {
         depthMap = d
+        val sorted = d.norm.copyOf().also { it.sort() }
+        invLo = sorted[(sorted.size * 0.02).toInt()]; invHi = sorted[(sorted.size * 0.98).toInt()]
         del(depth)
         val id = newTex(d.w, d.h, GL_LINEAR)
         val fb = ByteBuffer.allocateDirect(d.norm.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(d.norm).also { it.rewind() }
@@ -174,9 +179,19 @@ class GlRenderer(private val ctx: Context) {
         val res = floatArrayOf(w.toFloat(), hh.toFloat())
         val rows = if (strips) 192 else 0
 
+        if (p.view != 0) {
+            val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
+            pass("depthviz", fin, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
+                "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uEdge" to 80f * p.edges,
+                "uSpatial" to 0.7f / (p.smooth * p.smooth), "uDK" to dm.uDK * p.depthScale, "uFocusD" to p.focusD,
+                "uRange" to p.range, "uFarClip" to p.farClip,
+                "uMix" to (if (p.view == 1) 1f else 0.55f), "uLo" to invLo, "uHi" to invHi))
+            return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+        }
         val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
-            "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK,
+            "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
+            "uSpatial" to 0.7f / (p.smooth * p.smooth), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
@@ -190,7 +205,7 @@ class GlRenderer(private val ctx: Context) {
         val bok = target("bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
         pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
             "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
-            "uRound" to p.round, "uCat" to p.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp), rows)
+            "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp), rows)
 
         val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
@@ -201,16 +216,19 @@ class GlRenderer(private val ctx: Context) {
 
         val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b1), mapOf(
-            "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to p.vignette,
+            "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
             "uGrain" to p.grain, "uSeed" to 3.1f), rows)
 
+        Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+    }
+
+    private fun readback(fin: Tex, w: Int, hh: Int): Bitmap {
         val buf = ByteBuffer.allocateDirect(w * hh * 4).order(ByteOrder.nativeOrder())
         glBindFramebuffer(GL_FRAMEBUFFER, fin.fbo)
         glReadPixels(0, 0, w, hh, GL_RGBA, GL_UNSIGNED_BYTE, buf)
         val err = glGetError()
         check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)}" }
-        val bmp = Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
-        Frame(bmp, (System.nanoTime() - t0) / 1_000_000, L.cocK)
+        return Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
     }
 
     /** Free the big full-resolution targets after an export. */

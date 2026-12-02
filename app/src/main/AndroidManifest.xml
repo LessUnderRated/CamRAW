@@ -12,6 +12,7 @@
     <uses-feature android:name="android.hardware.camera.any" android:required="true" />
 
     <application
+        android:name=".LensApp"
         android:label="CameraTesy"
         android:icon="@android:drawable/ic_menu_camera"
         android:largeHeap="true"

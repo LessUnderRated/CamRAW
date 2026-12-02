@@ -56,6 +56,9 @@ class EditorActivity : Activity() {
     private val params = LensParams()
     private var phoneEq = 26f
     private var full: Bitmap? = null
+    private var fullOrig: Bitmap? = null                 // uncropped photo
+    private var depthOrig: DepthEngine.DepthMap? = null  // uncropped depth
+    @Volatile private var curCrop = 1f
     private var preview: Bitmap? = null
     private var depth: DepthEngine.DepthMap? = null
     private var renderer: GlRenderer? = null
@@ -95,16 +98,16 @@ class EditorActivity : Activity() {
         try {
             val (bmp, eqFromExif) = decode(uri)
             if (phoneEq <= 0f) phoneEq = eqFromExif
-            full = bmp
+            full = bmp; fullOrig = bmp
             val s = 1440f / max(bmp.width, bmp.height)
             val pv = if (s < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true) else bmp
             preview = pv
             ui.post { image.setImageBitmap(pv); applyMatrix(); setBackdrop(pv) }
             DepthEngine.warmUp(this).get()
             val d = DepthEngine.estimate(this, pv, phoneEq)
-            depth = d
+            depth = d; depthOrig = d
             renderer = GlRenderer(this).also { it.setImage(pv); it.setDepth(d, pv) }
-            params.focusD = d.metersAt(focusUv[0], focusUv[1])
+            params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             ui.post { spinner.visibility = View.GONE; overlay.invalidate(); selectLens(lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]) }
         } catch (t: Throwable) {
             ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Failed: ${t.message}", Toast.LENGTH_LONG).show() }
@@ -145,8 +148,28 @@ class EditorActivity : Activity() {
         work.execute { renderLoop() }
     }
 
+    /** LENS FOV mapping: centre-crop photo + depth to the real lens' field of view (runs on the work thread). */
+    private fun applyCrop() {
+        val l = lens ?: return; val r = renderer ?: return; val fo = fullOrig ?: return; val dor = depthOrig ?: return
+        val c = LensMath.cropFactor(l, params, phoneEq)
+        if (kotlin.math.abs(c - curCrop) < 0.01f) return
+        val cw = Math.round(fo.width / c); val ch = Math.round(fo.height / c)
+        val fc = if (c > 1.001f) Bitmap.createBitmap(fo, (fo.width - cw) / 2, (fo.height - ch) / 2, cw, ch) else fo
+        val s = 1440f / max(fc.width, fc.height)
+        val pv = Bitmap.createScaledBitmap(fc, (fc.width * s).toInt(), (fc.height * s).toInt(), true)
+        val dc = dor.crop(c)
+        // keep the focus point on the same scene point
+        val k = c / curCrop
+        focusUv = floatArrayOf(((focusUv[0] - 0.5f) * k + 0.5f).coerceIn(0f, 1f), ((focusUv[1] - 0.5f) * k + 0.5f).coerceIn(0f, 1f))
+        curCrop = c; full = fc; preview = pv; depth = dc
+        r.setImage(pv); r.setDepth(dc, pv)
+        params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
+        ui.post { image.setImageBitmap(pv); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(pv) }
+    }
+
     private fun renderLoop() {
         while (true) {
+            try { applyCrop() } catch (t: Throwable) { setPill("Crop failed: ${t.message}") }
             val gen: Int
             synchronized(renderLock) { gen = generation }
             val r = renderer; val l = lens
@@ -220,7 +243,7 @@ class EditorActivity : Activity() {
     private fun updateTitle() {
         val l = lens ?: return
         title.text = if (l.isNative) "NATIVE" else String.format(Locale.US, "%s · f/%s", l.name.uppercase(Locale.US), fmtF(params.fNumber))
-        subtitle.text = if (l.isNative) "NO LENS EMULATION" else "${l.maker.uppercase(Locale.US)} · ${l.focal.toInt()}MM · ${l.format} · ${if (params.equiv) "EQUIV MAG" else "REAL DIST"}"
+        subtitle.text = if (l.isNative) "NO LENS EMULATION" else "${l.maker.uppercase(Locale.US)} · ${l.focal.toInt()}MM · ${l.format} · ${listOf("EQUIV MAG", "REAL DIST", "LENS FOV")[params.mapping]}"
     }
 
     private fun fmtF(f: Float) = if (f < 10f) String.format(Locale.US, "%.1f", f) else f.toInt().toString()
@@ -276,7 +299,7 @@ class EditorActivity : Activity() {
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
-        for (t in listOf("PRESET", "BLUR", "CHROMA", "SWIRL", "SHAPE", "LIGHT")) {
+        for (t in listOf("PRESET", "BLUR", "DEPTH", "CHROMA", "SWIRL", "SHAPE", "LIGHT")) {
             tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
                 tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
@@ -292,6 +315,7 @@ class EditorActivity : Activity() {
     }
 
     private fun selectTab(t: String) {
+        if (t != "DEPTH" && params.view != 0) { params.view = 0; requestRender() }
         currentTab = t
         for (i in 0 until tabRow.childCount) {
             val v = tabRow.getChildAt(i) as TextView
@@ -351,7 +375,8 @@ class EditorActivity : Activity() {
         val labels: List<String> = listOf("0", "0.25", "0.5", "0.75", "1"),
         val get: (LensParams) -> Float = { 0f }, val set: (LensParams, Float) -> Unit = { _, _ -> },
         val steps: ((Lens) -> List<Float>)? = null, val fmt: (Float) -> String = { String.format(Locale.US, "%.2f", it) },
-        val toggle: Pair<String, String>? = null,
+        val options: List<String>? = null, val getOpt: (LensParams) -> Int = { 0 }, val setOpt: (LensParams, Int) -> Unit = { _, _ -> },
+        val note: (Int) -> String = { "" },
     )
 
     private val pm5 = listOf("-1", "-0.5", "0", "+0.5", "+1")
@@ -360,7 +385,8 @@ class EditorActivity : Activity() {
         "BLUR" -> listOf(
             Ctl("APERTURE", get = { it.fNumber }, set = { p, v -> p.fNumber = v }, steps = { LensMath.apertures(it.maxF) }, fmt = { "f/" + fmtF(it) }),
             Ctl("STRENGTH", 0f, 2f, 1f, listOf("0", "0.5", "1×", "1.5", "2×"), { it.strength }, { p, v -> p.strength = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
-            Ctl("MAPPING", toggle = "EQUIV MAG" to "REAL DIST"),
+            Ctl("MAPPING", options = listOf("EQUIV MAG", "REAL DIST", "LENS FOV"), getOpt = { it.mapping }, setOpt = { p, i -> p.mapping = i },
+                note = { listOf("phone framing · real lens blur at matching distance", "phone framing · lens format at your distance", "cropped to the lens' real field of view")[it] }),
         )
         "CHROMA" -> listOf(
             Ctl("DISPERSION", get = { it.disp }, set = { p, v -> p.disp = v }),
@@ -384,6 +410,19 @@ class EditorActivity : Activity() {
             Ctl("VIGNETTE", get = { it.vignette }, set = { p, v -> p.vignette = v }),
             Ctl("GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }),
         )
+        // Depth controls: each corresponds to a documented knob (Adobe Lens Blur, Depth Pro 2 README, joint bilateral upsampling).
+        "DEPTH" -> listOf(
+            Ctl("VIEW", options = listOf("PHOTO", "DEPTH", "OVERLAY"), getOpt = { it.view }, setOpt = { p, i -> p.view = i },
+                note = { listOf("rendered photo", "red near → blue far · white = in focus", "depth over photo")[it] }),
+            Ctl("FOCUS RANGE", 0f, 1f, 0f, listOf("plane", "", "", "", "wide"), { it.range }, { p, v -> p.range = v },
+                fmt = { if (it < 0.01f) "focal plane only" else String.format(Locale.US, "±%.0f%% sharp zone", it * 100) }),
+            Ctl("FOCAL CAL", 0.7f, 1.3f, 1f, listOf("-30%", "-15%", "0", "+15%", "+30%"), { it.depthScale }, { p, v -> p.depthScale = v },
+                fmt = { String.format(Locale.US, "%+.0f%% distance · focus %.2f m", (it - 1) * 100, params.focusD) }),
+            Ctl("FAR CLIP", 2f, 100f, 100f, listOf("2m", "", "50m", "", "∞"), { min(it.farClip, 100f) }, { p, v -> p.farClip = if (v >= 99f) 1000f else v },
+                fmt = { if (it >= 99f) "off" else String.format(Locale.US, "%.0f m", it) }),
+            Ctl("EDGE SNAP", 0f, 3f, 1f, listOf("0", "", "1×", "", "3×"), { it.edges }, { p, v -> p.edges = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
+            Ctl("SMOOTH", 0.5f, 2f, 1f, listOf("fine", "", "1×", "", "soft"), { it.smooth }, { p, v -> p.smooth = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
+        )
         else -> emptyList()
     }
 
@@ -394,17 +433,18 @@ class EditorActivity : Activity() {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val valueLabel = text("", 11f, accent, true).apply { typeface = Typeface.MONOSPACE; gravity = Gravity.END; setPadding(0, 0, (18 * dp).toInt(), 0) }
         col.addView(valueLabel, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        if (c.toggle != null) {
+        if (c.options != null) {
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((18 * dp).toInt(), (10 * dp).toInt(), (18 * dp).toInt(), (10 * dp).toInt()) }
-            for ((i, lbl) in listOf(c.toggle.first, c.toggle.second).withIndex()) {
-                val on = (i == 0) == params.equiv
+            val cur = c.getOpt(params)
+            for ((i, lbl) in c.options.withIndex()) {
+                val on = i == cur
                 row.addView(text(lbl, 11.5f, if (on) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
                     gravity = Gravity.CENTER
                     background = roundBg(if (on) Color.argb(70, 255, 255, 255) else Color.argb(60, 0, 0, 0), 10f, if (on) 1 else 0, accent)
-                    setOnClickListener { params.equiv = i == 0; updateTitle(); requestRender(); selectTab(tab) }
+                    setOnClickListener { c.setOpt(params, i); updateTitle(); requestRender(); selectTab(tab) }
                 }, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
             }
-            valueLabel.text = if (params.equiv) "same framing as the real lens" else "physical distances, phone FOV"
+            valueLabel.text = c.note(cur)
             col.addView(row)
         } else {
             val s = RulerSlider(this)
@@ -414,7 +454,11 @@ class EditorActivity : Activity() {
                 s.setSteps(st, c.get(params), st.map { fmtF(it) })
             } else s.setRange(c.min, c.max, c.anchor, c.get(params), c.labels)
             valueLabel.text = c.fmt(c.get(params))
-            s.onChange = { v -> c.set(params, v); valueLabel.text = c.fmt(c.get(params)); updateTitle(); requestRender() }
+            s.onChange = { v ->
+                c.set(params, v)
+                if (c.label == "FOCAL CAL") depth?.let { params.focusD = it.metersAt(focusUv[0], focusUv[1]) * params.depthScale }
+                valueLabel.text = c.fmt(c.get(params)); updateTitle(); requestRender()
+            }
             col.addView(s, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }
         val subs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -532,7 +576,7 @@ class EditorActivity : Activity() {
             val now = System.currentTimeMillis()
             if (now - lastMoveFocus < 60) return
             lastMoveFocus = now
-            params.focusD = d.metersAt(focusUv[0], focusUv[1])
+            params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             requestRender()
         }
     }

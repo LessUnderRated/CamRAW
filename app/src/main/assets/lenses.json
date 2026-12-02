@@ -1,5 +1,5 @@
 {
- "_doc": "Lens presets. focal mm, maxF f-number, sensorW mm (36 FF, 23.5 APS-C, 22.3 Canon APS-C, 53.4 645). Effect params use the editor's ranges: blades (0=round), round 0..1, rot deg, cat 0..1, swirl 0..1, rim -1..1, disp 0..1, lateral -1..1, highlights 0..1, bloom 0..1, vignette 0..1, grain 0..1.",
+ "_doc": "Lens presets. focal mm, maxF f-number, sensorW mm (36 FF, 23.5 APS-C, 22.3 Canon APS-C, 53.4 645). Effect params use the editor's ranges: blades (0=round), round 0..1, rot deg, cat 0..1, swirl 0..1, rim -1..1, disp 0..1, lateral -1..1, highlights 0..1, bloom 0..1, vignette 0..1, grain 0..1. Verified fields: blades, minFocus (see specSource per lens). Character fields (round where not stated, cat, swirl, rim, disp, lateral, highlights, bloom, vignette, grain) are hand-tuned estimates, not measurements.",
  "lenses": [
   {
    "id": "native",
@@ -30,8 +30,8 @@
    "focal": 50,
    "maxF": 1.4,
    "sensorW": 36,
-   "blades": 6,
-   "round": 0.45,
+   "blades": 9,
+   "round": 0.55,
    "rot": 15,
    "cat": 0.55,
    "swirl": 0.1,
@@ -41,7 +41,9 @@
    "highlights": 0.36,
    "bloom": 0.12,
    "vignette": 0.45,
-   "grain": 0.1
+   "grain": 0.1,
+   "minFocus": 0.45,
+   "specSource": "Zeiss classic Planar 1.4/50 page (9 blades, 0.45 m); B&H ZE listing"
   },
   {
    "id": "summilux35",
@@ -62,7 +64,9 @@
    "highlights": 0.36,
    "bloom": 0.15,
    "vignette": 0.55,
-   "grain": 0.1
+   "grain": 0.1,
+   "minFocus": 0.4,
+   "specSource": "Leica Summilux-M 35 f/1.4 ASPH technical spec (11 blades, 0.4 m)"
   },
   {
    "id": "planar85",
@@ -73,7 +77,7 @@
    "maxF": 1.4,
    "sensorW": 36,
    "blades": 9,
-   "round": 0.6,
+   "round": 0.75,
    "rot": 10,
    "cat": 0.4,
    "swirl": 0.05,
@@ -83,7 +87,9 @@
    "highlights": 0.36,
    "bloom": 0.09,
    "vignette": 0.35,
-   "grain": 0.08
+   "grain": 0.08,
+   "minFocus": 1.0,
+   "specSource": "Zeiss Planar 1.4/85 page (9 blades); The-Digital-Picture (rounded); Imaging Resource / photozone (1 m)"
   },
   {
    "id": "canon22",
@@ -94,7 +100,7 @@
    "maxF": 2.0,
    "sensorW": 22.3,
    "blades": 7,
-   "round": 0.7,
+   "round": 0.8,
    "rot": 0,
    "cat": 0.5,
    "swirl": 0.05,
@@ -104,7 +110,9 @@
    "highlights": 0.3,
    "bloom": 0.06,
    "vignette": 0.4,
-   "grain": 0.1
+   "grain": 0.1,
+   "minFocus": 0.15,
+   "specSource": "Canon EF-M 22mm f/2 STM spec (7-blade circular aperture, 0.15 m)"
   },
   {
    "id": "xf35",
@@ -115,7 +123,7 @@
    "maxF": 1.4,
    "sensorW": 23.5,
    "blades": 7,
-   "round": 0.55,
+   "round": 0.8,
    "rot": 0,
    "cat": 0.6,
    "swirl": 0.12,
@@ -125,7 +133,9 @@
    "highlights": 0.36,
    "bloom": 0.18,
    "vignette": 0.4,
-   "grain": 0.12
+   "grain": 0.12,
+   "minFocus": 0.28,
+   "specSource": "Fujifilm XF35mmF1.4 R spec (7 rounded blades, macro 0.28 m)"
   },
   {
    "id": "xf56",
@@ -146,7 +156,9 @@
    "highlights": 0.36,
    "bloom": 0.12,
    "vignette": 0.3,
-   "grain": 0.08
+   "grain": 0.08,
+   "minFocus": 0.5,
+   "specSource": "Fujifilm XF56mmF1.2 R WR spec (11 rounded blades, 0.5 m)"
   },
   {
    "id": "hassel120",
@@ -167,7 +179,9 @@
    "highlights": 0.3,
    "bloom": 0.06,
    "vignette": 0.25,
-   "grain": 0.06
+   "grain": 0.06,
+   "minFocus": 0.39,
+   "specSource": "B&H / Hasselblad HC Macro 4/120 II datasheet (0.39 m, 1:1). Blade count not published: estimate"
   },
   {
    "id": "helios44",
@@ -178,7 +192,7 @@
    "maxF": 2.0,
    "sensorW": 36,
    "blades": 8,
-   "round": 0.25,
+   "round": 0.3,
    "rot": 22,
    "cat": 0.75,
    "swirl": 0.85,
@@ -188,7 +202,9 @@
    "highlights": 0.42,
    "bloom": 0.33,
    "vignette": 0.5,
-   "grain": 0.18
+   "grain": 0.18,
+   "minFocus": 0.5,
+   "specSource": "Kamerastore / Pentax Forums (8 blades on 44-2, 0.45-0.5 m); early units had 13"
   },
   {
    "id": "noct50",
@@ -209,7 +225,8 @@
    "highlights": 0.48,
    "bloom": 0.42,
    "vignette": 0.65,
-   "grain": 0.15
+   "grain": 0.15,
+   "specSource": "Canon Camera Museum 50mm f/0.95 (10 blades). Minimum focus not found: no clamp"
   },
   {
    "id": "gm135",
@@ -220,7 +237,7 @@
    "maxF": 1.8,
    "sensorW": 36,
    "blades": 11,
-   "round": 1.0,
+   "round": 0.95,
    "rot": 0,
    "cat": 0.2,
    "swirl": 0.0,
@@ -230,7 +247,9 @@
    "highlights": 0.36,
    "bloom": 0.03,
    "vignette": 0.2,
-   "grain": 0.05
+   "grain": 0.05,
+   "minFocus": 0.7,
+   "specSource": "Ken Rockwell (11 rounded blades); Sony/B&H (0.7 m)"
   }
  ]
 }
