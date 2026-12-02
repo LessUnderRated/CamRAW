@@ -36,7 +36,7 @@ class CaptureTest(private val ctx: Context, private val mgr: CameraManager) {
     /** Try a real RAW capture on every target; returns results keyed by label. */
     fun runRaw(targets: List<CamTarget>): Map<String, RawOutcome> {
         Report.section("3. RAW CAPTURE TEST (real frames, third-party access)")
-        Report.line("  DNGs are saved to Pictures/CameraTesy so you can inspect them / send them for prototyping.")
+        Report.line("  DNGs are saved to Pictures/CamRaw so you can inspect them / send them for prototyping.")
         val out = linkedMapOf<String, RawOutcome>()
         for (t in targets) {
             val rawFormats = listOf(ImageFormat.RAW_SENSOR, ImageFormat.RAW10, ImageFormat.RAW12)
@@ -209,7 +209,7 @@ class CaptureTest(private val ctx: Context, private val mgr: CameraManager) {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraTesy")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
         }
         val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: throw RuntimeException("MediaStore insert failed")
@@ -217,7 +217,7 @@ class CaptureTest(private val ctx: Context, private val mgr: CameraManager) {
             dng.setOrientation(android.media.ExifInterface.ORIENTATION_NORMAL)
             ctx.contentResolver.openOutputStream(uri)!!.use { dng.writeImage(it, img) }
         }
-        return "Pictures/CameraTesy/$name"
+        return "Pictures/CamRaw/$name"
     }
 
     data class DepthInput(val bitmap: Bitmap, val fPx: Float, val fNote: String, val sensorOrientation: Int, val focusM: Float?)

@@ -215,13 +215,13 @@ class EditorActivity : Activity() {
                 val t0 = System.currentTimeMillis()
                 val out = r.render(l, params.copy(), phoneEq, 384, strips = true).bitmap
                 r.trim(); r.setImage(pv)
-                val name = "CameraTesy_${l.id}_${System.currentTimeMillis()}.jpg"
+                val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CameraTesy")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
                 })!!
                 contentResolver.openOutputStream(uri)!!.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved to Pictures/CameraTesy", Toast.LENGTH_SHORT).show() }
+                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
             } catch (t: Throwable) {
                 ui.post { spinner.visibility = View.GONE }; setPill("Save failed: ${t.message}")
                 try { r.trim(); r.setImage(pv) } catch (_: Throwable) {}

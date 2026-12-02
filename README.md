@@ -1,4 +1,4 @@
-# CameraTesy
+# CamRaw
 
 Personal project: lens emulation (Zeiss Planar / Leica Summilux-style rendering) on a Galaxy S26
 using RAW capture + Apple **Depth Pro 2** metric depth.

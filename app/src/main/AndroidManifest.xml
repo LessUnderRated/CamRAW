@@ -13,7 +13,7 @@
 
     <application
         android:name=".LensApp"
-        android:label="CameraTesy"
+        android:label="CamRaw"
         android:icon="@android:drawable/ic_menu_camera"
         android:largeHeap="true"
         android:extractNativeLibs="true"

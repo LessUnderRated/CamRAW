@@ -54,7 +54,7 @@ class ProbeActivity : Activity() {
             orientation = LinearLayout.VERTICAL; setPadding(pad, pad * 3, pad, pad); setBackgroundColor(Color.rgb(14, 14, 16))
         }
         root.addView(TextView(this).apply {
-            text = "CameraTesy Probe — Depth Pro 2 + RAW feasibility"
+            text = "CamRaw Probe — Depth Pro 2 + RAW feasibility"
             setTextColor(Color.WHITE); textSize = 17f; typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
@@ -126,7 +126,7 @@ class ProbeActivity : Activity() {
     private fun runAll() {
         Report.begin(filesDir)
         val t0 = System.currentTimeMillis()
-        Report.line("CameraTesy Probe ${packageManager.getPackageInfo(packageName, 0).versionName} — " +
+        Report.line("CamRaw Probe ${packageManager.getPackageInfo(packageName, 0).versionName} — " +
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date()))
         val mgr = getSystemService(CameraManager::class.java)
         val cap = CaptureTest(this, mgr)
@@ -170,7 +170,7 @@ class ProbeActivity : Activity() {
 
     private fun copy() {
         val text = currentLog()
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("CameraTesy log", text))
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("CamRaw log", text))
         toast("Copied ${text.length / 1024} KB")
     }
 
