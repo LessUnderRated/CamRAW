@@ -64,6 +64,14 @@ void main() {
     // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
     // glints keep their original value, so sharp areas never glow or sparkle.
     float defocus = smoothstep(1.5, 8.0, abs(coc));
-    lin *= 1.0 + uHighlights * 12.0 * defocus * pow(smoothstep(0.88, 1.0, m), 3.0);
+    // Only real lights (a near-clipped spot clearly brighter than its surround), not whole blown walls/windows:
+    // the old gate boosted every clipped area, which washed out bright scenes.
+    float ring = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.785398;
+        ring += dot(texture(uImage, uv + vec2(cos(a), sin(a)) * 10.0 / uRes).rgb, vec3(0.2126, 0.7152, 0.0722));
+    }
+    float isolated = smoothstep(0.12, 0.35, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring / 8.0);
+    lin *= 1.0 + uHighlights * 12.0 * defocus * pow(smoothstep(0.88, 1.0, m), 3.0) * isolated;
     o = vec4(lin, coc);
 }

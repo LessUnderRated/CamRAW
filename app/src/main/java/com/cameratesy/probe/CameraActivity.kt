@@ -13,6 +13,7 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageFormat
+import android.graphics.YuvImage
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RenderEffect
@@ -183,6 +184,7 @@ class CameraActivity : Activity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        rootView = root
         backdrop = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setRenderEffect(RenderEffect.createBlurEffect(90f, 90f, Shader.TileMode.CLAMP))
@@ -648,18 +650,20 @@ class CameraActivity : Activity() {
         val dark = exp0 >= 33_000_000L                                   // >= 1/30 s: low light, more frames
         val n = if (dark) BURST_MAX else 6
         val manual = manualSensor && exp0 > 0 && iso0 > 0
-        val gain = if (manual) 2f else 1f
         val expTime = if (manual) {
             val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
             (exp0 / 2).coerceAtLeast(range?.lower ?: 0L)
         } else 0L
         val isoUse = if (manual && expTime * 2 > exp0 + 1000) (iso0 / 2).coerceAtLeast(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50) else iso0
+        // the brightness the merge must restore: actual exposure*ISO ratio (exposure can be clamped to the sensor minimum)
+        val gain = if (manual && expTime > 0) ((exp0.toDouble() * iso0) / (expTime.toDouble() * isoUse)).toFloat().coerceIn(1f, 8f) else 1f
         val frames = ArrayList<BurstMerge.Frame>(); val ids = HashMap<Long, String?>(); val stamps = ArrayList<Long>()
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         toast(if (gain > 1f) "HDR+ · $n frames · -1 EV" else "Burst · $n frames")
         fun finish() {
             if (!done.compareAndSet(false, true)) return
             r.setOnImageAvailableListener(null, null)
+            ui.post { hidePreview() }
             // keep frames shot by the same physical lens as the first one
             val firstId = stamps.firstOrNull()?.let { ids[it] }
             val keep = frames.indices.filter { ids[stamps[it]].let { id -> id == null || firstId == null || id == firstId } }.map { frames[it] }
@@ -683,6 +687,7 @@ class CameraActivity : Activity() {
         r.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
             img.use { if (frames.size < n) { frames += toFrame(it); stamps += it.timestamp } }
+            if (frames.size == 1) showPreview(frames[0], sensorOrientation)
             if (frames.size >= n) finish()
         }, camH)
         val reqs = List(n) {
@@ -810,6 +815,28 @@ class CameraActivity : Activity() {
         }
         return RawDevelop.Input(w, h, data, cfa, black, white, gains, ccm, shading, mw, mh)
     }
+
+    private var previewView: ImageView? = null
+    private var rootView: FrameLayout? = null
+
+    /** The first frame, shown full-frame over the viewfinder while the rest of the burst is captured and merged. */
+    private fun showPreview(f: BurstMerge.Frame, rot: Int) {
+        val nv21 = ByteArray(f.w * f.h + f.w * f.h / 2)
+        System.arraycopy(f.y, 0, nv21, 0, f.w * f.h)
+        var o = f.w * f.h
+        for (i in f.v.indices) { nv21[o++] = f.v[i]; nv21[o++] = f.u[i] }
+        val out = java.io.ByteArrayOutputStream()
+        YuvImage(nv21, ImageFormat.NV21, f.w, f.h, null).compressToJpeg(android.graphics.Rect(0, 0, f.w, f.h), 85, out)
+        var bmp = BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
+        if (rot != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(rot.toFloat()) }, true)
+        ui.post {
+            hidePreview()
+            previewView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK); setImageBitmap(bmp) }
+            rootView?.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+    }
+
+    private fun hidePreview() { previewView?.let { rootView?.removeView(it) }; previewView = null }
 
     /** Copy a YUV_420_888 image into planar arrays (handles row/pixel strides) so the Image can be closed at once. */
     private fun toFrame(img: Image): BurstMerge.Frame {
