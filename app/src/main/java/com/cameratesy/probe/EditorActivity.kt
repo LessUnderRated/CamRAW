@@ -61,6 +61,11 @@ class EditorActivity : Activity() {
     private var depthOrig: DepthEngine.DepthMap? = null  // uncropped depth
     @Volatile private var curCrop = 1f
     private var preview: Bitmap? = null
+    private var previewShown: Bitmap? = null     // what "compare" shows (the Provia rendering for a linear RAW develop)
+    /** Photo is a linear RAW develop (CameraActivity RAW mode): display/depth input get the absolute Provia LUT. */
+    private var linear = false
+    private val provia by lazy { FilmSim.cpu(this, FilmSim.PROVIA, true) }
+    private fun disp(b: Bitmap): Bitmap = if (linear) provia.apply(b) else b
     private var depth: DepthEngine.DepthMap? = null
     private var renderer: GlRenderer? = null
     private var focusUv = floatArrayOf(0.5f, 0.5f)
@@ -97,6 +102,7 @@ class EditorActivity : Activity() {
         buildUi()
         val uri = intent.data ?: run { finish(); return }
         phoneEq = intent.getFloatExtra("phoneEq", 0f)
+        linear = intent.getBooleanExtra("linear", false)
         intent.getFloatArrayExtra("focus")?.let { if (it.size == 2) focusUv = it }
         work.execute { load(uri) }
     }
@@ -111,11 +117,12 @@ class EditorActivity : Activity() {
             val s = 1440f / max(bmp.width, bmp.height)
             val pv = if (s < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * s).toInt(), (bmp.height * s).toInt(), true) else bmp
             preview = pv
-            ui.post { image.setImageBitmap(pv); applyMatrix(); setBackdrop(pv) }
+            val shown = disp(pv); previewShown = shown
+            ui.post { image.setImageBitmap(shown); applyMatrix(); setBackdrop(shown) }
             DepthEngine.warmUp(this).get()
-            val d = DepthEngine.estimate(this, pv, phoneEq, params.lowLight)
+            val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
             depth = d; depthOrig = d
-            renderer = GlRenderer(this).also { it.setImage(pv); it.setDepth(d, pv) }
+            renderer = GlRenderer(this).also { it.linearSrc = linear; it.setImage(pv); it.setDepth(d, pv) }
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             val fromCamera = intent.getBooleanExtra("withSettings", false)
             ui.post {
@@ -172,7 +179,7 @@ class EditorActivity : Activity() {
             try {
                 val s = 1440f / max(fo.width, fo.height)
                 val pv = if (s < 1f) Bitmap.createScaledBitmap(fo, (fo.width * s).toInt(), (fo.height * s).toInt(), true) else fo
-                val d = DepthEngine.estimate(this, pv, phoneEq, params.lowLight)
+                val d = DepthEngine.estimate(this, disp(pv), phoneEq, params.lowLight)
                 depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
                 if (LensMath.cropFactor(lens ?: return@execute, params, phoneEq) <= 1.001f) {
                     renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
@@ -199,7 +206,8 @@ class EditorActivity : Activity() {
         curCrop = c; full = fc; preview = pv; depth = dc
         r.setImage(pv); r.setDepth(dc, pv)
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
-        ui.post { image.setImageBitmap(pv); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(pv) }
+        val shown = disp(pv); previewShown = shown
+        ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(shown) }
     }
 
     private fun renderLoop() {
@@ -668,7 +676,7 @@ class EditorActivity : Activity() {
 
         private val holdCheck = Runnable {
             if (multi) return@Runnable
-            comparing = true; preview?.let { image.setImageBitmap(it) }; invalidate()
+            comparing = true; previewShown?.let { image.setImageBitmap(it) }; invalidate()
         }
 
         private var lastMoveFocus = 0L

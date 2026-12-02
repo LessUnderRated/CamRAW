@@ -129,10 +129,12 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   pass(SH.flare, fl, {uBright: b1, uSoft: b3, uHBlur: b2}, {uRes: [bw, bh], uGhosts: p.flare || 0, uGhostCount: p.ghosts || 0, uHalo: (p.halo || 0) * (p.flare || 0),
        uCoat: p.coat || 0, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen, uStarRot: p.rot * Math.PI / 180, uStreak: p.streak || 0, uAspect: W / H});
   const fin = target(W, H, gl.RGBA8, gl.NEAREST);
-  let lutT = null;
-  if (p.sim) { const li = await loadImg('filmsim/' + p.sim + '.png'); lutT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
-  pass(SH.final, fin, lutT ? {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl, uLut: lutT} : {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl},
-       {uSimAmt: p.sim ? (p.simAmt ?? 1) : 0, uChrome: p.chrome || 0, uChromeBlue: p.chromeBlue || 0,uRes: [W, H], uLateral: p.lateral, uBloomAmt: p.bloom,
+  let lutT = null, baseT = null; const dir = p.abs ? 'filmsim/abs/' : 'filmsim/';   // p.abs: linear RAW develop (absolute LUTs, Provia base)
+  if (p.sim) { const li = await loadImg(dir + p.sim + '.png'); lutT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
+  if (p.abs) { const li = await loadImg('filmsim/abs/provia.png'); baseT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
+  const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
+  pass(SH.final, fin, ft,
+       {uAbs: p.abs ? 1 : 0, uSimAmt: p.sim ? (p.simAmt ?? 1) : 0, uChrome: p.chrome || 0, uChromeBlue: p.chromeBlue || 0,uRes: [W, H], uLateral: p.lateral, uBloomAmt: p.bloom,
        uFlareAmt: lens.focal > 0 ? 1 : 0, uHaze: p.haze || 0, uWarm: p.warm || 0, uDistort: L.distortK,
        uVignette: L.vignette, uGrain: p.grain, uSeed: 3.1});
   const px = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);

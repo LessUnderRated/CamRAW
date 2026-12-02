@@ -84,7 +84,9 @@ class GlRenderer(private val ctx: Context) {
     }
 
     private val luts by lazy { FilmSim.Cache(ctx) }
-    private fun lutTex(p: LensParams): Tex = Tex(if (p.sim > 0) luts.texture(p.sim) else 0, 1024, 32)
+    /** The photo is a linear RAW develop (absolute film LUTs, Provia base); see RawDevelop. */
+    @Volatile var linearSrc = false
+    private fun lutTex(p: LensParams): Tex = Tex(if (p.sim > 0) luts.texture(p.sim, linearSrc) else 0, 1024, 32)
 
     private fun newTex(w: Int, h: Int, filter: Int): Int {
         val t = IntArray(1); glGenTextures(1, t, 0); glBindTexture(GL_TEXTURE_2D, t[0])
@@ -222,8 +224,9 @@ class GlRenderer(private val ctx: Context) {
         pass("flare", fl, listOf("uBright" to b1, "uSoft" to b3, "uHBlur" to b2), flareUniforms(p, L, bres, w.toFloat() / hh))
 
         val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
-        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p)), mapOf(
-            "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
+        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
+            "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32)), mapOf(
+            "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
             "uGrain" to p.grain, "uSeed" to 3.1f), rows)

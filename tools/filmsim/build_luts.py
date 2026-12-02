@@ -6,7 +6,8 @@ so - like the repo's own 'Provia to Classic Neg' conversion LUTs - every sim is 
     rel(c) = sim(provia^-1(c)) + (c - provia(provia^-1(c)))   (residual for colours outside Provia's gamut)
 Classic Neg / Nostalgic Neg / Bleach Bypass use the repo's Provia-conversion LUTs directly.
 Acros is not in the repo: fitted to Fujifilm's own Provia vs Acros sample JPEGs (see below).
-Output: assets/filmsim/<id>.png, 32^3 LUT as a 1024x32 strip (slice b along x), sRGB in/out.
+Output: assets/filmsim/<id>.png (relative, for phone JPEGs) and assets/filmsim/abs/<id>.png (absolute, for the
+linear RAW develop), 32^3 LUT as a 1024x32 strip (slice b along x), sRGB in/out.
 usage: python build_luts.py <repo dir> <out dir>
 """
 import sys, os, numpy as np
@@ -63,4 +64,17 @@ y = lin @ ACROS_W
 ys = np.where(y <= 0.0031308, y * 12.92, 1.055 * np.clip(y, 0, 1) ** (1 / 2.4) - 0.055)
 t = np.interp(ys * 63, np.arange(64), ACROS_CURVE)
 save(np.repeat(t[..., None], 3, -1), os.path.join(out, 'acros.png'))
+
+# Absolute LUTs for the RAW path (CamRaw develops RAW_SENSOR to a linear-contrast sRGB image = abpy's intended input):
+# the repo's cubes as-is; Classic Neg / Nostalgic Neg / Bleach = conversion LUT after Provia; Acros = fitted curve after Provia.
+ab = os.path.join(out, 'abs'); os.makedirs(ab, exist_ok=True)
+for sid, name in [('provia', 'provia'), ('velvia', 'velvia'), ('astia', 'astia'), ('chrome', 'classic chrome'),
+                  ('neghi', 'pro neg hi'), ('negstd', 'pro neg std'), ('eterna', 'eterna'), ('reala', 'reala ace')]:
+    save(cube(name), os.path.join(ab, sid + '.png'))
+PG = np.clip(prov, 0, 1)
+for sid, name in [('classicneg', 'Classic Neg'), ('nostalgic', 'Nostalgic Neg'), ('bleach', 'Bleach Bypass')]:
+    save(interp(load_cube(os.path.join(repo, 'provia conversion luts', 'Provia to %s sRGB.cube' % name)), PG), os.path.join(ab, sid + '.png'))
+pl = np.where(PG <= 0.04045, PG / 12.92, ((PG + 0.055) / 1.055) ** 2.4) @ ACROS_W
+pls = np.where(pl <= 0.0031308, pl * 12.92, 1.055 * np.clip(pl, 0, 1) ** (1 / 2.4) - 0.055)
+save(np.repeat(np.interp(pls * 63, np.arange(64), ACROS_CURVE)[..., None], 3, -1), os.path.join(ab, 'acros.png'))
 print('ok')
