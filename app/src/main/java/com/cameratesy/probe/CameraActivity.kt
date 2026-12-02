@@ -350,7 +350,7 @@ class CameraActivity : Activity() {
 
     private fun pushLive() {
         val r = live ?: return
-        r.lens = lens; r.params = params.copy(); r.phoneEq = baseEq * zoom; r.focusNorm = focusNorm; r.enabled = liveOn
+        r.lens = lens; r.params = params.copy(); r.phoneEq = baseEq * zoom; r.zoom = zoom; r.focusNorm = focusNorm; r.enabled = liveOn
     }
 
     // ------------------------------------------------------------------ live renderer
@@ -508,8 +508,14 @@ class CameraActivity : Activity() {
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
     private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            val ae = res.get(CaptureResult.CONTROL_AE_STATE)
+            live?.aeSettled = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
             val id = res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: return
-            if (id != activePhysical) { activePhysical = id; ui.post { highlightZoom() } }
+            if (id != activePhysical) {
+                if (activePhysical != null) live?.notifyLensSwitch()      // lens hand-over: smooth it
+                activePhysical = id; ui.post { highlightZoom() }
+            }
         }
     }
 

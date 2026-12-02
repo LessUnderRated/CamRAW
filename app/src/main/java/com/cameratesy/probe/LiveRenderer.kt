@@ -42,6 +42,15 @@ class LiveRenderer(
     @Volatile var delayOverrideMs = -1f          // <0 = auto
     @Volatile var statsListener: ((String) -> Unit)? = null
     @Volatile var latestDepth: DepthEngine.DepthMap? = null; private set
+    // lens-switch smoothing inputs (from the camera's per-frame metadata)
+    @Volatile var zoom = 1f
+    @Volatile var aeSettled = true
+    fun notifyLensSwitch() = smoother.notifySwitch()
+    private val smoother = LensSwitchSmoother()
+    private var frozen: Tex? = null
+    private var frozenZoom = 1f
+    private var framesAfterSwitch = -1
+    private var fadeStartNs = 0L
 
     private val thread = HandlerThread("live-gl").apply { start() }
     private val h = Handler(thread.looper)
@@ -147,6 +156,8 @@ class LiveRenderer(
     // ------------------------------------------------------------------ per camera frame
 
     private val texM = FloatArray(16)
+    private val thumbBuf = ByteBuffer.allocateDirect(LensSwitchSmoother.TW * LensSwitchSmoother.TH * 4).order(ByteOrder.nativeOrder())
+    private val thumbBytes = ByteArray(LensSwitchSmoother.TW * LensSwitchSmoother.TH * 4)
 
     @Volatile var errorListener: ((Throwable) -> Unit)? = null
 
@@ -162,9 +173,36 @@ class LiveRenderer(
     private fun frame() {
         camST.updateTexImage(); camST.getTransformMatrix(texM)
         val now = System.nanoTime()
-        // 1) copy into the ring
+        // 0) tiny thumbnail of the raw frame -> photometric + spatial alignment state
+        val thumb = target("thumb", LensSwitchSmoother.TW, LensSwitchSmoother.TH, GL_RGBA8, GL_LINEAR)
+        val anyTex = ring.firstOrNull { it != null }?.id ?: thumb.id
+        pass("copy_oes", thumb.fbo, thumb.w, thumb.h, listOf("uOld" to anyTex), mapOf("uTexM" to texM,
+            "uRes" to floatArrayOf(thumb.w.toFloat(), thumb.h.toFloat()), "uGain" to floatArrayOf(1f, 1f, 1f),
+            "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f, "uOldScale" to 1f), oesTex)
+        thumbBuf.rewind(); glReadPixels(0, 0, thumb.w, thumb.h, GL_RGBA, GL_UNSIGNED_BYTE, thumbBuf)
+        thumbBuf.rewind(); thumbBuf.get(thumbBytes)
+        smoother.update(thumbBytes, now)
+        // 1) lens switch: freeze the last old-lens frame (it keeps following the zoom) and crossfade from it
+        //    once the new lens' auto-exposure has settled (or after 8 frames), over 260 ms with smoothstep
+        val prevIdx = (head - 1 + RING) % RING
+        if (smoother.switchedThisFrame && count > 0) ring[prevIdx]?.let { prev ->
+            val fz = frozen ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { frozen = it }
+            pass("copy", fz.fbo, RW, RH, listOf("uSrc" to prev.id), mapOf("uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()), "uFlipY" to 0f))
+            frozenZoom = zoom; framesAfterSwitch = 0; fadeStartNs = 0L
+        }
+        var frozenAlpha = 0f
+        if (framesAfterSwitch >= 0) {
+            framesAfterSwitch++
+            if (fadeStartNs == 0L && ((framesAfterSwitch >= 2 && aeSettled) || framesAfterSwitch >= 8)) fadeStartNs = now
+            frozenAlpha = if (fadeStartNs == 0L) 1f else {
+                val t = ((now - fadeStartNs) / 260e6f).coerceIn(0f, 1f); 1f - t * t * (3f - 2f * t)
+            }
+            if (fadeStartNs != 0L && frozenAlpha <= 0f) framesAfterSwitch = -1
+        }
         val slot = ring[head] ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { ring[head] = it }
-        pass("copy_oes", slot.fbo, RW, RH, emptyList(), mapOf("uTexM" to texM, "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()), "uGain" to floatArrayOf(1f, 1f, 1f), "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f), oesTex)   // neutral until the lens-switch smoother is wired in
+        pass("copy_oes", slot.fbo, RW, RH, listOf("uOld" to (frozen?.id ?: anyTex)), mapOf("uTexM" to texM,
+            "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()), "uGain" to smoother.gain, "uShift" to smoother.shift,
+            "uOldMix" to frozenAlpha, "uOldScale" to (zoom / frozenZoom)), oesTex)
         ringTime[head] = now
         val newest = head
         head = (head + 1) % RING; count = minOf(count + 1, RING)
