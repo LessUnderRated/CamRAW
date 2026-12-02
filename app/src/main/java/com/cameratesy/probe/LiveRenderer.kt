@@ -30,6 +30,7 @@ import kotlin.math.max
 class LiveRenderer(
     private val ctx: Context,
     private val output: SurfaceTexture, private var outW: Int, private var outH: Int,
+    @Volatile var rect: FloatArray,      // viewfinder rect in the window: x, top, w, h (px)
     private val onCameraSurface: (Surface) -> Unit,
 ) {
     // ---- state shared with the UI thread
@@ -104,7 +105,7 @@ class LiveRenderer(
             check(ok[0] != 0) { "shader $name: ${glGetShaderInfoLog(s)}" }; return s
         }
         val vs = sh(GL_VERTEX_SHADER, asset("fullscreen.vert"), "vert")
-        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz")) {
+        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient")) {
             val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
             progs[n] = p
@@ -138,7 +139,7 @@ class LiveRenderer(
         for ((n, v) in u) {
             val loc = glGetUniformLocation(p, n); if (loc < 0) continue
             when (v) { is Int -> glUniform1i(loc, v); is Float -> glUniform1f(loc, v)
-                is FloatArray -> if (v.size == 16) glUniformMatrix4fv(loc, 1, false, v, 0) else glUniform2f(loc, v[0], v[1]) }
+                is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); else -> glUniform2f(loc, v[0], v[1]) } }
         }
         glDrawArrays(GL_TRIANGLES, 0, 3)
     }
@@ -146,8 +147,6 @@ class LiveRenderer(
     // ------------------------------------------------------------------ per camera frame
 
     private val texM = FloatArray(16)
-    /** Edge fade (bottom, top) as a fraction of the view height: blends the preview into the blurred backdrop. */
-    private val fade = floatArrayOf(0.16f, 0.07f)
 
     @Volatile var errorListener: ((Throwable) -> Unit)? = null
 
@@ -219,6 +218,29 @@ class LiveRenderer(
         latestDepth = d
     }
 
+    /** Mipmapped offscreen viewfinder (rect-sized); composed to the full window each frame. */
+    private fun viewTarget(): Tex {
+        val w = maxOf(16, rect[2].toInt()); val hh = maxOf(16, rect[3].toInt())
+        targets["view"]?.let { if (it.w == w && it.h == hh) return it; glDeleteTextures(1, intArrayOf(it.id), 0); glDeleteFramebuffers(1, intArrayOf(it.fbo), 0) }
+        return newTex(w, hh, GL_RGBA8, GL_LINEAR_MIPMAP_LINEAR).also { targets["view"] = it }
+    }
+
+    private var ambFlip = false
+
+    private fun present(view: Tex) {
+        glBindTexture(GL_TEXTURE_2D, view.id); glGenerateMipmap(GL_TEXTURE_2D)
+        // ambient colour field: 16x24 dominant colours, temporally smoothed (ping-pong)
+        val aw = 16; val ah = 24
+        val a = target("amb0", aw, ah, GL_RGBA8, GL_LINEAR); val b = target("amb1", aw, ah, GL_RGBA8, GL_LINEAR)
+        val (dst, prev) = if (ambFlip) a to b else b to a; ambFlip = !ambFlip
+        val lod = (Math.log((view.w / aw.toDouble())) / Math.log(2.0)).toFloat()
+        pass("ambient", dst.fbo, aw, ah, listOf("uView" to view.id, "uPrev" to prev.id), mapOf(
+            "uRes" to floatArrayOf(aw.toFloat(), ah.toFloat()), "uLod" to lod, "uMix" to 0.12f))
+        pass("compose", 0, outW, outH, listOf("uView" to view.id, "uAmb" to dst.id), mapOf(
+            "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uRect" to rect, "uOpacity" to 0.45f))
+        EGL14.eglSwapBuffers(dpy, winSurf)
+    }
+
     fun currentDelayNs(): Double =
         if (delayOverrideMs >= 0f) delayOverrideMs * 1e6 else (latencyNs + 0.5 * periodNs).coerceIn(0.0, 250e6)
 
@@ -235,8 +257,9 @@ class LiveRenderer(
         val frame = ring[best] ?: return
         val ft = ringTime[best]
         if (!useDepth || depths.isEmpty() || l == null) {
-            pass("copy", 0, outW, outH, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uFlipY" to 1f, "uFade" to fade))
-            EGL14.eglSwapBuffers(dpy, winSurf); return
+            val v = viewTarget()
+            pass("copy", v.fbo, v.w, v.h, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uFlipY" to 0f))
+            present(v); return
         }
         // depth maps bracketing the frame time -> blend weight
         var a = depths.first(); var b = depths.first(); var w = 0f
@@ -252,12 +275,13 @@ class LiveRenderer(
         val uDK = a.fOverW * pp.depthScale
 
         if (pp.view != 0) {
-            pass("depthviz", 0, outW, outH, listOf("uImage" to frame.id, "uDepth" to a.tex.id, "uGuide" to frame.id), mapOf(
-                "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uDepthRes" to dres, "uEdge" to 80f * pp.edges,
+            val v = viewTarget()
+            pass("depthviz", v.fbo, v.w, v.h, listOf("uImage" to frame.id, "uDepth" to a.tex.id, "uGuide" to frame.id), mapOf(
+                "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uDepthRes" to dres, "uEdge" to 80f * pp.edges,
                 "uSpatial" to 0.7f / (pp.smooth * pp.smooth), "uStride" to maxOf(1f, pp.smooth * 1.5f), "uDK" to uDK,
                 "uFocusD" to focusD, "uRange" to pp.range, "uFarClip" to pp.farClip, "uMix" to (if (pp.view == 1) 1f else 0.55f),
-                "uLo" to 0f, "uHi" to 1f, "uFlipY" to 1f, "uFade" to fade))
-            EGL14.eglSwapBuffers(dpy, winSurf); return
+                "uLo" to 0f, "uHi" to 1f, "uFlipY" to 0f))
+            present(v); return
         }
         val L = LensMath.uniforms(l, pp, phoneEq, max(RW, RH))
         val prep = target("prep", RW, RH, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
@@ -282,10 +306,11 @@ class LiveRenderer(
         pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id), mapOf("uRes" to bres))
         pass("blur", b2.fbo, bw, bh, listOf("uSrc" to b1.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
         pass("blur", b1.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
-        pass("final", 0, outW, outH, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b1.id), mapOf(
-            "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
-            "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 1f, "uFade" to fade))
-        EGL14.eglSwapBuffers(dpy, winSurf)
+        val v = viewTarget()
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b1.id), mapOf(
+            "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
+            "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f))
+        present(v)
     }
 
     fun resize(nw: Int, nh: Int) { h.post { outW = nw; outH = nh } }

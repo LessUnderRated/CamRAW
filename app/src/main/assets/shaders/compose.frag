@@ -1,0 +1,29 @@
+#version 300 es
+// Camera screen compositor. Inside its rect: the sharp viewfinder. Everywhere else: an ambient glow made
+// of the frame's dominant colours (tiny colour field stretched over the whole screen, blurred, low opacity
+// over black), as in YouTube's ambient mode. Only colour carries over, never recognisable image content.
+precision highp float;
+uniform sampler2D uView;     // viewfinder (row 0 = top)
+uniform sampler2D uAmb;      // ambient colour field (row 0 = top)
+uniform vec2 uRes;           // window px
+uniform vec4 uRect;          // viewfinder rect: x, top, w, h (px, top-left origin)
+uniform float uOpacity;      // glow strength over black
+out vec4 o;
+void main() {
+    vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
+    vec2 suv = p / uRes;                                   // whole screen -> stretched colour field
+    vec2 r = vec2(0.09, 0.06);                             // extra blur on top of bilinear upscaling
+    vec3 amb = texture(uAmb, suv).rgb * 2.0;
+    for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.7853982;
+        amb += texture(uAmb, suv + r * vec2(cos(a), sin(a))).rgb;
+    }
+    vec3 glow = (amb / 10.0) * uOpacity;
+    vec2 uv = (p - uRect.xy) / uRect.zw;
+    // distance to the top/bottom edge only (the viewfinder spans the full width); outside horizontally = glow
+    float e = min(uv.y, 1.0 - uv.y) * uRect.w;
+    if (uv.x < 0.0 || uv.x > 1.0) e = -1.0;
+    float inside = smoothstep(0.0, 0.025 * uRect.w, e);   // short soft edge on the viewfinder
+    vec3 view = texture(uView, clamp(uv, 0.0, 1.0)).rgb;
+    o = vec4(mix(glow, view, inside), 1.0);
+}

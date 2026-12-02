@@ -81,7 +81,7 @@ class CameraActivity : Activity() {
     private var live: LiveRenderer? = null
     private var camSurface: Surface? = null
     private var liveSurface: Surface? = null
-    private var liveOk = true
+    private var liveOk = false   // separate backdrop stream no longer used: LiveRenderer composes the whole screen
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
@@ -157,7 +157,6 @@ class CameraActivity : Activity() {
             setRenderEffect(RenderEffect.createBlurEffect(90f, 90f, Shader.TileMode.CLAMP))
             colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.55f, 0.55f, 0.55f, 1f) })
         }
-        root.addView(backdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         liveBackdrop = TextureView(this).apply {
             setRenderEffect(RenderEffect.createColorFilterEffect(
                 ColorMatrixColorFilter(ColorMatrix().apply { setScale(0.55f, 0.55f, 0.55f, 1f) }),
@@ -172,12 +171,12 @@ class CameraActivity : Activity() {
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
         }
-        root.addView(liveBackdrop, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         val w = resources.displayMetrics.widthPixels
+        // Full-screen live view: viewfinder inside the rect, its own blurred continuation outside it.
+        preview = TextureView(this)
+        root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val box = FrameLayout(this)
-        preview = TextureView(this).apply { isOpaque = false }   // edges fade into the backdrop
-        box.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         reticle = Reticle(this)
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
@@ -322,10 +321,16 @@ class CameraActivity : Activity() {
 
     private fun startLive(st: SurfaceTexture, w: Int, h: Int) {
         live?.release()
-        live = LiveRenderer(this, st, w, h) { surf -> ui.post { camSurface = surf; openCamera() } }.also { r ->
+        live = LiveRenderer(this, st, w, h, viewRect()) { surf -> ui.post { camSurface = surf; openCamera() } }.also { r ->
             r.errorListener = { t -> ui.post { liveOn = false; styleLive(); Toast.makeText(this, "Live preview error: ${t.message} (saved to crash log)", Toast.LENGTH_LONG).show() } }
         }
         pushLive()
+    }
+
+    /** Viewfinder rectangle in the full-screen TextureView (x, top, w, h px). */
+    private fun viewRect(): FloatArray {
+        val w = resources.displayMetrics.widthPixels.toFloat()
+        return floatArrayOf(0f, 36 * dp, w, w * 4f / 3f)
     }
 
     private fun stopLive() { closeCamera(); live?.release(); live = null; camSurface = null }
@@ -333,8 +338,7 @@ class CameraActivity : Activity() {
     /** Blurred backdrop fallback (only if the 3-stream session isn't supported). */
     private fun refreshBackdrop() {
         if (isFinishing) return
-        if (!liveOk && preview.isAvailable) preview.getBitmap(48, 64)?.let { backdrop.setImageBitmap(it) }
-        ui.postDelayed({ refreshBackdrop() }, if (liveOk) 1000 else 120)
+        // no-op: the live renderer draws the blurred continuation itself
     }
 
     private fun highlightZoom() = zoomButtons.forEach { b ->

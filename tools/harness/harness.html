@@ -48,12 +48,32 @@ function pass(prog, out, texs, u) {
 }
 async function init() {
   const vs = await loadText('shaders/fullscreen.vert');
-  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy'])
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy', 'compose', 'ambient'])
     SH[n] = compile(vs, await loadText('shaders/' + n + '.frag'));
   window.LENSES = (await (await fetch('lenses.json')).json()).lenses;
   window.META = await (await fetch('data/meta.json')).json();
   window.DEPTH = new Float32Array(await (await fetch('data/depth.bin')).arrayBuffer());
   return 'ok';
+}
+// Camera-screen compositor check: photo as the viewfinder inside rect, blurred continuation outside.
+async function composeTest(photo, winW, winH, rect) {
+  const im = await loadImg(photo); const vw = rect[2], vh = rect[3];
+  const cv = document.createElement('canvas'); cv.width = vw; cv.height = vh; cv.getContext('2d').drawImage(im, 0, 0, vw, vh);
+  const t = tex(vw, vh, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, cv, gl.LINEAR_MIPMAP_LINEAR); gl.generateMipmap(gl.TEXTURE_2D);
+  const amb = target(16, 24, gl.RGBA8, gl.LINEAR), prev = target(16, 24, gl.RGBA8, gl.LINEAR);
+  pass(SH.ambient, amb, {uView: t, uPrev: prev}, {uRes: [16, 24], uLod: Math.log2(vw / 16), uMix: 1.0});
+  const out = target(winW, winH, gl.RGBA8, gl.NEAREST);
+  gl.useProgram(SH.compose); gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb); gl.viewport(0, 0, winW, winH);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t.t); gl.uniform1i(gl.getUniformLocation(SH.compose, 'uView'), 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, amb.t); gl.uniform1i(gl.getUniformLocation(SH.compose, 'uAmb'), 1);
+  gl.uniform1f(gl.getUniformLocation(SH.compose, 'uOpacity'), 0.45);
+  gl.uniform2f(gl.getUniformLocation(SH.compose, 'uRes'), winW, winH); gl.uniform4f(gl.getUniformLocation(SH.compose, 'uRect'), ...rect);
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const px = new Uint8Array(winW * winH * 4); gl.readPixels(0, 0, winW, winH, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  // window FBO rows are bottom-up: flip for display
+  const oc = document.createElement('canvas'); oc.width = winW; oc.height = winH; const ctx = oc.getContext('2d');
+  const id = new ImageData(winW, winH); for (let y = 0; y < winH; y++) id.data.set(px.subarray((winH - 1 - y) * winW * 4, (winH - y) * winW * 4), y * winW * 4);
+  ctx.putImageData(id, 0, 0); return oc.toDataURL('image/png');
 }
 async function loadImg(u) { const im = new Image(); im.src = u; await im.decode(); return im; }
 // render(photoUrl, W, lensId, params, focusUv) -> PNG data URL
