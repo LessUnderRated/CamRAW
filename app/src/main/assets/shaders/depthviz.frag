@@ -20,6 +20,16 @@ uniform float uHi;       // ... and to near end
 uniform float uFlipY;   // 1 when drawing straight to the window
 out vec4 o;
 
+// Soft transparent edges when drawing to the camera screen (window origin is bottom-left).
+uniform vec2 uFade;      // (bottom, top) fade heights as a fraction of the view; 0 = none
+float edgeAlpha() {
+    float y = gl_FragCoord.y / uRes.y;
+    float a = 1.0;
+    if (uFade.x > 0.0) a *= smoothstep(0.0, uFade.x, y);
+    if (uFade.y > 0.0) a *= smoothstep(0.0, uFade.y, 1.0 - y);
+    return a;
+}
+
 vec3 turbo(float x) {
     vec4 v4 = vec4(1.0, x, x * x, x * x * x);
     vec2 v2 = v4.zw * v4.z;
@@ -56,5 +66,6 @@ void main() {
     float dInv = abs(1.0 / uFocusD - 1.0 / D);
     float band = max(uRange / uFocusD, 0.015 / uFocusD);                // show at least a thin focus plane
     col = mix(col, vec3(1.0), 0.85 * (1.0 - smoothstep(band * 0.85, band * 1.15, dInv)));   // in focus = white
-    o = vec4(mix(c, col, uMix), 1.0);
+    float ea = edgeAlpha();
+    o = vec4(mix(c, col, uMix) * ea, ea);
 }

@@ -176,7 +176,7 @@ class CameraActivity : Activity() {
 
         val w = resources.displayMetrics.widthPixels
         val box = FrameLayout(this)
-        preview = TextureView(this)
+        preview = TextureView(this).apply { isOpaque = false }   // edges fade into the backdrop
         box.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         reticle = Reticle(this)
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))

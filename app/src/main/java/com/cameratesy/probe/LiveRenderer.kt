@@ -78,7 +78,7 @@ class LiveRenderer(
         val v = IntArray(2); EGL14.eglInitialize(dpy, v, 0, v, 1)
         val cfgs = arrayOfNulls<EGLConfig>(1); val n = IntArray(1)
         EGL14.eglChooseConfig(dpy, intArrayOf(EGL14.EGL_RENDERABLE_TYPE, 0x40, EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
-            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_NONE), 0, cfgs, 0, 1, n, 0)
+            EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8, EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8, EGL14.EGL_NONE), 0, cfgs, 0, 1, n, 0)
         eglCtx = EGL14.eglCreateContext(dpy, cfgs[0], EGL14.EGL_NO_CONTEXT, intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 3, EGL14.EGL_NONE), 0)
         winSurf = EGL14.eglCreateWindowSurface(dpy, cfgs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
         EGL14.eglMakeCurrent(dpy, winSurf, winSurf, eglCtx)
@@ -146,6 +146,8 @@ class LiveRenderer(
     // ------------------------------------------------------------------ per camera frame
 
     private val texM = FloatArray(16)
+    /** Edge fade (bottom, top) as a fraction of the view height: blends the preview into the blurred backdrop. */
+    private val fade = floatArrayOf(0.16f, 0.07f)
 
     @Volatile var errorListener: ((Throwable) -> Unit)? = null
 
@@ -233,7 +235,7 @@ class LiveRenderer(
         val frame = ring[best] ?: return
         val ft = ringTime[best]
         if (!useDepth || depths.isEmpty() || l == null) {
-            pass("copy", 0, outW, outH, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uFlipY" to 1f))
+            pass("copy", 0, outW, outH, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uFlipY" to 1f, "uFade" to fade))
             EGL14.eglSwapBuffers(dpy, winSurf); return
         }
         // depth maps bracketing the frame time -> blend weight
@@ -254,7 +256,7 @@ class LiveRenderer(
                 "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uDepthRes" to dres, "uEdge" to 80f * pp.edges,
                 "uSpatial" to 0.7f / (pp.smooth * pp.smooth), "uStride" to maxOf(1f, pp.smooth * 1.5f), "uDK" to uDK,
                 "uFocusD" to focusD, "uRange" to pp.range, "uFarClip" to pp.farClip, "uMix" to (if (pp.view == 1) 1f else 0.55f),
-                "uLo" to 0f, "uHi" to 1f, "uFlipY" to 1f))
+                "uLo" to 0f, "uHi" to 1f, "uFlipY" to 1f, "uFade" to fade))
             EGL14.eglSwapBuffers(dpy, winSurf); return
         }
         val L = LensMath.uniforms(l, pp, phoneEq, max(RW, RH))
@@ -282,7 +284,7 @@ class LiveRenderer(
         pass("blur", b1.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
         pass("final", 0, outW, outH, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b1.id), mapOf(
             "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
-            "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 1f))
+            "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 1f, "uFade" to fade))
         EGL14.eglSwapBuffers(dpy, winSurf)
     }
 

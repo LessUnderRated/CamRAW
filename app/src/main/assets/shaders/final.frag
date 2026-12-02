@@ -13,6 +13,16 @@ uniform float uSeed;
 uniform float uFlipY;   // 1 when drawing straight to the window
 out vec4 o;
 
+// Soft transparent edges when drawing to the camera screen (window origin is bottom-left).
+uniform vec2 uFade;      // (bottom, top) fade heights as a fraction of the view; 0 = none
+float edgeAlpha() {
+    float y = gl_FragCoord.y / uRes.y;
+    float a = 1.0;
+    if (uFade.x > 0.0) a *= smoothstep(0.0, uFade.x, y);
+    if (uFade.y > 0.0) a *= smoothstep(0.0, uFade.y, 1.0 - y);
+    return a;
+}
+
 float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
 
 vec3 smoothFetch(vec2 uv, float k) {
@@ -49,5 +59,6 @@ void main() {
     float n = (hash(gl_FragCoord.xy + uSeed) + hash(gl_FragCoord.yx * 1.37 + uSeed) - 1.0);
     float lum = dot(s, vec3(0.299, 0.587, 0.114));
     s += n * uGrain * 0.09 * (0.35 + lum * (1.0 - lum) * 2.6);
-    o = vec4(clamp(s, 0.0, 1.0), 1.0);
+    float ea = edgeAlpha();
+    o = vec4(clamp(s, 0.0, 1.0) * ea, ea);   // premultiplied
 }
