@@ -134,7 +134,7 @@ class CameraActivity : Activity() {
         lenses = Lens.loadAll(this)
         lens = lenses.firstOrNull { it.id == Shared.lensId } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
         lens?.let { params.applyLens(it) }
-        Shared.params?.let { copyInto(it, params) }
+        Shared.params?.let { params.copyFrom(it) }
         buildUi()
         DepthEngine.warmUp(this)
         CrashLog.showIfAny(this)
@@ -316,27 +316,22 @@ class CameraActivity : Activity() {
         lensBtn.setImageBitmap(try { assets.open("lensimg/${l.id}.webp").use { BitmapFactory.decodeStream(it) } } catch (_: Throwable) { null })
     }
 
+    private val carousel by lazy {
+        LensCarousel(this).apply {
+            onSelect = { i -> lenses.getOrNull(i)?.let { selectLens(it) } }   // live: the view updates as each lens passes the centre
+        }
+    }
+
+    /** Lens button: swaps the arc dial for a centred lens wheel (tap the button again to return). */
     private fun toggleLensStrip() {
         if (lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE; return }
-        lensStripBox.removeAllViews()
-        val sc = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding((8 * dp).toInt(), 0, (8 * dp).toInt(), 0) }
-        for (l in lenses) {
-            val on = l.id == lens?.id
-            val item = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
-                setPadding((4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt())
-                background = if (on) GradientDrawable().apply { cornerRadius = 14 * dp; setColor(Color.argb(70, 255, 255, 255)) } else null
-                setOnClickListener { selectLens(l); toggleLensStrip() }
-            }
-            item.addView(ImageView(this).apply {
-                setImageBitmap(try { assets.open("lensimg/${l.id}.webp").use { BitmapFactory.decodeStream(it) } } catch (_: Throwable) { null })
-            }, LinearLayout.LayoutParams((52 * dp).toInt(), (52 * dp).toInt()))
-            item.addView(TextView(this).apply { text = l.label; setTextColor(Color.WHITE); textSize = 10.5f; typeface = android.graphics.Typeface.DEFAULT_BOLD; maxLines = 1; gravity = Gravity.CENTER })
-            item.addView(TextView(this).apply { text = if (l.isNative) "phone" else "${l.focal.toInt()}mm f/${fmtF(l.maxF)}"; setTextColor(Color.argb(160, 255, 255, 255)); textSize = 9.5f; gravity = Gravity.CENTER })
-            row.addView(item, LinearLayout.LayoutParams((82 * dp).toInt(), WRAP_CONTENT))
-        }
-        sc.addView(row); lensStripBox.addView(sc, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER_VERTICAL))
+        if (carousel.items.isEmpty()) {
+            carousel.setItems(lenses.map { l ->
+                LensCarousel.Item(l.label, if (l.isNative) "phone lens" else "${l.focal.toInt()}mm  f/${fmtF(l.maxF)}" + (if (l.squeeze > 1.01f) "  ${l.squeeze}× ana" else ""),
+                    try { assets.open("lensimg/${l.id}.webp").use { BitmapFactory.decodeStream(it) } } catch (_: Throwable) { null })
+            }, lenses.indexOfFirst { it.id == lens?.id }.coerceAtLeast(0))
+        } else carousel.setSelected(lenses.indexOfFirst { it.id == lens?.id }.coerceAtLeast(0))
+        if (carousel.parent == null) lensStripBox.addView(carousel, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER_VERTICAL))
         lensStripBox.visibility = View.VISIBLE; dialBox.visibility = View.INVISIBLE
     }
 

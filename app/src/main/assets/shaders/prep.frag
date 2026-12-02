@@ -21,6 +21,8 @@ uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), defa
 uniform float uFarClip;
 uniform float uStride;     // SMOOTH: kernel footprint in depth texels (support grows with SMOOTH)     // meters; distances beyond are clipped (sky)
 uniform float uRange;       // FOCUS RANGE: half-width of the sharp zone, as a fraction of 1/S
+uniform float uFieldSoft;   // px of blur at the frame corner for in-focus subjects (coma/field curvature)
+uniform float uDiffPx;      // diffraction blur radius px (Airy, grows with f-number)
 out vec4 o;
 
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
@@ -52,6 +54,10 @@ void main() {
     float band = uRange / uFocusD;
     float dEff = sign(dInv) * max(abs(dInv) - band, 0.0);
     float coc = clamp(uCocK * uFocusD * dEff, -uMaxCoc, uMaxCoc);
+    // Off-axis aberrations and diffraction add a blur floor in quadrature (even for in-focus subjects).
+    vec2 fq = (uv * 2.0 - 1.0) * vec2(uRes.x / uRes.y, 1.0) / length(vec2(uRes.x / uRes.y, 1.0));
+    float floorPx = length(vec2(uFieldSoft * dot(fq, fq), uDiffPx));
+    if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
     vec3 lin = toLin(c) * exp2(uExposure);
     float m = max(max(c.r, c.g), c.b);

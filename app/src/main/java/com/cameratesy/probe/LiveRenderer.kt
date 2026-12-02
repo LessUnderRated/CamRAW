@@ -114,7 +114,7 @@ class LiveRenderer(
             check(ok[0] != 0) { "shader $name: ${glGetShaderInfoLog(s)}" }; return s
         }
         val vs = sh(GL_VERTEX_SHADER, asset("fullscreen.vert"), "vert")
-        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient")) {
+        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient", "flare")) {
             val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
             progs[n] = p
@@ -326,7 +326,8 @@ class LiveRenderer(
         pass("prep", prep.fbo, RW, RH, listOf("uImage" to frame.id, "uDepth" to a.tex.id, "uDepth2" to b.tex.id, "uGuide" to frame.id), mapOf(
             "uRes" to res, "uDepthRes" to dres, "uDK" to uDK, "uDepthMix" to w, "uFocusD" to focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc,
             "uHighlights" to pp.highlights, "uExposure" to pp.exposure, "uEdge" to 80f * pp.edges, "uSpatial" to 0.7f / (pp.smooth * pp.smooth),
-            "uStride" to maxOf(1f, pp.smooth * 1.5f), "uFarClip" to pp.farClip, "uRange" to pp.range))
+            "uStride" to maxOf(1f, pp.smooth * 1.5f), "uFarClip" to pp.farClip, "uRange" to pp.range,
+            "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
         val tw = ceil(RW / 8.0).toInt(); val th = ceil(RH / 8.0).toInt()
         val t1 = target("tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target("tile2", tw, th, GL_R16F, GL_NEAREST)
@@ -337,15 +338,20 @@ class LiveRenderer(
         val bok = target("bokeh", RW, RH, GL_RGBA16F, GL_LINEAR)
         pass("bokeh", bok.fbo, RW, RH, listOf("uSrc" to prep.id, "uTileMax" to t1.id), mapOf(
             "uRes" to res, "uTaps" to 64, "uSeed" to 1.7f, "uBlades" to pp.blades, "uRot" to Math.toRadians(pp.rot.toDouble()).toFloat(),
-            "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp))
+            "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp,
+            "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze, "uAstig" to pp.astig))
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
-        pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id), mapOf("uRes" to bres))
+        pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
+        val b3 = target("bloom3", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("blur", b2.fbo, bw, bh, listOf("uSrc" to b1.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
-        pass("blur", b1.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        pass("blur", b3.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
+        pass("flare", fl.fbo, bw, bh, listOf("uBright" to b1.id, "uSoft" to b3.id, "uHBlur" to b2.id), GlRenderer.flareUniforms(pp, L, bres, RW.toFloat() / RH))
         val v = viewTarget()
-        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b1.id), mapOf(
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id), mapOf(
+            "uFlareAmt" to (if (l.isNative) 0f else 1f), "uHaze" to pp.haze, "uWarm" to pp.warm, "uDistort" to L.distortK,
             "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
             "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f))
         present(v)

@@ -73,7 +73,7 @@ class GlRenderer(private val ctx: Context) {
 
     private fun compileAll() {
         val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
-        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz")) {
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "flare")) {
             val p = glCreateProgram()
             glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
@@ -191,6 +191,7 @@ class GlRenderer(private val ctx: Context) {
         pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
+            "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
@@ -204,17 +205,22 @@ class GlRenderer(private val ctx: Context) {
         val bok = target("bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
         pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
             "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
-            "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp), rows)
+            "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp,
+            "uOnion" to p.onion, "uApod" to p.apod, "uSqueeze" to p.squeeze, "uAstig" to p.astig), rows)
 
         val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
-        pass("bright", b1, listOf("uSrc" to bok), mapOf("uRes" to bres))
+        pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
+        val b3 = target("bloom3", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
-        pass("blur", b1, listOf("uSrc" to b2), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
+        pass("flare", fl, listOf("uBright" to b1, "uSoft" to b3, "uHBlur" to b2), flareUniforms(p, L, bres, w.toFloat() / hh))
 
         val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
-        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b1), mapOf(
+        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl), mapOf(
+            "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
             "uGrain" to p.grain, "uSeed" to 3.1f), rows)
 
@@ -228,6 +234,13 @@ class GlRenderer(private val ctx: Context) {
         val err = glGetError()
         check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)}" }
         return Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
+    }
+
+    companion object {
+        fun flareUniforms(p: LensParams, L: LensMath.U, res: FloatArray, aspect: Float): Map<String, Any> = mapOf(
+            "uRes" to res, "uGhosts" to p.flare, "uGhostCount" to p.ghosts, "uHalo" to p.halo * p.flare, "uCoat" to p.coat,
+            "uStars" to L.starAmt, "uStarN" to L.starN, "uStarLen" to L.starLen, "uStarRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
+            "uStreak" to p.streak, "uAspect" to aspect)
     }
 
     /** Free the big full-resolution targets after an export. */

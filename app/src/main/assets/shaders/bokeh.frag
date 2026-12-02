@@ -18,6 +18,10 @@ uniform float uCat;          // cat's eye (mechanical vignetting) 0..1
 uniform float uSwirl;        // 0..1 tangential stretch toward the edge
 uniform float uRim;          // -1..1 spherical aberration (+ = bright rim behind focus)
 uniform float uDisp;         // longitudinal CA, px of CoC
+uniform float uOnion;        // 0..1 onion-ring texture inside bokeh (aspherical elements)
+uniform float uApod;         // 0..1 apodization (soft, feathered disc edge)
+uniform float uSqueeze;      // anamorphic squeeze (1 = spherical, 1.33/2.0 = oval discs)
+uniform float uAstig;        // 0..1 off-axis astigmatism (tangential stretch toward the edge)
 out vec4 o;
 
 const float GA = 2.39996323;
@@ -43,13 +47,14 @@ float shapeR(vec2 u, vec2 q) {
         vec2 rd = q / ql;
         float ur = dot(u, rd);
         float ut = u.x * -rd.y + u.y * rd.x;
-        float sr = 1.0 - uSwirl * 0.8 * pow(ql, 1.5);        // squash radially -> swirl
+        float sr = max(1.0 - uSwirl * 0.8 * pow(ql, 1.5) - uAstig * 0.45 * ql * ql, 0.2);   // swirl / astigmatism
         r *= inversesqrt((ur * ur) / (sr * sr) + ut * ut);
         vec2 c = rd * (uCat * 1.25 * pow(ql, 1.6));          // second (rear) pupil offset
         float uc = dot(u, c);
         float disc = uc * uc - dot(c, c) + 1.0;
         r = min(r, uc + sqrt(max(disc, 0.0)));
     }
+    if (uSqueeze > 1.001) r *= inversesqrt(u.x * u.x * uSqueeze * uSqueeze + u.y * u.y);   // oval (taller than wide)
     return max(r, 0.05);
 }
 
@@ -95,6 +100,9 @@ void main() {
         vec3 rn = clamp(d / edge, 0.0, 1.0);
         float sa = uRim * sign(c) * smoothstep(1.0, 5.0, abs(c));
         vec3 prof = max(vec3(0.0), 1.0 + sa * (2.0 * rn * rn - 1.0));
+        float big = smoothstep(2.0, 6.0, abs(c));
+        prof *= 1.0 + uOnion * 0.6 * big * sin(rn * rn * 18.0);             // onion rings
+        prof *= mix(vec3(1.0), exp(-3.0 * rn * rn), uApod * big);            // apodization
         vec3 area = PI * rc * rc;
         vec3 w = cov * prof / area;
 

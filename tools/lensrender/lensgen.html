@@ -182,6 +182,11 @@ const LENSES = {
   gm135: { sections: [{ r: 28, h: 4, mat: M.chrome }, { r: 40, h: 34, mat: M.satin, band: [n('G', 0.5, '#e86a2a', 96, 800)] },
                       { r: 44, h: 42, mat: () => M.rubber(140) }, { r: 44.7, h: 40, mat: M.satin, band: [n('SONY', 0.5, '#e8e8e8', 78, 700), n('FE 1.8/135 GM', 0.6, '#cfcfcf', 58, 500)] }],
            front: { r: 43.8, glassR: 31, wall: 1.6, depth: 9, sag: 6, coat: [160, 420], text: 'SONY  FE 1.8/135 GM  82', textColor: '#e2e2e2', textR: 0.86, textSize: 56 } },
+  sirui50a: { sections: [{ r: 23, h: 3, mat: M.chrome }, { r: 31, h: 8, mat: M.satin, band: [n('SIRUI', 0.5, '#f0f0f0', 80, 700)] },
+                         { r: 33, h: 16, mat: () => M.ribbed(200), band: scale(['∞', '3', '1.5', '1', '.85'], '#e8a23a', 0.5, 0.035) },
+                         { r: 32, h: 3, mat: M.satin }, { r: 33, h: 10, mat: () => M.ribbed(200), band: scale(['16', '8', '4', '2.8', '1.8'], '#f0f0f0', 0.5, 0.035) },
+                         { r: 34, h: 9, mat: M.satin, band: [n('1.33x ANAMORPHIC', 0.5, '#e8a23a', 62, 600)] }],
+             front: { r: 33.2, glassR: 24, wall: 1.4, depth: 6, sag: 4.6, coat: [420, 470], coat2: [440, 500], text: 'SIRUI  50mm  1:1.8  1.33x  ANAMORPHIC', textColor: '#e6e6e6', textR: 0.8, textSize: 56 } },
 };
 
 // ---------- scene ----------

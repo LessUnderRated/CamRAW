@@ -41,6 +41,7 @@ import android.widget.Toast
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.max
+import kotlin.math.abs
 import kotlin.math.min
 
 /** Lens editor: presets + BLUR / CHROMA / SWIRL / SHAPE / LIGHT controls, tap-to-focus, hold to compare, save. */
@@ -336,7 +337,7 @@ class EditorActivity : Activity() {
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
-        for (t in listOf("PRESET", "BLUR", "DEPTH", "CHROMA", "SWIRL", "SHAPE", "LIGHT")) {
+        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
             tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
                 tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
@@ -439,6 +440,27 @@ class EditorActivity : Activity() {
             Ctl("ROUNDNESS", get = { it.round }, set = { p, v -> p.round = v }),
             Ctl("ROTATION", 0f, 60f, 0f, listOf("0°", "15°", "30°", "45°", "60°"), { it.rot }, { p, v -> p.rot = v }, fmt = { "${Math.round(it)}°" }),
             Ctl("RIM", -1f, 1f, 0f, pm5, { it.rim }, { p, v -> p.rim = v }),
+            Ctl("ONION", get = { it.onion }, set = { p, v -> p.onion = v }, fmt = { if (it < 0.01f) "none" else String.format(Locale.US, "%.2f · aspherical rings", it) }),
+            Ctl("APODIZE", get = { it.apod }, set = { p, v -> p.apod = v }, fmt = { if (it < 0.01f) "hard edge" else String.format(Locale.US, "%.2f · feathered", it) }),
+            Ctl("SQUEEZE", 1f, 2f, 1f, listOf("1×", "1.25", "1.5", "1.75", "2×"), { it.squeeze }, { p, v -> p.squeeze = v },
+                fmt = { if (it < 1.01f) "spherical" else String.format(Locale.US, "%.2f× anamorphic", it) }),
+        )
+        "FLARE" -> listOf(
+            Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),
+            Ctl("COUNT", 0f, 8f, 0f, listOf("0", "2", "4", "6", "8"), { it.ghosts }, { p, v -> p.ghosts = Math.round(v).toFloat() }, fmt = { "${Math.round(it)} reflections" }),
+            Ctl("HALO", get = { it.halo }, set = { p, v -> p.halo = v }),
+            Ctl("COATING", get = { it.coat }, set = { p, v -> p.coat = v }, labels = listOf("multi", "", "", "", "single"),
+                fmt = { if (it < 0.5f) "multicoat · green/magenta" else "single coat · amber" }),
+            Ctl("SUNSTAR", get = { it.stars }, set = { p, v -> p.stars = v }, fmt = { String.format(Locale.US, "%.2f · stronger stopped down", it) }),
+            Ctl("STREAK", get = { it.streak }, set = { p, v -> p.streak = v }),
+            Ctl("HAZE", get = { it.haze }, set = { p, v -> p.haze = v }),
+        )
+        "OPTICS" -> listOf(
+            Ctl("DISTORTION", -3f, 3f, 0f, listOf("-3%", "pin", "0", "barrel", "+3%"), { it.distort }, { p, v -> p.distort = v },
+                fmt = { if (abs(it) < 0.05f) "none" else String.format(Locale.US, "%.1f%% %s", abs(it), if (it > 0) "barrel" else "pincushion") }),
+            Ctl("FIELD", get = { it.field }, set = { p, v -> p.field = v }, fmt = { String.format(Locale.US, "%.2f · corner softness", it) }),
+            Ctl("ASTIGMATISM", get = { it.astig }, set = { p, v -> p.astig = v }),
+            Ctl("WARMTH", -1f, 1f, 0f, listOf("cool", "", "0", "", "warm"), { it.warm }, { p, v -> p.warm = v }),
         )
         "LIGHT" -> listOf(
             Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
