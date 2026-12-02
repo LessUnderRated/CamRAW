@@ -80,7 +80,10 @@ void main() {
         }
         vec2 suv = uv + off / uRes;
         float c = texelFetch(uSrc, clamp(ivec2(suv * uRes), ivec2(0), lim), 0).a;
-        vec4 s = vec4(textureLod(uSrc, suv, lod).rgb, c);
+        // Pre-filter only as much as this sample's OWN blur allows: sharp samples (and the centre pixel)
+        // read full detail; strongly defocused ones read the footprint-averaged colour.
+        float tl = i == 0 ? 0.0 : clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
+        vec4 s = vec4(textureLod(uSrc, suv, tl).rgb, c);
         float d = length(off);
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
         vec2 q = (suv * 2.0 - 1.0) * fieldScale;
