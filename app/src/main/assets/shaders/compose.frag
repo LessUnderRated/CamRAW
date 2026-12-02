@@ -27,7 +27,14 @@ void main() {
     // distance to the top/bottom edge only (the viewfinder spans the full width); outside horizontally = glow
     float e = min(uv.y, 1.0 - uv.y) * uRect.w;
     if (uv.x < 0.0 || uv.x > 1.0) e = -1.0;
-    float inside = smoothstep(0.0, 0.025 * uRect.w, e);   // short soft edge on the viewfinder
-    vec3 view = texture(uView, clamp(uv, 0.0, 1.0)).rgb;
-    o = vec4(mix(glow, view, inside), 1.0);
+    vec2 cuv = clamp(uv, 0.0, 1.0);
+    if (e < 0.0) { o = vec4(glow, 1.0); return; }
+    // Bottom edge: tall progressive transition (image softens via mip blur, then melts into the glow).
+    // Top edge: short soft fade.
+    float eb = (1.0 - uv.y) * uRect.w, et = uv.y * uRect.w;
+    float kb = 1.0 - smoothstep(0.0, 0.12 * uRect.w, eb);
+    float kt = 1.0 - smoothstep(0.0, 0.025 * uRect.w, et);
+    vec3 view = textureLod(uView, cuv, kb * 5.0).rgb;
+    float k = max(kb * kb * (3.0 - 2.0 * kb), kt);
+    o = vec4(mix(view, glow, k), 1.0);
 }
