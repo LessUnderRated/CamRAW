@@ -29,7 +29,7 @@ object DepthEngine {
     private const val MODEL = "models/depthpro2-s_480x640.onnx"
 
     /** Upright depth map: [norm] is inverse depth / invMax; metric depth D = uDK / norm (meters). */
-    class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String) {
+    class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String, val enhanced: Boolean = false) {
         /** Centre crop by factor [c] (>= 1), keeping metric scale. */
         fun crop(c: Float): DepthMap {
             if (c <= 1.001f) return this
@@ -37,7 +37,7 @@ object DepthEngine {
             val x0 = (w - cw) / 2; val y0 = (h - ch) / 2
             val out = FloatArray(cw * ch)
             for (y in 0 until ch) System.arraycopy(norm, (y0 + y) * w + x0, out, y * cw, cw)
-            return DepthMap(cw, ch, out, uDK, ms, backend)
+            return DepthMap(cw, ch, out, uDK, ms, backend, enhanced)
         }
         fun metersAt(u: Float, v: Float): Float {
             val x = (u * (w - 1)).toInt().coerceIn(0, w - 1); val y = (v * (h - 1)).toInt().coerceIn(0, h - 1)
@@ -118,7 +118,54 @@ object DepthEngine {
      * Estimate depth for [bmp] (upright). [phoneEq] is the 35mm-equivalent focal length of the photo.
      * Portrait photos are rotated to landscape for the model and the result rotated back.
      */
-    fun estimate(ctx: Context, bmp: Bitmap, phoneEq: Float): DepthMap {
+    /** Mean luminance (0..1) of a bitmap, sampled sparsely. */
+    fun meanLuma(b: Bitmap): Float {
+        val w = b.width; val h = b.height; var s = 0.0; var n = 0
+        val px = IntArray(w * h).also { b.getPixels(it, 0, w, 0, 0, w, h) }
+        var i = 0
+        while (i < px.size) { val c = px[i]; s += (0.299 * ((c shr 16) and 255) + 0.587 * ((c shr 8) and 255) + 0.114 * (c and 255)) / 255.0; n++; i += 7 }
+        return (s / n).toFloat()
+    }
+
+    /**
+     * CLAHE (contrast-limited adaptive histogram equalisation) on luminance, 8x8 tiles, clip limit 2.5,
+     * bilinear blend of tile mappings; colour is kept by scaling RGB with Y'/Y. Used to help the depth
+     * model on dark scenes (CLAHE is the classical still-image low-light enhancement).
+     */
+    fun clahe(px: IntArray, w: Int, h: Int, tiles: Int = 8, clip: Float = 2.5f) {
+        val y = IntArray(px.size) { i -> val c = px[i]; ((77 * ((c shr 16) and 255) + 150 * ((c shr 8) and 255) + 29 * (c and 255)) shr 8) }
+        val tw = (w + tiles - 1) / tiles; val th = (h + tiles - 1) / tiles
+        val maps = Array(tiles * tiles) { IntArray(256) }
+        for (ty in 0 until tiles) for (tx in 0 until tiles) {
+            val hist = IntArray(256); var n = 0
+            for (yy in ty * th until minOf(h, (ty + 1) * th)) for (xx in tx * tw until minOf(w, (tx + 1) * tw)) { hist[y[yy * w + xx]]++; n++ }
+            if (n == 0) continue
+            val limit = maxOf(1, (clip * n / 256).toInt()); var excess = 0
+            for (k in 0 until 256) if (hist[k] > limit) { excess += hist[k] - limit; hist[k] = limit }
+            val add = excess / 256
+            var cdf = 0; val m = maps[ty * tiles + tx]
+            for (k in 0 until 256) { cdf += hist[k] + add; m[k] = minOf(255, cdf * 255 / n) }
+        }
+        for (yy in 0 until h) {
+            val gy = (yy.toFloat() / th - 0.5f).coerceIn(0f, tiles - 1f); val y0 = gy.toInt().coerceAtMost(tiles - 2).coerceAtLeast(0); val fy = gy - y0
+            for (xx in 0 until w) {
+                val gx = (xx.toFloat() / tw - 0.5f).coerceIn(0f, tiles - 1f); val x0 = gx.toInt().coerceAtMost(tiles - 2).coerceAtLeast(0); val fx = gx - x0
+                val i = yy * w + xx; val v = y[i]
+                val a = maps[y0 * tiles + x0][v]; val b = maps[y0 * tiles + x0 + 1][v]
+                val c = maps[(y0 + 1) * tiles + x0][v]; val d = maps[(y0 + 1) * tiles + x0 + 1][v]
+                val ny = (a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy
+                val g = if (v > 0) ny / v else 1f
+                val p = px[i]
+                val r = (((p shr 16) and 255) * g).toInt().coerceIn(0, 255)
+                val gg = (((p shr 8) and 255) * g).toInt().coerceIn(0, 255)
+                val bb = ((p and 255) * g).toInt().coerceIn(0, 255)
+                px[i] = (0xff shl 24) or (r shl 16) or (gg shl 8) or bb
+            }
+        }
+    }
+
+    /** lowLight: 0 = auto (CLAHE when the scene is dark), 1 = off, 2 = always. */
+    fun estimate(ctx: Context, bmp: Bitmap, phoneEq: Float, lowLight: Int = 0): DepthMap {
         warmUp(ctx).get()
         val s = session ?: throw IllegalStateException("depth session not loaded")
         val portrait = bmp.height > bmp.width
@@ -129,6 +176,9 @@ object DepthEngine {
             drawBitmap(bmp, null, dst, Paint(Paint.FILTER_BITMAP_FLAG))
         }
         val px = IntArray(MW * MH).also { input.getPixels(it, 0, MW, 0, 0, MW, MH) }
+        val dark = meanLuma(input) < 0.22f
+        val enhanced = lowLight == 2 || (lowLight == 0 && dark)
+        if (enhanced) clahe(px, MW, MH)
         val hw = MW * MH
         val chw = FloatArray(3 * hw)
         for (i in 0 until hw) {
@@ -160,6 +210,6 @@ object DepthEngine {
             w = MW; h = MH
             for (i in 0 until hw) norm[i] = inv[i] / invMax
         }
-        return DepthMap(w, h, norm, uDK, ms, backend)
+        return DepthMap(w, h, norm, uDK, ms, backend, enhanced)
     }
 }

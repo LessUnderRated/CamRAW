@@ -53,6 +53,7 @@ data class LensParams(
     var edges: Float = 1f,         // EDGE SNAP: joint-bilateral range weight multiplier
     var smooth: Float = 1f,        // SMOOTH: joint-bilateral spatial sigma multiplier
     var view: Int = 0,             // 0 photo, 1 depth, 2 overlay
+    var lowLight: Int = 0,         // 0 auto, 1 off, 2 on: CLAHE on the depth model's input
     var exposure: Float = 0f, var highlights: Float = 0f, var bloom: Float = 0f, var vignette: Float = 0f, var grain: Float = 0f,
 ) {
     fun applyLens(l: Lens) {

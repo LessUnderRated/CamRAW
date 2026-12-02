@@ -13,6 +13,7 @@ uniform float uDK;       // metric: D = uDK / texel
 uniform float uFocusD;   // meters
 uniform float uRange;    // focus range band (fraction of 1/S)
 uniform float uFarClip;
+uniform float uStride;     // SMOOTH: kernel footprint in depth texels (support grows with SMOOTH)
 uniform float uMix;      // 0 photo .. 1 depth
 uniform float uLo;       // normalized inverse depth mapped to far end
 uniform float uHi;       // ... and to near end
@@ -35,7 +36,7 @@ void main() {
     float wsum = 0.0, isum = 0.0;
     for (int j = -1; j <= 2; j++) {
         for (int i = -1; i <= 2; i++) {
-            vec2 cell = base + vec2(float(i), float(j));
+            vec2 cell = base + (vec2(float(i), float(j)) - 0.5) * uStride + 0.5;
             vec2 tuv = (cell + 0.5) / uDepthRes;
             vec2 dd = cell - dp;
             vec3 dc = texture(uGuide, tuv).rgb - c;
@@ -44,9 +45,12 @@ void main() {
         }
     }
     float inv = max(isum / wsum, 1e-6);
-    float t = clamp((inv - uLo) / max(uHi - uLo, 1e-5), 0.0, 1.0);   // 1 = near (red), 0 = far (blue)
-    vec3 col = turbo(t);
+    // Colour by METRIC distance on a fixed log scale (0.2 m red ... far end blue), so FOCAL CAL and FAR CLIP
+    // visibly change the map instead of being normalised away.
     float D = min(uDK / inv, uFarClip);
+    float far = min(uFarClip, 60.0);
+    float t = 1.0 - clamp(log(D / 0.2) / log(far / 0.2), 0.0, 1.0);    // 1 = near (red), 0 = far (blue)
+    vec3 col = turbo(t);
     float dInv = abs(1.0 / uFocusD - 1.0 / D);
     float band = max(uRange / uFocusD, 0.015 / uFocusD);                // show at least a thin focus plane
     col = mix(col, vec3(1.0), 0.85 * (1.0 - smoothstep(band * 0.85, band * 1.15, dInv)));   // in focus = white

@@ -104,7 +104,7 @@ class EditorActivity : Activity() {
             preview = pv
             ui.post { image.setImageBitmap(pv); applyMatrix(); setBackdrop(pv) }
             DepthEngine.warmUp(this).get()
-            val d = DepthEngine.estimate(this, pv, phoneEq)
+            val d = DepthEngine.estimate(this, pv, phoneEq, params.lowLight)
             depth = d; depthOrig = d
             renderer = GlRenderer(this).also { it.setImage(pv); it.setDepth(d, pv) }
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
@@ -148,6 +148,25 @@ class EditorActivity : Activity() {
         work.execute { renderLoop() }
     }
 
+    /** Re-run Depth Pro 2 (e.g. after toggling LOW LIGHT), then rebuild crop/renderer state. */
+    private fun reestimateDepth() {
+        val fo = fullOrig ?: return
+        spinner.visibility = View.VISIBLE
+        work.execute {
+            try {
+                val s = 1440f / max(fo.width, fo.height)
+                val pv = if (s < 1f) Bitmap.createScaledBitmap(fo, (fo.width * s).toInt(), (fo.height * s).toInt(), true) else fo
+                val d = DepthEngine.estimate(this, pv, phoneEq, params.lowLight)
+                depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
+                if (LensMath.cropFactor(lens ?: return@execute, params, phoneEq) <= 1.001f) {
+                    renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
+                    params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
+                }
+            } catch (t: Throwable) { setPill("Depth failed: ${t.message}") }
+            ui.post { spinner.visibility = View.GONE; if (currentTab == "DEPTH") selectTab("DEPTH"); requestRender() }
+        }
+    }
+
     /** LENS FOV mapping: centre-crop photo + depth to the real lens' field of view (runs on the work thread). */
     private fun applyCrop() {
         val l = lens ?: return; val r = renderer ?: return; val fo = fullOrig ?: return; val dor = depthOrig ?: return
@@ -159,7 +178,7 @@ class EditorActivity : Activity() {
         val pv = Bitmap.createScaledBitmap(fc, (fc.width * s).toInt(), (fc.height * s).toInt(), true)
         val dc = dor.crop(c)
         // keep the focus point on the same scene point
-        val k = c / curCrop
+        val k = if (curCrop > 0f) c / curCrop else 1f   // forced rebuild: same crop, keep focus
         focusUv = floatArrayOf(((focusUv[0] - 0.5f) * k + 0.5f).coerceIn(0f, 1f), ((focusUv[1] - 0.5f) * k + 0.5f).coerceIn(0f, 1f))
         curCrop = c; full = fc; preview = pv; depth = dc
         r.setImage(pv); r.setDepth(dc, pv)
@@ -177,7 +196,7 @@ class EditorActivity : Activity() {
             try {
                 val f = r.render(l, params.copy(), phoneEq, 96)
                 lastRenderMs = f.ms
-                ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); updatePill() }
+                ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate() }
             } catch (t: Throwable) { setPill("Render error: ${t.message}") }
             synchronized(renderLock) {
                 if (generation == gen) {
@@ -422,6 +441,8 @@ class EditorActivity : Activity() {
                 fmt = { if (it >= 99f) "off" else String.format(Locale.US, "%.0f m", it) }),
             Ctl("EDGE SNAP", 0f, 3f, 1f, listOf("0", "", "1×", "", "3×"), { it.edges }, { p, v -> p.edges = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
             Ctl("SMOOTH", 0.5f, 2f, 1f, listOf("fine", "", "1×", "", "soft"), { it.smooth }, { p, v -> p.smooth = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
+            Ctl("LOW LIGHT", options = listOf("AUTO", "OFF", "ON"), getOpt = { it.lowLight }, setOpt = { p, i -> p.lowLight = i; reestimateDepth() },
+                note = { "CLAHE on the depth input · " + (if (depth?.enhanced == true) "active" else "inactive") }),
         )
         else -> emptyList()
     }
@@ -454,6 +475,8 @@ class EditorActivity : Activity() {
                 s.setSteps(st, c.get(params), st.map { fmtF(it) })
             } else s.setRange(c.min, c.max, c.anchor, c.get(params), c.labels)
             valueLabel.text = c.fmt(c.get(params))
+            if (tab == "DEPTH" && lens?.isNative == true && params.view == 0 && c.label in setOf("FOCUS RANGE", "FOCAL CAL", "FAR CLIP"))
+                valueLabel.text = "Native has no blur — pick a lens or use VIEW: DEPTH"
             s.onChange = { v ->
                 c.set(params, v)
                 if (c.label == "FOCAL CAL") depth?.let { params.focusD = it.metersAt(focusUv[0], focusUv[1]) * params.depthScale }
@@ -466,7 +489,8 @@ class EditorActivity : Activity() {
             subs.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
                 setPadding((10 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), 0)
-                addView(text(k.label, 10.5f, if (i == sel) Color.WHITE else Color.argb(150, 255, 255, 255), i == sel))
+                addView(text(k.label, 10.5f, if (i == sel) Color.WHITE else Color.argb(150, 255, 255, 255), i == sel).apply { maxLines = 1 },
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                 addView(View(this@EditorActivity).apply { setBackgroundColor(if (i == sel) accent else Color.TRANSPARENT) },
                     LinearLayout.LayoutParams((16 * dp).toInt(), (2 * dp).toInt()).apply { topMargin = (4 * dp).toInt() })
                 setOnClickListener { subSel[tab] = i; selectTab(tab) }
@@ -529,9 +553,39 @@ class EditorActivity : Activity() {
             override fun onDoubleTap(e: MotionEvent): Boolean { zoomScale = 1f; zoomM.reset(); applyMatrix(); return true }
         })
 
+        private val legendText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 9.5f * dp; textAlign = Paint.Align.CENTER; setShadowLayer(3f, 0f, 0f, Color.BLACK) }
+        private val legendPaint = Paint()
+
+        /** Metre legend matching depthviz.frag: log scale 0.2 m (red) .. min(FAR CLIP, 60 m) (blue). */
+        private fun drawLegend(c: Canvas, r: RectF) {
+            val far = min(params.farClip, 60f)
+            val w = min(r.width() - 32 * dp, 260 * dp); val x0 = r.centerX() - w / 2; val y0 = r.bottom - 26 * dp; val h = 6 * dp
+            val n = 64
+            for (i in 0 until n) {
+                val t = 1f - i / (n - 1f)
+                legendPaint.color = turbo(t)
+                c.drawRect(x0 + w * i / n, y0, x0 + w * (i + 1) / n + 1, y0 + h, legendPaint)
+            }
+            for (m in listOf(0.2f, 0.5f, 1f, 2f, 5f, 10f, 20f, 60f)) {
+                if (m > far * 1.01f) continue
+                val u = (Math.log((m / 0.2f).toDouble()) / Math.log((far / 0.2f).toDouble())).toFloat()
+                c.drawText(if (m < 1f) "${(m * 100).toInt()}cm" else "${m.toInt()}m", x0 + w * u, y0 + h + 11 * dp, legendText)
+            }
+            if (far < 59f) c.drawText("clip ${far.toInt()}m", x0 + w, y0 - 4 * dp, legendText)
+        }
+
+        private fun turbo(x: Float): Int {
+            val r = 0.13572138f + x * (4.6153926f + x * (-42.66032258f + x * (132.13108234f + x * (-152.94239396f + x * 59.28637943f))))
+            val g = 0.09140261f + x * (2.19418839f + x * (4.84296658f + x * (-14.18503333f + x * (4.27729857f + x * 2.82956604f))))
+            val b = 0.1066733f + x * (12.64194608f + x * (-60.58204836f + x * (110.36276771f + x * (-89.90310912f + x * 27.34824973f))))
+            fun q(v: Float) = (v.coerceIn(0f, 1f) * 255).toInt()
+            return Color.rgb(q(r), q(g), q(b))
+        }
+
         override fun onDraw(c: Canvas) {
             val r = imageRect() ?: return
             if (comparing || depth == null) return
+            if (params.view != 0) drawLegend(c, r)
             val x = r.left + focusUv[0] * r.width(); val y = r.top + focusUv[1] * r.height()
             val s = 18 * dp
             c.drawRect(x - s, y - s, x + s, y + s, p)

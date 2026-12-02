@@ -183,7 +183,7 @@ class GlRenderer(private val ctx: Context) {
             val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
             pass("depthviz", fin, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
                 "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uEdge" to 80f * p.edges,
-                "uSpatial" to 0.7f / (p.smooth * p.smooth), "uDK" to dm.uDK * p.depthScale, "uFocusD" to p.focusD,
+                "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uDK" to dm.uDK * p.depthScale, "uFocusD" to p.focusD,
                 "uRange" to p.range, "uFarClip" to p.farClip,
                 "uMix" to (if (p.view == 1) 1f else 0.55f), "uLo" to invLo, "uHi" to invHi))
             return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
@@ -191,7 +191,7 @@ class GlRenderer(private val ctx: Context) {
         val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
-            "uSpatial" to 0.7f / (p.smooth * p.smooth), "uFarClip" to p.farClip, "uRange" to p.range,
+            "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 

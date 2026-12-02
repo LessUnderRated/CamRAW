@@ -77,7 +77,7 @@ async function render(photo, W, lensId, p, focusUv, debug) {
     const sorted = Float32Array.from(DEPTH).sort(); const lo = sorted[Math.floor(sorted.length * 0.02)], hi = sorted[Math.floor(sorted.length * 0.98)];
     const fin = target(W, H, gl.RGBA8, gl.NEAREST);
     pass(SH.depthviz, fin, {uImage: img, uDepth: depth, uGuide: guide}, {uRes: [W, H], uDepthRes: [M.dw, M.dh], uEdge: 80 * (p.edges ?? 1),
-      uSpatial: 0.7 / Math.pow(p.smooth ?? 1, 2), uDK: DK, uFocusD: focusD, uRange: p.range ?? 0, uFarClip: p.farClip ?? 1e6,
+      uSpatial: 0.7 / Math.pow(p.smooth ?? 1, 2), uStride: Math.max(1, (p.smooth ?? 1) * 1.5), uDK: DK, uFocusD: focusD, uRange: p.range ?? 0, uFarClip: p.farClip ?? 1e6,
       uMix: p.view === 1 ? 1 : 0.55, uLo: lo, uHi: hi});
     const px = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
     const oc = document.createElement('canvas'); oc.width = W; oc.height = H;
@@ -86,7 +86,7 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   }
   const prep = target(W, H, gl.RGBA16F, gl.NEAREST);
   pass(SH.prep, prep, {uImage: img, uDepth: depth, uGuide: guide}, {uRes: [W, H], uDepthRes: [M.dw, M.dh], uDK: DK,
-       uFocusD: focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uHighlights: p.highlights, uExposure: p.exposure, uEdge: 80 * (p.edges ?? 1), uSpatial: 0.7 / Math.pow(p.smooth ?? 1, 2), uFarClip: p.farClip ?? 1e6, uRange: p.range ?? 0});
+       uFocusD: focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uHighlights: p.highlights, uExposure: p.exposure, uEdge: 80 * (p.edges ?? 1), uSpatial: 0.7 / Math.pow(p.smooth ?? 1, 2), uStride: Math.max(1, (p.smooth ?? 1) * 1.5) , uFarClip: p.farClip ?? 1e6, uRange: p.range ?? 0});
   gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   const tw = Math.ceil(W / 8), th = Math.ceil(H / 8);

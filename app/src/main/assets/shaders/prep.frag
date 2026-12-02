@@ -16,7 +16,8 @@ uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded
 uniform float uExposure;    // stops
 uniform float uEdge;        // joint-bilateral range weight (EDGE SNAP), default 80
 uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), default 0.7
-uniform float uFarClip;     // meters; distances beyond are clipped (sky)
+uniform float uFarClip;
+uniform float uStride;     // SMOOTH: kernel footprint in depth texels (support grows with SMOOTH)     // meters; distances beyond are clipped (sky)
 uniform float uRange;       // FOCUS RANGE: half-width of the sharp zone, as a fraction of 1/S
 out vec4 o;
 
@@ -31,7 +32,7 @@ void main() {
     float wsum = 0.0, isum = 0.0;
     for (int j = -1; j <= 2; j++) {
         for (int i = -1; i <= 2; i++) {
-            vec2 cell = base + vec2(float(i), float(j));
+            vec2 cell = base + (vec2(float(i), float(j)) - 0.5) * uStride + 0.5;
             vec2 tuv = (cell + 0.5) / uDepthRes;
             float inv = texture(uDepth, tuv).r;
             vec3 g = texture(uGuide, tuv).rgb;
