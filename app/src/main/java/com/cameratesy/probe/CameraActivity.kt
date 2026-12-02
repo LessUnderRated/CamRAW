@@ -190,7 +190,7 @@ class CameraActivity : Activity() {
             override fun onScale(d: ScaleGestureDetector): Boolean { setZoom((zoom * d.scaleFactor).coerceIn(zoomRange.start, zoomRange.endInclusive)); return true }
         })
         val taps = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onSingleTapUp(e: MotionEvent): Boolean { focusAt(e.x / preview.width, e.y / preview.height); return true }
+            override fun onSingleTapUp(e: MotionEvent): Boolean { focusAt(e.x / box.width, e.y / box.height)   // viewfinder-relative (preview now spans the whole screen); return true }
             override fun onDoubleTap(e: MotionEvent): Boolean { resetFocus(); return true }
         })
         box.setOnTouchListener { _, e -> scale.onTouchEvent(e); if (!scale.isInProgress) taps.onTouchEvent(e); true }
