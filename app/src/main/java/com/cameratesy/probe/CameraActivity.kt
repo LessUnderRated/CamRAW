@@ -77,6 +77,15 @@ class CameraActivity : Activity() {
     private lateinit var lensBtn: ImageView
     private lateinit var viewBtn: TextView
     private val zoomButtons = mutableListOf<TextView>()
+    private lateinit var zoomsRow: LinearLayout
+    private lateinit var zoomPill: TextView
+    private var zoomCollapsed = false
+    @Volatile private var activePhysical: String? = null
+    private val physicalNames = HashMap<String, String>()     // physical camera id -> "Wide 23mm"
+    private val nativeZooms = mutableListOf(1f)                // each lens' own (uncropped) zoom ratio, e.g. 0.59, 1, 2.9
+    private var pinchRaw = 1f                                  // unsnapped pinch zoom (lets you pull through a detent)
+    private var lockedAt = -1f
+    private var zoomAnim: android.animation.ValueAnimator? = null
 
     private var live: LiveRenderer? = null
     private var camSurface: Surface? = null
@@ -117,6 +126,11 @@ class CameraActivity : Activity() {
         fpsRange = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.filter { it.upper == 60 }?.minByOrNull { it.lower }
         chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(SurfaceTexture::class.java)
             ?.filter { it.width * 3 == it.height * 4 && it.width >= 160 }?.minByOrNull { it.width }?.let { backdropSize = it }
+        for (pid in chars.physicalCameraIds) try {
+            val eq = CameraProbe.equiv35(mgr.getCameraCharacteristics(pid))
+            physicalNames[pid] = (if (eq < 18f) "Ultra Wide" else if (eq < 40f) "Wide" else "Tele") + " ${Math.round(eq)}mm"
+            if (baseEq > 0f && eq > 0f) nativeZooms += eq / baseEq
+        } catch (_: Throwable) {}
         lenses = Lens.loadAll(this)
         lens = lenses.firstOrNull { it.id == Shared.lensId } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
         lens?.let { params.applyLens(it) }
@@ -187,7 +201,19 @@ class CameraActivity : Activity() {
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(d: ScaleGestureDetector): Boolean { setZoom((zoom * d.scaleFactor).coerceIn(zoomRange.start, zoomRange.endInclusive)); return true }
+            override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                ui.removeCallbacks(expandZoom); zoomAnim?.cancel(); pinchRaw = zoom; collapseZoom(); return true
+            }
+            override fun onScale(d: ScaleGestureDetector): Boolean {
+                pinchRaw = (pinchRaw * d.scaleFactor).coerceIn(zoomRange.start, zoomRange.endInclusive)
+                // magnetic detents at each lens' native zoom (full sensor, no digital crop)
+                val lock = nativeZooms.filter { it >= zoomRange.start - 0.01f && it <= zoomRange.endInclusive }
+                    .minByOrNull { abs(pinchRaw / it - 1f) }?.takeIf { abs(pinchRaw / it - 1f) < 0.07f }
+                if (lock != null && lock != lockedAt) preview.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                lockedAt = lock ?: -1f
+                setZoom((lock ?: pinchRaw).coerceIn(zoomRange.start, zoomRange.endInclusive)); return true
+            }
+            override fun onScaleEnd(d: ScaleGestureDetector) { ui.postDelayed(expandZoom, 1000) }
         })
         val taps = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapUp(e: MotionEvent): Boolean { focusAt(e.x / box.width, e.y / box.height); return true }   // viewfinder-relative
@@ -220,11 +246,21 @@ class CameraActivity : Activity() {
         zoomRow.addView(lensBtn, LinearLayout.LayoutParams((42 * dp).toInt(), (42 * dp).toInt()).apply { setMargins((28 * dp).toInt(), 0, 0, 0) })
         val zooms = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
         for (z in listOf(0.6f, 1f, 3f).filter { it >= zoomRange.start - 0.01f && it <= zoomRange.endInclusive }) {
-            val b = pill(if (z < 1f) ".6x" else "${z.toInt()}x", 12f) { setZoom(z) }
+            val b = pill(if (z < 1f) ".6x" else "${z.toInt()}x", 12f) { animateZoomTo(nativeFor(z)) }
             b.tag = z; zoomButtons += b
             zooms.addView(b, LinearLayout.LayoutParams((44 * dp).toInt(), (30 * dp).toInt()).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
         }
-        zoomRow.addView(zooms, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        zoomsRow = zooms
+        zoomPill = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 12f; gravity = Gravity.CENTER; alpha = 0f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding((14 * dp).toInt(), (6 * dp).toInt(), (14 * dp).toInt(), (6 * dp).toInt())
+            background = GradientDrawable().apply { cornerRadius = 40 * dp; setColor(accent) }
+        }
+        val zoomWrap = FrameLayout(this)
+        zoomWrap.addView(zooms, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        zoomWrap.addView(zoomPill, FrameLayout.LayoutParams(WRAP_CONTENT, (30 * dp).toInt(), Gravity.CENTER))
+        zoomRow.addView(zoomWrap, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         zoomRow.addView(viewBtn, LinearLayout.LayoutParams((42 * dp).toInt(), (42 * dp).toInt()).apply { setMargins(0, 0, (28 * dp).toInt(), 0) })
         bottom.addView(zoomRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
@@ -341,11 +377,55 @@ class CameraActivity : Activity() {
         // no-op: the live renderer draws the blurred continuation itself
     }
 
-    private fun highlightZoom() = zoomButtons.forEach { b ->
-        val on = abs((b.tag as Float) - zoom) < 0.05f
-        (b.background as GradientDrawable).setColor(if (on) accent else Color.argb(110, 0, 0, 0))
-        b.text = if (on && abs(zoom - (b.tag as Float)) > 0.01f) String.format(Locale.US, "%.1fx", zoom)
-                 else if ((b.tag as Float) < 1f) ".6x" else "${(b.tag as Float).toInt()}x"
+    /** The preset pill whose range contains the current zoom (.6x below 1x, 1x below 3x, else 3x). */
+    private fun activePill(): TextView? {
+        val sorted = zoomButtons.sortedBy { it.tag as Float }
+        return sorted.lastOrNull { zoom >= nativeFor(it.tag as Float) - 0.01f } ?: sorted.firstOrNull()
+    }
+
+    private fun zoomLabel(z: Float) = if (abs(z - Math.round(z * 10) / 10f) < 0.01f && z < 1f) String.format(Locale.US, ".%dx", Math.round(z * 10))
+        else if (abs(z - Math.round(z)) < 0.05f) "${Math.round(z)}x" else String.format(Locale.US, "%.1fx", z)
+
+    private fun cameraName(): String {
+        val id = activePhysical
+        return id?.let { physicalNames[it] } ?: when {
+            zoom < 1f -> "Ultra Wide"; zoom < 3f -> "Wide"; else -> "Tele"
+        }
+    }
+
+    private fun highlightZoom() {
+        val act = activePill()
+        zoomButtons.forEach { b ->
+            val on = b === act
+            (b.background as GradientDrawable).setColor(if (on) accent else Color.argb(110, 0, 0, 0))
+            b.text = if (on) zoomLabel(zoom) else zoomLabel(b.tag as Float)
+        }
+        if (::zoomPill.isInitialized) zoomPill.text = "${zoomLabel(zoom)}  ·  ${cameraName()}"
+    }
+
+    /** Pinch start: the three pills slide together and fade into one pill showing zoom + camera. */
+    private fun collapseZoom() {
+        if (zoomCollapsed) return; zoomCollapsed = true
+        highlightZoom()
+        val cx = zoomsRow.width / 2f
+        zoomButtons.forEach { b ->
+            b.animate().translationX(cx - (b.left + b.width / 2f)).alpha(0f).scaleX(0.8f).setDuration(220)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        }
+        zoomPill.scaleX = 0.7f; zoomPill.scaleY = 0.7f
+        zoomPill.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(80).setDuration(220)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.2f)).start()
+    }
+
+    /** After the pinch: pills slide back out; the pill for the active lens stays orange with the exact zoom. */
+    private val expandZoom = Runnable {
+        if (!zoomCollapsed) return@Runnable; zoomCollapsed = false
+        highlightZoom()
+        zoomPill.animate().alpha(0f).scaleX(0.7f).scaleY(0.7f).setStartDelay(0).setDuration(160).start()
+        zoomButtons.forEach { b ->
+            b.animate().translationX(0f).alpha(1f).scaleX(1f).setStartDelay(60).setDuration(260)
+                .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        }
     }
 
     // ------------------------------------------------------------------ camera
@@ -422,7 +502,30 @@ class CameraActivity : Activity() {
     private fun repeat() {
         val s = session ?: return
         if (device == null || camSurface == null) return
-        try { s.setRepeatingRequest(previewRequest().build(), null, camH) } catch (t: Throwable) { toast("Preview: ${t.message}") }
+        try { s.setRepeatingRequest(previewRequest().build(), activeCamCallback, camH) } catch (t: Throwable) { toast("Preview: ${t.message}") }
+    }
+
+    /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
+    private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            val id = res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: return
+            if (id != activePhysical) { activePhysical = id; ui.post { highlightZoom() } }
+        }
+    }
+
+    /** Preset label (.6 / 1 / 3) -> the matching lens' real native zoom (e.g. 3 -> 2.9). */
+    private fun nativeFor(preset: Float): Float =
+        (nativeZooms.minByOrNull { abs(it - preset) }?.takeIf { abs(it / preset - 1f) < 0.25f } ?: preset)
+            .coerceIn(zoomRange.start, zoomRange.endInclusive)
+
+    /** Smooth zoom glide (the logical camera hands over between lenses on its own). */
+    private fun animateZoomTo(target: Float) {
+        zoomAnim?.cancel()
+        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, target).apply {
+            duration = 280; interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { setZoom(it.animatedValue as Float) }
+            start()
+        }
     }
 
     private fun setZoom(z: Float) { zoom = z; highlightZoom(); pushLive(); camH.post { repeat() } }
