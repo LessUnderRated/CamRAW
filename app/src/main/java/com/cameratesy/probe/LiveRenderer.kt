@@ -139,7 +139,7 @@ class LiveRenderer(
         for ((n, v) in u) {
             val loc = glGetUniformLocation(p, n); if (loc < 0) continue
             when (v) { is Int -> glUniform1i(loc, v); is Float -> glUniform1f(loc, v)
-                is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); else -> glUniform2f(loc, v[0], v[1]) } }
+                is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); 3 -> glUniform3f(loc, v[0], v[1], v[2]); else -> glUniform2f(loc, v[0], v[1]) } }
         }
         glDrawArrays(GL_TRIANGLES, 0, 3)
     }
@@ -164,7 +164,7 @@ class LiveRenderer(
         val now = System.nanoTime()
         // 1) copy into the ring
         val slot = ring[head] ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { ring[head] = it }
-        pass("copy_oes", slot.fbo, RW, RH, emptyList(), mapOf("uTexM" to texM, "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat())), oesTex)
+        pass("copy_oes", slot.fbo, RW, RH, emptyList(), mapOf("uTexM" to texM, "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()), "uGain" to floatArrayOf(1f, 1f, 1f), "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f), oesTex)   // neutral until the lens-switch smoother is wired in
         ringTime[head] = now
         val newest = head
         head = (head + 1) % RING; count = minOf(count + 1, RING)
