@@ -11,7 +11,9 @@ uniform float uOpacity;      // glow strength over black
 out vec4 o;
 void main() {
     vec2 p = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);
-    vec2 suv = p / uRes;                                   // whole screen -> stretched colour field
+    // Colour field aligned with the viewfinder (as the ambient canvas sits behind the video); outside the
+    // frame it continues the colours along the nearest edge instead of pulling them from mid-frame.
+    vec2 suv = clamp((p - uRect.xy) / uRect.zw, 0.0, 1.0);
     vec2 r = vec2(0.09, 0.06);                             // extra blur on top of bilinear upscaling
     vec3 amb = texture(uAmb, suv).rgb * 2.0;
     for (int i = 0; i < 8; i++) {
