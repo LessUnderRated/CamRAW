@@ -66,7 +66,7 @@ async function composeTest(photo, winW, winH, rect) {
   gl.useProgram(SH.compose); gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb); gl.viewport(0, 0, winW, winH);
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, t.t); gl.uniform1i(gl.getUniformLocation(SH.compose, 'uView'), 0);
   gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, amb.t); gl.uniform1i(gl.getUniformLocation(SH.compose, 'uAmb'), 1);
-  gl.uniform1f(gl.getUniformLocation(SH.compose, 'uOpacity'), 0.45);
+  gl.uniform1f(gl.getUniformLocation(SH.compose, 'uOpacity'), 0.8);
   gl.uniform2f(gl.getUniformLocation(SH.compose, 'uRes'), winW, winH); gl.uniform4f(gl.getUniformLocation(SH.compose, 'uRect'), ...rect);
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   const px = new Uint8Array(winW * winH * 4); gl.readPixels(0, 0, winW, winH, gl.RGBA, gl.UNSIGNED_BYTE, px);

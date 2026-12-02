@@ -18,7 +18,11 @@ void main() {
         float a = float(i) * 0.7853982;
         amb += texture(uAmb, suv + r * vec2(cos(a), sin(a))).rgb;
     }
-    vec3 glow = (amb / 10.0) * uOpacity;
+    vec3 glow = amb / 10.0;
+    float lum = dot(glow, vec3(0.299, 0.587, 0.114));
+    glow = max(mix(vec3(lum), glow, 1.3), 0.0);            // saturation boost (blur averages colours toward grey)
+    float below = clamp((p.y - (uRect.y + uRect.w)) / max(uRes.y - (uRect.y + uRect.w), 1.0), 0.0, 1.0);
+    glow *= uOpacity * mix(1.0, 0.82, below);              // gentle darkening toward the bottom only
     vec2 uv = (p - uRect.xy) / uRect.zw;
     // distance to the top/bottom edge only (the viewfinder spans the full width); outside horizontally = glow
     float e = min(uv.y, 1.0 - uv.y) * uRect.w;

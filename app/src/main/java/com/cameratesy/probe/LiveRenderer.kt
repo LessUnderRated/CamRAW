@@ -237,7 +237,7 @@ class LiveRenderer(
         pass("ambient", dst.fbo, aw, ah, listOf("uView" to view.id, "uPrev" to prev.id), mapOf(
             "uRes" to floatArrayOf(aw.toFloat(), ah.toFloat()), "uLod" to lod, "uMix" to 0.12f))
         pass("compose", 0, outW, outH, listOf("uView" to view.id, "uAmb" to dst.id), mapOf(
-            "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uRect" to rect, "uOpacity" to 0.45f))
+            "uRes" to floatArrayOf(outW.toFloat(), outH.toFloat()), "uRect" to rect, "uOpacity" to 0.8f))
         EGL14.eglSwapBuffers(dpy, winSurf)
     }
 
