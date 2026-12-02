@@ -18,7 +18,7 @@ data class Lens(
     val flare: Float = 0f, val ghosts: Float = 0f, val halo: Float = 0f, val coat: Float = 0f, val stars: Float = 0f,
     val streak: Float = 0f, val haze: Float = 0f, val warm: Float = 0f, val distort: Float = 0f, val field: Float = 0f,
     val astig: Float = 0f, val onion: Float = 0f, val apod: Float = 0f, val squeeze: Float = 1f,
-    val sim: Int = 0, val simAmt: Float = 0f,   // maker colour look (FilmSim index, 0 = none) and its default intensity
+    val sim: Int = 0, val simAmt: Float = 0f, val chrome: Float = 0f, val chromeBlue: Float = 0f,   // maker colour look (FilmSim index, 0 = none) and its default intensity
 ) {
     val eq35 get() = if (isNative) 0f else focal * 36f / sensorW
     val isNative get() = focal <= 0f
@@ -41,7 +41,7 @@ data class Lens(
                     f("highlights"), f("bloom"), f("vignette"), f("grain"), o.optDouble("minFocus", 0.0).toFloat(),
                     g(o, "flare"), g(o, "ghosts"), g(o, "halo"), g(o, "coat"), g(o, "stars"), g(o, "streak"), g(o, "haze"),
                     g(o, "warm"), g(o, "distort"), g(o, "field"), g(o, "astig"), g(o, "onion"), g(o, "apod"), g(o, "squeeze", 1f),
-                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"))
+                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"), g(o, "chrome"), g(o, "chromeBlue"))
             }
         }
     }
@@ -68,7 +68,7 @@ data class LensParams(
     var flare: Float = 0f, var ghosts: Float = 0f, var halo: Float = 0f, var coat: Float = 0f, var stars: Float = 0f,
     var streak: Float = 0f, var haze: Float = 0f, var warm: Float = 0f, var distort: Float = 0f, var field: Float = 0f,
     var astig: Float = 0f, var onion: Float = 0f, var apod: Float = 0f, var squeeze: Float = 1f,
-    var sim: Int = 0, var simAmt: Float = 0f,
+    var sim: Int = 0, var simAmt: Float = 0f, var chrome: Float = 0f, var chromeBlue: Float = 0f,
 ) {
     fun applyLens(l: Lens) {
         fNumber = if (l.isNative) 2f else l.maxF
@@ -76,7 +76,7 @@ data class LensParams(
         disp = l.disp; lateral = l.lateral; highlights = l.highlights; bloom = l.bloom; vignette = l.vignette; grain = l.grain
         flare = l.flare; ghosts = l.ghosts; halo = l.halo; coat = l.coat; stars = l.stars; streak = l.streak
         haze = l.haze; warm = l.warm; distort = l.distort; field = l.field; astig = l.astig; onion = l.onion
-        apod = l.apod; squeeze = l.squeeze; sim = l.sim; simAmt = l.simAmt
+        apod = l.apod; squeeze = l.squeeze; sim = l.sim; simAmt = l.simAmt; chrome = l.chrome; chromeBlue = l.chromeBlue
         strength = 1f; exposure = 0f
     }
 }
@@ -88,7 +88,7 @@ fun LensParams.copyFrom(s: LensParams) {
     blades = s.blades; round = s.round; rot = s.rot; cat = s.cat; swirl = s.swirl; rim = s.rim
     disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
     flare = s.flare; ghosts = s.ghosts; halo = s.halo; coat = s.coat; stars = s.stars; streak = s.streak; haze = s.haze
-    warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt
+    warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt; chrome = s.chrome; chromeBlue = s.chromeBlue
 }
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */

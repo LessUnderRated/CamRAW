@@ -1,5 +1,5 @@
 {
- "_doc": "Lens presets. focal mm, maxF f-number, sensorW mm (36 FF, 23.5 APS-C, 22.3 Canon APS-C, 53.4 645). Effect params use the editor's ranges: blades (0=round), round 0..1, rot deg, cat 0..1, swirl 0..1, rim -1..1, disp 0..1, lateral -1..1, highlights 0..1, bloom 0..1, vignette 0..1, grain 0..1. Verified fields: blades, minFocus (see specSource per lens). Character fields (round where not stated, cat, swirl, rim, disp, lateral, highlights, bloom, vignette, grain) are hand-tuned estimates, not measurements. New optical fields: flare/ghosts/halo/coat (internal reflections; coat 0 multicoat .. 1 single-coat), stars (sunstar spikes, count from blades), streak (anamorphic), haze (veiling glare), warm (coating tint), distort (% , + barrel), field/astig (off-axis softness / astigmatism), onion (aspherical onion rings), apod (apodization), squeeze (anamorphic). Character amounts are estimates by lens type; distortion %, flare and onion values follow lab tests where cited in specSource (Hasselblad HC 120: none found, estimate).",
+ "_doc": "Lens presets. focal mm, maxF f-number, sensorW mm (36 FF, 23.5 APS-C, 22.3 Canon APS-C, 53.4 645). Effect params use the editor's ranges: blades (0=round), round 0..1, rot deg, cat 0..1, swirl 0..1, rim -1..1, disp 0..1, lateral -1..1, highlights 0..1, bloom 0..1, vignette 0..1, grain 0..1. Verified fields: blades, minFocus (see specSource per lens). Character fields (round where not stated, cat, swirl, rim, disp, lateral, highlights, bloom, vignette, grain) are hand-tuned estimates, not measurements. New optical fields: flare/ghosts/halo/coat (internal reflections; coat 0 multicoat .. 1 single-coat), stars (sunstar spikes, count from blades), streak (anamorphic), haze (veiling glare), warm (coating tint), distort (% , + barrel), field/astig (off-axis softness / astigmatism), onion (aspherical onion rings), apod (apodization), squeeze (anamorphic). Character amounts are estimates by lens type; distortion %, flare and onion values follow lab tests where cited in specSource (Hasselblad HC 120: none found, estimate). sim/simAmt: Fujifilm film simulation LUT (assets/filmsim, built by tools/filmsim/build_luts.py from abpy/FujifilmCameraProfiles, CC BY-NC-SA 4.0) and its default strength; chrome/chromeBlue: Color Chrome Effect / FX Blue (0 off, 0.5 weak, 1 strong). Fuji defaults are picked for a vintage look (Classic Chrome on the XF35, Nostalgic Neg on the XF56), not era-accurate.",
  "lenses": [
   {
    "id": "native",
@@ -34,7 +34,11 @@
    "astig": 0,
    "onion": 0,
    "apod": 0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "planar50",
@@ -71,7 +75,11 @@
    "astig": 0.3,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "summilux35",
@@ -108,7 +116,11 @@
    "astig": 0.25,
    "onion": 0.35,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "planar85",
@@ -145,7 +157,11 @@
    "astig": 0.2,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "canon22",
@@ -182,7 +198,11 @@
    "astig": 0.3,
    "onion": 0.1,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "xf35",
@@ -219,7 +239,11 @@
    "astig": 0.3,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "chrome",
+   "simAmt": 0.85,
+   "chrome": 0.5,
+   "chromeBlue": 0.0
   },
   {
    "id": "xf56",
@@ -256,7 +280,11 @@
    "astig": 0.2,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "nostalgic",
+   "simAmt": 0.8,
+   "chrome": 0.5,
+   "chromeBlue": 0.0
   },
   {
    "id": "hassel120",
@@ -293,7 +321,11 @@
    "astig": 0.05,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "helios44",
@@ -330,7 +362,11 @@
    "astig": 0.6,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "noct50",
@@ -366,7 +402,11 @@
    "astig": 0.7,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "gm135",
@@ -403,7 +443,11 @@
    "astig": 0.05,
    "onion": 0.0,
    "apod": 0.0,
-   "squeeze": 1
+   "squeeze": 1,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   },
   {
    "id": "sirui50a",
@@ -440,7 +484,11 @@
    "astig": 0.35,
    "onion": 0.15,
    "apod": 0.0,
-   "squeeze": 1.33
+   "squeeze": 1.33,
+   "sim": "",
+   "simAmt": 0,
+   "chrome": 0,
+   "chromeBlue": 0
   }
  ]
 }

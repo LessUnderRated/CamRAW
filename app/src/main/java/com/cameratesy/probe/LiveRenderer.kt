@@ -122,6 +122,8 @@ class LiveRenderer(
         val vao = IntArray(1); glGenVertexArrays(1, vao, 0); glBindVertexArray(vao[0])
     }
 
+    private val luts by lazy { FilmSim.Cache(ctx) }
+
     private fun newTex(w: Int, h: Int, fmt: Int, filter: Int, mag: Int = GL_LINEAR): Tex {
         val t = IntArray(1); glGenTextures(1, t, 0); glBindTexture(GL_TEXTURE_2D, t[0])
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag)
@@ -350,7 +352,8 @@ class LiveRenderer(
         val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("flare", fl.fbo, bw, bh, listOf("uBright" to b1.id, "uSoft" to b3.id, "uHBlur" to b2.id), GlRenderer.flareUniforms(pp, L, bres, RW.toFloat() / RH))
         val v = viewTarget()
-        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id), mapOf(
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0)), mapOf(
+            "uSimAmt" to (if (pp.sim > 0) pp.simAmt else 0f), "uChrome" to pp.chrome, "uChromeBlue" to pp.chromeBlue,
             "uFlareAmt" to (if (l.isNative) 0f else 1f), "uHaze" to pp.haze, "uWarm" to pp.warm, "uDistort" to L.distortK,
             "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
             "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f))

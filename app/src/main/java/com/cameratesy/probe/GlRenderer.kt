@@ -83,6 +83,9 @@ class GlRenderer(private val ctx: Context) {
         val vao = IntArray(1); glGenVertexArrays(1, vao, 0); glBindVertexArray(vao[0])
     }
 
+    private val luts by lazy { FilmSim.Cache(ctx) }
+    private fun lutTex(p: LensParams): Tex = Tex(if (p.sim > 0) luts.texture(p.sim) else 0, 1024, 32)
+
     private fun newTex(w: Int, h: Int, filter: Int): Int {
         val t = IntArray(1); glGenTextures(1, t, 0); glBindTexture(GL_TEXTURE_2D, t[0])
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR.takeIf { filter != GL_NEAREST } ?: GL_NEAREST)
@@ -219,7 +222,8 @@ class GlRenderer(private val ctx: Context) {
         pass("flare", fl, listOf("uBright" to b1, "uSoft" to b3, "uHBlur" to b2), flareUniforms(p, L, bres, w.toFloat() / hh))
 
         val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
-        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl), mapOf(
+        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p)), mapOf(
+            "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
             "uGrain" to p.grain, "uSeed" to 3.1f), rows)

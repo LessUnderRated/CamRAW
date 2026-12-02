@@ -112,8 +112,8 @@ class CameraActivity : Activity() {
     private val params = LensParams()
     private var liveOn = true
     private var dialParam = 0
-    private val dialNames = listOf("APERTURE", "STRENGTH", "FOCUS RANGE", "EXPOSURE", "LIVE DELAY")
-    private val dialShort = listOf("ƒ", "STR", "RNG", "EV", "DLY")
+    private val dialNames = listOf("APERTURE", "FILM SIM", "FILM AMOUNT", "STRENGTH", "FOCUS RANGE", "EXPOSURE", "LIVE DELAY")
+    private val dialShort = listOf("ƒ", "SIM", "AMT", "STR", "RNG", "EV", "DLY")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -291,13 +291,19 @@ class CameraActivity : Activity() {
         when (dialParam) {
             0 -> { val st = LensMath.apertures(l.maxF); dial.valueText = { "f/" + fmtF(it) }; dial.setSteps(st, params.fNumber, st.map { fmtF(it) })
                    dial.onChange = { params.fNumber = it; pushLive() } }
-            1 -> { dial.valueText = { String.format(Locale.US, "%.2f×", it) }; dial.setRange(0f, 2f, 1f, params.strength, listOf("0", "0.5", "1×", "1.5", "2×"))
+            1 -> { val st = FilmSim.ids.indices.map { it.toFloat() }; dial.valueText = { FilmSim.names[it.toInt()] }
+                   dial.setSteps(st, params.sim.toFloat(), FilmSim.short)
+                   dial.onChange = { params.sim = it.toInt(); if (params.sim > 0 && params.simAmt < 0.05f) params.simAmt = 1f; pushLive() } }
+            2 -> { dial.valueText = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }
+                   dial.setRange(0f, 1f, 0f, params.simAmt, listOf("0", "25", "50", "75", "100"))
+                   dial.onChange = { params.simAmt = it; pushLive() } }
+            3 -> { dial.valueText = { String.format(Locale.US, "%.2f×", it) }; dial.setRange(0f, 2f, 1f, params.strength, listOf("0", "0.5", "1×", "1.5", "2×"))
                    dial.onChange = { params.strength = it; pushLive() } }
-            2 -> { dial.valueText = { if (it < 0.01f) "plane" else String.format(Locale.US, "±%.0f%%", it * 100) }
+            4 -> { dial.valueText = { if (it < 0.01f) "plane" else String.format(Locale.US, "±%.0f%%", it * 100) }
                    dial.setRange(0f, 1f, 0f, params.range, listOf("plane", "25%", "50%", "75%", "wide")); dial.onChange = { params.range = it; pushLive() } }
-            3 -> { dial.valueText = { String.format(Locale.US, "%+.1f EV", it) }; dial.setRange(-2f, 2f, 0f, params.exposure, listOf("-2", "-1", "0", "+1", "+2"))
+            5 -> { dial.valueText = { String.format(Locale.US, "%+.1f EV", it) }; dial.setRange(-2f, 2f, 0f, params.exposure, listOf("-2", "-1", "0", "+1", "+2"))
                    dial.onChange = { params.exposure = it; pushLive() } }
-            4 -> { val cur = live?.delayOverrideMs ?: -1f
+            6 -> { val cur = live?.delayOverrideMs ?: -1f
                    dial.valueText = { if (it >= 250f) "AUTO" + (live?.let { r -> String.format(Locale.US, " %.0f ms", r.currentDelayNs() / 1e6) } ?: "") else String.format(Locale.US, "%.0f ms", it) }
                    dial.setRange(0f, 260f, 0f, if (cur < 0f) 260f else cur, listOf("0", "65", "130", "195", "AUTO"))
                    dial.onChange = { live?.delayOverrideMs = if (it >= 250f) -1f else it } }

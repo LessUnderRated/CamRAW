@@ -337,7 +337,7 @@ class EditorActivity : Activity() {
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
-        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
+        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FILM", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
             tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
                 tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
@@ -445,6 +445,16 @@ class EditorActivity : Activity() {
             Ctl("SQUEEZE", 1f, 2f, 1f, listOf("1×", "1.25", "1.5", "1.75", "2×"), { it.squeeze }, { p, v -> p.squeeze = v },
                 fmt = { if (it < 1.01f) "spherical" else String.format(Locale.US, "%.2f× anamorphic", it) }),
         )
+        // Fujifilm film simulations (LUTs from abpy/FujifilmCameraProfiles) + Color Chrome effects
+        "FILM" -> listOf(
+            Ctl("SIMULATION", get = { it.sim.toFloat() }, set = { p, v -> p.sim = Math.round(v); if (p.sim > 0 && p.simAmt < 0.05f) p.simAmt = 1f },
+                steps = { FilmSim.ids.indices.map { it.toFloat() } }, labels = FilmSim.short, fmt = { FilmSim.names[Math.round(it)] }),
+            Ctl("INTENSITY", get = { it.simAmt }, set = { p, v -> p.simAmt = v }, labels = listOf("0", "25", "50", "75", "100"),
+                fmt = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }),
+            Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
+            Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
+            Ctl("GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }, labels = listOf("off", "", "weak", "", "strong")),
+        )
         "FLARE" -> listOf(
             Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),
             Ctl("COUNT", 0f, 8f, 0f, listOf("0", "2", "4", "6", "8"), { it.ghosts }, { p, v -> p.ghosts = Math.round(v).toFloat() }, fmt = { "${Math.round(it)} reflections" }),
@@ -512,7 +522,7 @@ class EditorActivity : Activity() {
             val l = lens
             if (c.steps != null && l != null) {
                 val st = c.steps.invoke(l)
-                s.setSteps(st, c.get(params), st.map { fmtF(it) })
+                s.setSteps(st, c.get(params), if (c.labels.size == st.size) c.labels else st.map { fmtF(it) })
             } else s.setRange(c.min, c.max, c.anchor, c.get(params), c.labels)
             valueLabel.text = ""
             if (tab == "DEPTH" && lens?.isNative == true && params.view == 0 && c.label in setOf("FOCUS RANGE", "FOCAL CAL", "FAR CLIP"))
