@@ -14,7 +14,7 @@ vec2 mirror(vec2 uv) { return 1.0 - abs(1.0 - abs(uv)); }   // reflect across 0 
 
 // Image continuation: the frame mirrored across its edge, ring-blurred with a widening mip footprint.
 vec3 mirrored(vec2 uv, float out01) {
-    float lod = mix(3.0, 6.0, out01);
+    float lod = mix(4.5, 7.0, out01);
     vec2 r = exp2(lod) * 1.5 / uRect.zw;
     vec2 c = mirror(clamp(uv, -1.0, 2.0));
     vec3 acc = textureLod(uView, c, lod).rgb * 2.0;
@@ -50,9 +50,10 @@ void main() {
     vec3 mean = textureLod(uView, vec2(0.5), 12.0).rgb;
     float bright = smoothstep(0.16, 0.36, dot(mean, vec3(0.299, 0.587, 0.114)));
     if (e < 0.0 && bright > 0.0) {
-        float out01 = clamp(-e / (0.45 * uRect.w), 0.0, 1.0);
-        vec3 img = mirrored(uv, out01) * mix(0.92, 0.7, out01);
-        glow = mix(glow, img, bright * (1.0 - smoothstep(0.0, 0.75, out01)));
+        // short band only: the image continuation is gone ~10% of the viewfinder height below the frame
+        float out01 = clamp(-e / (0.10 * uRect.w), 0.0, 1.0);
+        vec3 img = mirrored(uv, out01) * mix(0.92, 0.8, out01);
+        glow = mix(glow, img, bright * (1.0 - smoothstep(0.0, 1.0, out01)));
     }
     vec2 cuv = clamp(uv, 0.0, 1.0);
     if (e < 0.0) { o = vec4(glow, 1.0); return; }
