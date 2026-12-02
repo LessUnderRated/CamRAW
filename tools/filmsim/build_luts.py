@@ -5,7 +5,7 @@ image to each film look. A phone JPEG is already tone-mapped, closest to Fuji's 
 so - like the repo's own 'Provia to Classic Neg' conversion LUTs - every sim is applied relative to Provia:
     rel(c) = sim(provia^-1(c)) + (c - provia(provia^-1(c)))   (residual for colours outside Provia's gamut)
 Classic Neg / Nostalgic Neg / Bleach Bypass use the repo's Provia-conversion LUTs directly.
-Acros is not in the repo: estimated (luma with a mild yellow-filter mix, Provia's neutral curve + extra mid contrast).
+Acros is not in the repo: fitted to Fujifilm's own Provia vs Acros sample JPEGs (see below).
 Output: assets/filmsim/<id>.png, 32^3 LUT as a 1024x32 strip (slice b along x), sRGB in/out.
 usage: python build_luts.py <repo dir> <out dir>
 """
@@ -54,11 +54,13 @@ for sid, name in [('provia', 'provia'), ('velvia', 'velvia'), ('astia', 'astia')
     save(interp(cube(name), X) + R, os.path.join(out, sid + '.png'))   # residual carried so saturated colours survive
 for sid, name in [('classicneg', 'Classic Neg'), ('nostalgic', 'Nostalgic Neg'), ('bleach', 'Bleach Bypass')]:
     save(interp(load_cube(os.path.join(repo, 'provia conversion luts', 'Provia to %s sRGB.cube' % name)), G), os.path.join(out, sid + '.png'))
-# Acros (estimate): yellow-filter-ish luma of the scene, Provia's neutral tone curve, +10% mid contrast
-lin = np.where(X <= 0.04045, X / 12.92, ((X + 0.055) / 1.055) ** 2.4)
-y = lin @ np.array([0.30, 0.62, 0.08])
-ys = np.where(y <= 0.0031308, y * 12.92, 1.055 * y ** (1 / 2.4) - 0.055)
-t = interp(prov, np.repeat(ys[..., None], 3, -1)).mean(-1)
-t = np.clip(0.5 + (t - 0.5) * 1.1, 0, 1)
+# Acros: fitted to Fujifilm's own same-scene PROVIA (DSCF5061) vs ACROS (DSCF5068) JPEGs (fujifilm-x.com,
+# "Get to Grips with Film Simulation Modes"): luma weights + a 64-point tone curve (mean abs error 2.3/255 on that pair)
+ACROS_W = np.array([np.float64(0.2), np.float64(0.68), np.float64(0.12)])
+ACROS_CURVE = np.array([0.0157, 0.0235, 0.0353, 0.051, 0.0667, 0.0745, 0.0902, 0.102, 0.1176, 0.1294, 0.1451, 0.1608, 0.1765, 0.1922, 0.2157, 0.2314, 0.2471, 0.2667, 0.2863, 0.302, 0.3176, 0.3373, 0.3529, 0.3686, 0.3843, 0.4, 0.4157, 0.4275, 0.4353, 0.451, 0.4706, 0.4863, 0.502, 0.5176, 0.5333, 0.5529, 0.5686, 0.5882, 0.6039, 0.6235, 0.6392, 0.6549, 0.6706, 0.6902, 0.7059, 0.7255, 0.7412, 0.7608, 0.7804, 0.8, 0.8196, 0.8392, 0.8549, 0.8706, 0.8863, 0.902, 0.9176, 0.9333, 0.9451, 0.9608, 0.9765, 0.9882, 1.0, 1.0])
+lin = np.where(G <= 0.04045, G / 12.92, ((G + 0.055) / 1.055) ** 2.4)   # applied to the phone (Provia-like) image directly
+y = lin @ ACROS_W
+ys = np.where(y <= 0.0031308, y * 12.92, 1.055 * np.clip(y, 0, 1) ** (1 / 2.4) - 0.055)
+t = np.interp(ys * 63, np.arange(64), ACROS_CURVE)
 save(np.repeat(t[..., None], 3, -1), os.path.join(out, 'acros.png'))
 print('ok')

@@ -3,5 +3,5 @@ Film simulation LUTs in this folder are derived from
 licensed CC BY-NC-SA 4.0 (https://creativecommons.org/licenses/by-nc-sa/4.0/).
 Modified: re-expressed relative to the Provia LUT for already tone-mapped (phone JPEG) input by
 tools/filmsim/build_luts.py. These derived LUTs are shared under the same CC BY-NC-SA 4.0 licence.
-acros.png is an estimate made for CamRaw (not in the source set).
+acros.png was fitted for CamRaw to Fujifilm's own Provia vs Acros sample JPEGs (not in the source set).
 Fujifilm, Provia, Velvia, Astia, Acros, Eterna and Reala are trademarks of FUJIFILM, used for identification only.

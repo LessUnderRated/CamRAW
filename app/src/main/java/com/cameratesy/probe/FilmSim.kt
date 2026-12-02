@@ -9,7 +9,7 @@ import android.opengl.GLUtils
  * Fujifilm film simulations as 3D LUTs (assets/filmsim/<id>.png, 1024x32 strips, sRGB -> sRGB).
  * Built by tools/filmsim/build_luts.py from abpy/FujifilmCameraProfiles (CC BY-NC-SA 4.0, derived from Adobe's
  * camera-matching profiles), applied relative to Provia because a phone JPEG is already a "standard" rendering.
- * Acros is an estimate (no LUT exists in that set). Index 0 = none.
+ * Acros is fitted to Fujifilm sample JPEGs (no LUT exists in that set). Index 0 = none.
  */
 object FilmSim {
     val ids = listOf("", "provia", "velvia", "astia", "chrome", "classicneg", "nostalgic", "neghi", "negstd", "eterna", "bleach", "reala", "acros")
