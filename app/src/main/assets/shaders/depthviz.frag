@@ -17,6 +17,7 @@ uniform float uStride;     // SMOOTH: kernel footprint in depth texels (support 
 uniform float uMix;      // 0 photo .. 1 depth
 uniform float uLo;       // normalized inverse depth mapped to far end
 uniform float uHi;       // ... and to near end
+uniform float uFlipY;   // 1 when drawing straight to the window
 out vec4 o;
 
 vec3 turbo(float x) {
@@ -30,6 +31,7 @@ vec3 turbo(float x) {
 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
+    if (uFlipY > 0.5) uv.y = 1.0 - uv.y;
     vec3 c = texture(uImage, uv).rgb;
     vec2 dp = uv * uDepthRes - 0.5;
     vec2 base = floor(dp);

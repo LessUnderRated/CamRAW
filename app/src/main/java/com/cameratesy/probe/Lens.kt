@@ -64,6 +64,14 @@ data class LensParams(
     }
 }
 
+/** Copy every user-adjustable field (used to carry camera settings into the editor). */
+fun LensParams.copyFrom(s: LensParams) {
+    fNumber = s.fNumber; mapping = s.mapping; strength = s.strength; range = s.range; exposure = s.exposure
+    depthScale = s.depthScale; farClip = s.farClip; edges = s.edges; smooth = s.smooth; lowLight = s.lowLight
+    blades = s.blades; round = s.round; rot = s.rot; cat = s.cat; swirl = s.swirl; rim = s.rim
+    disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
+}
+
 /** Mirror of tools/harness/lensmath.js — keep identical. */
 object LensMath {
     const val EQUIV = 0   // phone framing; blur of the real lens at the distance giving the same framing

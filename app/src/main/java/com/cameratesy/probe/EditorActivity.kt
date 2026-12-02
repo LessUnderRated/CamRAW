@@ -116,7 +116,14 @@ class EditorActivity : Activity() {
             depth = d; depthOrig = d
             renderer = GlRenderer(this).also { it.setImage(pv); it.setDepth(d, pv) }
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
-            ui.post { spinner.visibility = View.GONE; overlay.invalidate(); selectLens(lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]) }
+            val fromCamera = intent.getBooleanExtra("withSettings", false)
+            ui.post {
+                spinner.visibility = View.GONE; overlay.invalidate()
+                val start = (if (fromCamera) lenses.firstOrNull { it.id == Shared.lensId } else null)
+                    ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
+                selectLens(start)
+                if (fromCamera) Shared.params?.let { params.copyFrom(it); params.view = 0; updateTitle(); requestRender() }
+            }
         } catch (t: Throwable) {
             ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Failed: ${t.message}", Toast.LENGTH_LONG).show() }
         }
@@ -339,7 +346,7 @@ class EditorActivity : Activity() {
         col.addView(tabScroll)
 
         panel = FrameLayout(this).apply { setPadding(0, (2 * dp).toInt(), 0, (16 * dp).toInt()) }
-        col.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (150 * dp).toInt()))
+        col.addView(panel, LinearLayout.LayoutParams(MATCH_PARENT, (172 * dp).toInt()))
         setContentView(root)
         selectTab("PRESET")
     }
@@ -479,19 +486,19 @@ class EditorActivity : Activity() {
             valueLabel.text = c.note(cur)
             col.addView(row)
         } else {
-            val s = RulerSlider(this)
+            val s = ArcDial(this).apply { title = c.label; valueText = c.fmt }
             val l = lens
             if (c.steps != null && l != null) {
                 val st = c.steps.invoke(l)
                 s.setSteps(st, c.get(params), st.map { fmtF(it) })
             } else s.setRange(c.min, c.max, c.anchor, c.get(params), c.labels)
-            valueLabel.text = c.fmt(c.get(params))
+            valueLabel.text = ""
             if (tab == "DEPTH" && lens?.isNative == true && params.view == 0 && c.label in setOf("FOCUS RANGE", "FOCAL CAL", "FAR CLIP"))
                 valueLabel.text = "Native has no blur — pick a lens or use VIEW: DEPTH"
             s.onChange = { v ->
                 c.set(params, v)
                 if (c.label == "FOCAL CAL") depth?.let { params.focusD = it.metersAt(focusUv[0], focusUv[1]) * params.depthScale }
-                valueLabel.text = c.fmt(c.get(params)); updateTitle(); requestRender()
+                updateTitle(); requestRender()
             }
             col.addView(s, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         }

@@ -48,7 +48,7 @@ function pass(prog, out, texs, u) {
 }
 async function init() {
   const vs = await loadText('shaders/fullscreen.vert');
-  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz'])
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy'])
     SH[n] = compile(vs, await loadText('shaders/' + n + '.frag'));
   window.LENSES = (await (await fetch('lenses.json')).json()).lenses;
   window.META = await (await fetch('data/meta.json')).json();
@@ -85,7 +85,7 @@ async function render(photo, W, lensId, p, focusUv, debug) {
     return {url: oc.toDataURL('image/png'), focusD, cocK: 0, ms: performance.now() - t0, err: gl.getError()};
   }
   const prep = target(W, H, gl.RGBA16F, gl.NEAREST);
-  pass(SH.prep, prep, {uImage: img, uDepth: depth, uGuide: guide}, {uRes: [W, H], uDepthRes: [M.dw, M.dh], uDK: DK,
+  pass(SH.prep, prep, {uImage: img, uDepth: depth, uDepth2: depth, uGuide: guide}, {uRes: [W, H], uDepthRes: [M.dw, M.dh], uDK: DK,
        uFocusD: focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uHighlights: p.highlights, uExposure: p.exposure, uEdge: 80 * (p.edges ?? 1), uSpatial: 0.7 / Math.pow(p.smooth ?? 1, 2), uStride: Math.max(1, (p.smooth ?? 1) * 1.5) , uFarClip: p.farClip ?? 1e6, uRange: p.range ?? 0});
   gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);

@@ -4,7 +4,9 @@
 // Output: rgb = scene-linear colour (highlights re-expanded), a = signed CoC (- front, + behind).
 precision highp float;
 uniform sampler2D uImage;   // sRGB photo, upright
-uniform sampler2D uDepth;   // normalized inverse depth, low res, upright
+uniform sampler2D uDepth;   // inverse depth (D = uDK / texel), low res, upright
+uniform sampler2D uDepth2;  // second depth map for temporal interpolation (live preview)
+uniform float uDepthMix;    // 0 = uDepth, 1 = uDepth2
 uniform sampler2D uGuide;   // photo resized to depth resolution (sRGB)
 uniform vec2 uRes;
 uniform vec2 uDepthRes;
@@ -34,7 +36,7 @@ void main() {
         for (int i = -1; i <= 2; i++) {
             vec2 cell = base + (vec2(float(i), float(j)) - 0.5) * uStride + 0.5;
             vec2 tuv = (cell + 0.5) / uDepthRes;
-            float inv = texture(uDepth, tuv).r;
+            float inv = mix(texture(uDepth, tuv).r, texture(uDepth2, tuv).r, uDepthMix);
             vec3 g = texture(uGuide, tuv).rgb;
             vec2 dd = cell - dp;
             vec3 dc = g - c;

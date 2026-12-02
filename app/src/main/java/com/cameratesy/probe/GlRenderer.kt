@@ -158,8 +158,7 @@ class GlRenderer(private val ctx: Context) {
 
     fun setDepth(d: DepthEngine.DepthMap, photo: Bitmap) = onGl {
         depthMap = d
-        val sorted = d.norm.copyOf().also { it.sort() }
-        invLo = sorted[(sorted.size * 0.02).toInt()]; invHi = sorted[(sorted.size * 0.98).toInt()]
+        // (depth view now uses a fixed metric scale; no per-frame percentile sort needed)
         del(depth)
         val id = newTex(d.w, d.h, GL_LINEAR)
         val fb = ByteBuffer.allocateDirect(d.norm.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(d.norm).also { it.rewind() }
@@ -189,7 +188,7 @@ class GlRenderer(private val ctx: Context) {
             return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
         }
         val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
-        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uGuide" to gd), mapOf(
+        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))

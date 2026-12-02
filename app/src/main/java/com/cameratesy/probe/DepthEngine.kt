@@ -29,7 +29,7 @@ object DepthEngine {
     private const val MODEL = "models/depthpro2-s_480x640.onnx"
 
     /** Upright depth map: [norm] is inverse depth / invMax; metric depth D = uDK / norm (meters). */
-    class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String, val enhanced: Boolean = false) {
+    class DepthMap(val w: Int, val h: Int, val norm: FloatArray, val uDK: Float, val ms: Long, val backend: String, val enhanced: Boolean = false, val fOverW: Float = 0f) {
         /** Centre crop by factor [c] (>= 1), keeping metric scale. */
         fun crop(c: Float): DepthMap {
             if (c <= 1.001f) return this
@@ -37,7 +37,7 @@ object DepthEngine {
             val x0 = (w - cw) / 2; val y0 = (h - ch) / 2
             val out = FloatArray(cw * ch)
             for (y in 0 until ch) System.arraycopy(norm, (y0 + y) * w + x0, out, y * cw, cw)
-            return DepthMap(cw, ch, out, uDK, ms, backend, enhanced)
+            return DepthMap(cw, ch, out, uDK, ms, backend, enhanced, fOverW)
         }
         fun metersAt(u: Float, v: Float): Float {
             val x = (u * (w - 1)).toInt().coerceIn(0, w - 1); val y = (v * (h - 1)).toInt().coerceIn(0, h - 1)
@@ -210,6 +210,6 @@ object DepthEngine {
             w = MW; h = MH
             for (i in 0 until hw) norm[i] = inv[i] / invMax
         }
-        return DepthMap(w, h, norm, uDK, ms, backend, enhanced)
+        return DepthMap(w, h, norm, uDK, ms, backend, enhanced, fpxModel / MW)
     }
 }

@@ -10,6 +10,7 @@ uniform float uBloomAmt;     // 0..1
 uniform float uVignette;     // 0..1
 uniform float uGrain;        // 0..1
 uniform float uSeed;
+uniform float uFlipY;   // 1 when drawing straight to the window
 out vec4 o;
 
 float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
@@ -31,6 +32,7 @@ vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(
 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
+    if (uFlipY > 0.5) uv.y = 1.0 - uv.y;
     float k = smoothstep(1.5, 6.0, abs(texture(uSrc, uv).a));
     vec2 cpos = uv - 0.5;
     vec2 dr = cpos * uLateral * 0.006;
