@@ -23,6 +23,7 @@ import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
 import android.net.Uri
 import android.os.Bundle
@@ -58,6 +59,7 @@ import kotlin.math.abs
  * depth view, tap-to-focus, pinch / 0.6x·1x·3x zoom. Settings carry over to the editor.
  */
 class CameraActivity : Activity() {
+    companion object { const val BURST_MAX = 8 }
 
     private val ui = Handler(Looper.getMainLooper())
     private val camThread = HandlerThread("camera").apply { start() }
@@ -94,6 +96,14 @@ class CameraActivity : Activity() {
     private var device: CameraDevice? = null
     private var session: CameraCaptureSession? = null
     private var jpegReader: ImageReader? = null
+    // ---- multi-frame (HDR+-style) capture: a burst of identical under-exposed YUV frames, aligned + merged (BurstMerge)
+    private var yuvReader: ImageReader? = null
+    private var burstOn = true                 // user setting (HDR+ pill)
+    private var burstSession = false           // the running session has the YUV output
+    private var burstBusy = false
+    private var lastExp = 0L; private var lastIso = 0; private var lastFocusDist: Float? = null
+    private var manualSensor = false
+    private lateinit var hdrBtn: TextView
     @Volatile private var zoom = 1f
     private var zoomRange = 0.6f..10f
     private var baseEq = 23f
@@ -131,6 +141,7 @@ class CameraActivity : Activity() {
             physicalNames[pid] = (if (eq < 18f) "Ultra Wide" else if (eq < 40f) "Wide" else "Tele") + " ${Math.round(eq)}mm"
             if (baseEq > 0f && eq > 0f) nativeZooms += eq / baseEq
         } catch (_: Throwable) {}
+        burstOn = getSharedPreferences("camraw", MODE_PRIVATE).getBoolean("burst", true)
         lenses = Lens.loadAll(this)
         lens = lenses.firstOrNull { it.id == Shared.lensId } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
         lens?.let { params.applyLens(it) }
@@ -270,14 +281,18 @@ class CameraActivity : Activity() {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((4 * dp).toInt(), Color.argb(160, 255, 255, 255)) }
             setOnClickListener { takePicture() }
         }
-        val probe = pill("Probe", 13f) { startActivity(Intent(this, ProbeActivity::class.java)) }
+        val probe = pill("HDR+", 13f) {
+            burstOn = !burstOn; getSharedPreferences("camraw", MODE_PRIVATE).edit().putBoolean("burst", burstOn).apply(); styleHdr()
+            camH.post { if (device != null) startSession() }
+        }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
+        hdrBtn = probe
         row.addView(gallery, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
         row.addView(shutter, LinearLayout.LayoutParams((64 * dp).toInt(), (64 * dp).toInt()))
         row.addView(probe, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((28 * dp).toInt(), 0, (36 * dp).toInt(), 0) })
         bottom.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (12 * dp).toInt() })
         root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (28 * dp).toInt() })
         setContentView(root)
-        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn()
+        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr()
         refreshBackdrop()
     }
 
@@ -452,6 +467,11 @@ class CameraActivity : Activity() {
         val jpegSize = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 }
             .maxByOrNull { it.width.toLong() * it.height } ?: Size(4000, 3000)
         jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+        // burst frames: largest 4:3 YUV up to ~12.6 MP (merge time / memory)
+        val yuvSize = map.getOutputSizes(ImageFormat.YUV_420_888).filter { it.width * 3 == it.height * 4 && it.width.toLong() * it.height <= 12_700_000L }
+            .maxByOrNull { it.width.toLong() * it.height }
+        yuvReader = yuvSize?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.YUV_420_888, BURST_MAX + 2) }
+        manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
         mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) { device = d; startSession() }
             override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
@@ -468,7 +488,15 @@ class CameraActivity : Activity() {
             lt.setDefaultBufferSize(backdropSize.width, backdropSize.height)
             liveSurface ?: Surface(lt).also { liveSurface = it }
         } else null
-        val base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
+        var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
+        burstSession = false
+        val yr = yuvReader
+        if (burstOn && yr != null) {
+            val yb = listOf(OutputConfiguration(surf), OutputConfiguration(yr.surface))
+            val ok = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, yb, exec, object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
+            if (ok) { base = yb; burstSession = true } else toast("HDR+ burst not supported here — single shot")
+        }
         val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
             override fun onConfigureFailed(s: CameraCaptureSession) {
@@ -509,6 +537,9 @@ class CameraActivity : Activity() {
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
     private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
+            res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+            lastFocusDist = res.get(CaptureResult.LENS_FOCUS_DISTANCE)
             val ae = res.get(CaptureResult.CONTROL_AE_STATE)
             live?.aeSettled = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
                 ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
@@ -567,6 +598,7 @@ class CameraActivity : Activity() {
     }
 
     private fun takePicture() {
+        if (burstSession) { takeBurst(); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
         val eq = baseEq * zoom
         val focus = focusNorm.copyOf()
@@ -583,6 +615,101 @@ class CameraActivity : Activity() {
             set(CaptureRequest.JPEG_QUALITY, 97.toByte())
             set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
         }.build(), null, camH)
+    }
+
+    /**
+     * HDR+-style capture (Hasinoff et al. 2016): N identical frames, under-exposed by 1 EV (shorter exposure time, so
+     * highlights keep detail and there is less motion blur), AE/AWB/focus locked, zoom fixed. Frames from a different
+     * physical lens (logical-camera hand-over) are dropped. BurstMerge aligns + merges them and brightens by the gain.
+     */
+    private fun takeBurst() {
+        val d = device ?: return; val s = session ?: return; val r = yuvReader ?: return
+        if (burstBusy) return; burstBusy = true
+        val eq = baseEq * zoom; val focus = focusNorm.copyOf()
+        Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
+        val exp0 = lastExp; val iso0 = lastIso
+        val dark = exp0 >= 33_000_000L                                   // >= 1/30 s: low light, more frames
+        val n = if (dark) BURST_MAX else 6
+        val manual = manualSensor && exp0 > 0 && iso0 > 0
+        val gain = if (manual) 2f else 1f
+        val expTime = if (manual) {
+            val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            (exp0 / 2).coerceAtLeast(range?.lower ?: 0L)
+        } else 0L
+        val isoUse = if (manual && expTime * 2 > exp0 + 1000) (iso0 / 2).coerceAtLeast(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50) else iso0
+        val frames = ArrayList<BurstMerge.Frame>(); val ids = HashMap<Long, String?>(); val stamps = ArrayList<Long>()
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        toast(if (gain > 1f) "HDR+ · $n frames · -1 EV" else "Burst · $n frames")
+        fun finish() {
+            if (!done.compareAndSet(false, true)) return
+            r.setOnImageAvailableListener(null, null)
+            // keep frames shot by the same physical lens as the first one
+            val firstId = stamps.firstOrNull()?.let { ids[it] }
+            val keep = frames.indices.filter { ids[stamps[it]].let { id -> id == null || firstId == null || id == firstId } }.map { frames[it] }
+            if (keep.isEmpty()) { burstBusy = false; toast("Burst failed"); return }
+            Thread {
+                try {
+                    val bm = BurstMerge(); val res = bm.merge(keep, gain); bm.close()
+                    var bmp = Bitmap.createBitmap(res.argb, res.w, res.h, Bitmap.Config.ARGB_8888)
+                    if (sensorOrientation != 0) {
+                        val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
+                        bmp.recycle(); bmp = rot
+                    }
+                    val f = File(cacheDir, "capture.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
+                    toast("Merged ${res.used} frames in ${res.ms} ms")
+                    ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true) }
+                } catch (t: Throwable) {
+                    CrashLog.record(this, t, "HDR+ merge failed"); burstBusy = false; toast("Merge failed: ${t.message}")
+                }
+            }.start()
+        }
+        r.setOnImageAvailableListener({ rd ->
+            val img = try { rd.acquireNextImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+            img.use { if (frames.size < n) { frames += toFrame(it); stamps += it.timestamp } }
+            if (frames.size >= n) finish()
+        }, camH)
+        val reqs = List(n) {
+            d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(r.surface); common()
+                set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                if (manual) {
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, expTime); set(CaptureRequest.SENSOR_SENSITIVITY, isoUse)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(expTime, 33_333_333L))
+                } else set(CaptureRequest.CONTROL_AE_LOCK, true)
+                lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
+            }.build()
+        }
+        try {
+            s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) {
+                    val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                    ids[ts] = res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                }
+            }, camH)
+        } catch (t: Throwable) { burstBusy = false; toast("Burst: ${t.message}"); return }
+        camH.postDelayed({ if (frames.isNotEmpty()) finish() else if (!done.get()) { done.set(true); r.setOnImageAvailableListener(null, null); burstBusy = false; toast("Burst timed out") } }, 4000)
+    }
+
+    /** Copy a YUV_420_888 image into planar arrays (handles row/pixel strides) so the Image can be closed at once. */
+    private fun toFrame(img: Image): BurstMerge.Frame {
+        val w = img.width; val h = img.height
+        val y = ByteArray(w * h); val u = ByteArray((w / 2) * (h / 2)); val v = ByteArray((w / 2) * (h / 2))
+        val py = img.planes[0]; val by = py.buffer; val rs = py.rowStride
+        for (j in 0 until h) { by.position(j * rs); by.get(y, j * w, w) }
+        fun chroma(pl: Image.Plane, out: ByteArray) {
+            val b = pl.buffer; val crs = pl.rowStride; val ps = pl.pixelStride; val cw = w / 2
+            if (ps == 1) for (j in 0 until h / 2) { b.position(j * crs); b.get(out, j * cw, cw) }
+            else { val row = ByteArray(crs); for (j in 0 until h / 2) { b.position(j * crs); val len = minOf(crs, b.remaining()); b.get(row, 0, len)
+                for (i in 0 until cw) out[j * cw + i] = row[i * ps] } }
+        }
+        chroma(img.planes[1], u); chroma(img.planes[2], v)
+        return BurstMerge.Frame(w, h, y, u, v)
+    }
+
+    private fun styleHdr() {
+        hdrBtn.text = if (burstOn) "HDR+" else "1×"
+        (hdrBtn.background as? GradientDrawable)?.setColor(if (burstOn) accent else Color.argb(120, 0, 0, 0))
     }
 
     private fun pickFromGallery() { startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" }, 7) }

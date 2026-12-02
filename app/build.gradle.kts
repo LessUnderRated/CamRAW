@@ -11,8 +11,8 @@ android {
         applicationId = "com.cameratesy.probe"
         minSdk = 31
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.22"
+        versionCode = 23
+        versionName = "0.23"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -47,4 +47,12 @@ dependencies {
     implementation("com.google.ai.edge.litert:litert:1.4.1")
     implementation("com.google.ai.edge.litert:litert-gpu:1.4.1")
     implementation("com.google.ai.edge.litert:litert-gpu-api:1.4.1")
+    testImplementation("junit:junit:4.13.2")
+}
+
+tasks.withType<Test>().configureEach {
+    systemProperty("burst.photo", System.getProperty("burst.photo") ?: "")
+    systemProperty("burst.out", System.getProperty("burst.out") ?: "")
+    testLogging { showStandardStreams = true }
+    maxHeapSize = "3g"
 }
