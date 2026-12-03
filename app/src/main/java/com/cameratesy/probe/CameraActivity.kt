@@ -282,7 +282,7 @@ class CameraActivity : Activity() {
         bottom.addView(zoomRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val gallery = pill("Gallery", 13f) { pickFromGallery() }
+        val gallery = pill("Gallery", 13f) { pickFromGallery() }.apply { setOnLongClickListener { AppLog.show(this@CameraActivity); true } }
         val shutter = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((4 * dp).toInt(), Color.argb(160, 255, 255, 255)) }
             setOnClickListener { takePicture() }
@@ -617,6 +617,7 @@ class CameraActivity : Activity() {
         if (burstSession) { takeBurst(); return }
         if (rawSession) { takeRaw(); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
+        AppLog.log(this, String.format(Locale.US, "SINGLE capture · zoom %.2f · preview AE %.2f ms ISO %d · live clip %.2f%%", zoom, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100))
         val eq = baseEq * zoom
         val focus = focusNorm.copyOf()
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
@@ -667,6 +668,8 @@ class CameraActivity : Activity() {
         // the brightness the merge must restore: actual exposure*ISO ratio (exposure can be clamped to the sensor minimum)
         val gain = if (manual && expTime > 0) ((exp0.toDouble() * iso0) / (expTime.toDouble() * isoUse)).toFloat().coerceIn(1f, 8f) else 1f
         val shortRatio = if (bracket) ((expTime.toDouble() * isoUse) / (expShort.toDouble() * isoShort)).toFloat() else 1f
+        AppLog.log(this, String.format(Locale.US, "HDR+ capture · %d base %.2f ms ISO %d (gain %.2f) · bracket %s · live clip %.2f%% · manual %s · preview AE %.2f ms ISO %d",
+            n, expTime / 1e6, isoUse, gain, if (bracket) String.format(Locale.US, "%d x %.2f ms ISO %d (x%.2f)", nShort, expShort / 1e6, isoShort, shortRatio) else "off", clip * 100, manual, exp0 / 1e6, iso0))
         val frames = ArrayList<BurstMerge.Frame>(); val ids = HashMap<Long, String?>(); val stamps = ArrayList<Long>()
         val expOf = java.util.concurrent.ConcurrentHashMap<Long, Double>()   // timestamp -> exposure time x ISO
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -681,6 +684,8 @@ class CameraActivity : Activity() {
             val isShort = { k: Int -> expOf[stamps[k]]?.let { it < expTime.toDouble() * isoUse * 0.75 } ?: (k >= n) }
             val keep = sameLens.filter { !isShort(it) }.map { frames[it] }
             val keepShort = if (bracket) sameLens.filter { isShort(it) }.map { frames[it] } else emptyList()
+            AppLog.log(this, "HDR+ frames received ${frames.size} · same lens ${sameLens.size} · base ${keep.size} · bracket ${keepShort.size} · exposure results ${expOf.size}" +
+                " · products " + stamps.map { expOf[it]?.let { v -> String.format(Locale.US, "%.0f", v / 1e6) } ?: "?" })
             if (keep.isEmpty()) { burstBusy = false; toast("Burst failed"); return }
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
             Thread {
@@ -700,6 +705,7 @@ class CameraActivity : Activity() {
                     val brk = if (res.shortUsed > 0) String.format(Locale.US, " + %d bracket (x%.1f)", res.shortUsed, res.ratio)
                         else if (!manual) " · no bracket: manual exposure unavailable" else String.format(Locale.US, " · no bracket (clip %.1f%%)", clip * 100)
                     pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
+                    AppLog.log(this, String.format(Locale.US, "HDR+ merged %d + %d bracket · ref %d · measured ratio x%.2f · %d ms · %dx%d", res.used, res.shortUsed, res.ref, res.ratio, res.ms, res.w, res.h))
                     saveBurstDebug(keep[0], keepShort.firstOrNull(), bmp, listOf(
                         String.format(Locale.US, "live clip %.2f%% · manual %s · preview AE %.2f ms ISO %d", clip * 100, manual, exp0 / 1e6, iso0),
                         String.format(Locale.US, "base %d x %.2f ms ISO %d · gain %.2f", keep.size, expTime / 1e6, isoUse, gain),
@@ -740,7 +746,10 @@ class CameraActivity : Activity() {
                 }
             }, camH)
         } catch (t: Throwable) { burstBusy = false; toast("Burst: ${t.message}"); return }
-        camH.postDelayed({ if (frames.isNotEmpty()) finish() else if (!done.get()) { done.set(true); r.setOnImageAvailableListener(null, null); burstBusy = false; toast("Burst timed out") } }, 4000)
+        camH.postDelayed({
+            if (!done.get()) AppLog.log(this, "HDR+ timeout after 4 s with ${frames.size} of ${n + nShort} frames")
+            if (frames.isNotEmpty()) finish() else if (!done.get()) { done.set(true); r.setOnImageAvailableListener(null, null); burstBusy = false; toast("Burst timed out") }
+        }, 4000)
     }
 
     /**
@@ -764,7 +773,21 @@ class CameraActivity : Activity() {
             if (!done.compareAndSet(false, true)) return
             jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null)
             try { raw = rawInput(img, res) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed") } finally { img.close() }
-            val inp = raw ?: run { toast("RAW unavailable — using JPEG"); openJpeg(); return }
+            val inp = raw ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg(); return }
+            try {
+                // sensor clipping per CFA position (which colour channel saturates under the light)
+                val cnt = IntArray(4); val lim = inp.white * 0.98f
+                for (y in 0 until inp.h step 2) for (x in 0 until inp.w step 2) for (p in 0 until 4) {
+                    val v = (inp.data[(y + (p shr 1)) * inp.w + x + (p and 1)].toInt() and 0xFFFF).toFloat()
+                    if (v >= lim) cnt[p]++
+                }
+                val tot = (inp.w / 2) * (inp.h / 2).toFloat()
+                AppLog.log(this, String.format(Locale.US, "RAW capture %dx%d cfa %d · black %s white %.0f · WB gains %s · clipped per CFA pos %s · exp %.2f ms ISO %d · shading map %s",
+                    inp.w, inp.h, inp.cfa, inp.black.joinToString("/") { "%.0f".format(it) }, inp.white, inp.gains.joinToString("/") { "%.2f".format(it) },
+                    cnt.joinToString("/") { String.format(Locale.US, "%.2f%%", it / tot * 100) },
+                    (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6, result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, if (inp.shading != null) "${inp.mapW}x${inp.mapH}" else "none"))
+                AppLog.log(this, "RAW colour matrix " + inp.ccm.joinToString(" ") { "%.3f".format(it) })
+            } catch (t: Throwable) { AppLog.log(this, "RAW stats failed: ${t.message}") }
             // the phone's JPEG is ready now: open on it, swap the RAW develop in when it is done
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
             val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
@@ -794,6 +817,7 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
                         String.format(Locale.US, "RAW %dx%d · %+.1f EV · %d ms", out.w, out.h, out.ev, System.currentTimeMillis() - t0)))
+                    AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · zoom crop %.2f · %d ms", out.w, out.h, target, out.ev, crop, System.currentTimeMillis() - t0))
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }

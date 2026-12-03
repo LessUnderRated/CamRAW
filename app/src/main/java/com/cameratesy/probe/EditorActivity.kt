@@ -107,6 +107,7 @@ class EditorActivity : Activity() {
         linear = intent.getBooleanExtra("linear", false)
         intent.getFloatArrayExtra("focus")?.let { if (it.size == 2) focusUv = it }
         val pend = if (intent.getBooleanExtra("pending", false)) Shared.pending else null
+        AppLog.log(this, "Editor open ${uri.lastPathSegment} · linear $linear · pending ${pend != null} · eq $phoneEq")
         merging = pend != null
         work.execute { load(uri) }
         // queued behind load on the single work thread, so the swap always lands on a loaded editor
@@ -148,7 +149,9 @@ class EditorActivity : Activity() {
     /** Sensor grain, measured on the full photo (a crop doesn't change it); the renderer puts it back where it blurs. */
     private fun measureNoise(bmp: Bitmap) {
         try {
-            renderer?.setNoise(NoiseProfile.estimate({ x, y, w, h, out -> bmp.getPixels(out, 0, w, x, y, w, h) }, bmp.width, bmp.height))
+            val np = NoiseProfile.estimate({ x, y, w, h, out -> bmp.getPixels(out, 0, w, x, y, w, h) }, bmp.width, bmp.height)
+            renderer?.setNoise(np)
+            AppLog.log(this, "Noise profile ${bmp.width}x${bmp.height}: $np")
         } catch (t: Throwable) { android.util.Log.w("CamRaw", "noise profile", t) }
     }
 
@@ -162,7 +165,8 @@ class EditorActivity : Activity() {
             measureNoise(bmp)
             rebuild(bmp)
             setPill(p.note)
-        } catch (t: Throwable) { setPill("Swap failed: ${t.message}") }
+            AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
+        } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
         finally { merging = false; ui.post { requestRender() } }
     }
 
@@ -360,6 +364,7 @@ class EditorActivity : Activity() {
         title = text("", 13f, Color.WHITE, true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
         subtitle = text("", 8.5f, Color.argb(170, 255, 255, 255)).apply { typeface = Typeface.MONOSPACE; letterSpacing = 0.12f }
         titles.addView(title); titles.addView(subtitle)
+        titles.setOnLongClickListener { AppLog.show(this); true }
         bar.addView(titles, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
         val saveBtn = text("Save", 13f, accent, true).apply {
             gravity = Gravity.CENTER; background = roundBg(Color.argb(90, 0, 0, 0), 20f); setOnClickListener { save() }

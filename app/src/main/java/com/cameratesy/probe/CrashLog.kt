@@ -35,6 +35,7 @@ object CrashLog {
         val head = "CamRaw $ver · ${Build.MODEL} · Android ${Build.VERSION.RELEASE} · " +
             SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
         file(ctx).appendText("$head\n$what\n$sw\n\n")
+        AppLog.log(ctx, "ERROR $what: ${e.javaClass.simpleName}: ${e.message}")
     }
 
     /** If a log exists, show it with a Copy button (then delete it). */
@@ -49,6 +50,44 @@ object CrashLog {
                 a.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("CamRaw crash", text))
                 Toast.makeText(a, "Copied", Toast.LENGTH_SHORT).show()
             }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+}
+
+/**
+ * Running diagnostics log (captures, merges, RAW develops, errors) that can be copied from the app: long-press the
+ * editor title or the camera's Gallery button.
+ */
+object AppLog {
+    private const val MAX = 200_000
+    private fun file(ctx: Context) = File(ctx.applicationContext.filesDir, "log.txt")
+
+    @Synchronized fun log(ctx: Context, line: String) {
+        try {
+            val f = file(ctx)
+            if (f.exists() && f.length() > MAX) f.writeText(f.readText().takeLast(MAX / 2))
+            if (!f.exists() || f.length() == 0L) {
+                val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName } catch (_: Throwable) { "?" }
+                f.appendText("CamRaw $ver · ${Build.MODEL} · Android ${Build.VERSION.RELEASE}\n")
+            }
+            f.appendText(SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date()) + "  " + line + "\n")
+        } catch (_: Throwable) {}
+    }
+
+    fun show(a: Activity) {
+        val f = file(a)
+        val text = if (f.exists()) f.readText().takeLast(60_000) else "(log is empty)"
+        val tv = TextView(a).apply { setText(text); textSize = 10f; setTextIsSelectable(true); setPadding(40, 20, 40, 20); typeface = android.graphics.Typeface.MONOSPACE }
+        val sv = ScrollView(a).apply { addView(tv); post { fullScroll(android.view.View.FOCUS_DOWN) } }
+        AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("CamRaw log")
+            .setView(sv)
+            .setPositiveButton("Copy") { _, _ ->
+                a.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("CamRaw log", text))
+                Toast.makeText(a, "Log copied", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Clear") { _, _ -> f.delete(); Toast.makeText(a, "Log cleared", Toast.LENGTH_SHORT).show() }
             .setNegativeButton("Close", null)
             .show()
     }
