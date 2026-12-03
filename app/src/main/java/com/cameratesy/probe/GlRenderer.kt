@@ -257,7 +257,7 @@ class GlRenderer(private val ctx: Context) {
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
-            "uGrain" to p.grain, "uSeed" to 3.1f) + noiseUniforms(w, p.sensorGrain), rows)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + noiseUniforms(w, p.photoGrain), rows)
 
         Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
     }

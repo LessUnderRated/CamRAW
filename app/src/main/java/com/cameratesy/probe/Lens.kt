@@ -64,23 +64,27 @@ data class LensParams(
     var smooth: Float = 1f,        // SMOOTH: joint-bilateral spatial sigma multiplier
     var view: Int = 0,             // 0 photo, 1 depth, 2 overlay
     var lowLight: Int = 0,         // 0 auto, 1 off, 2 on: CLAHE on the depth model's input
-    var exposure: Float = 0f, var highlights: Float = 0f, var bloom: Float = 0f, var vignette: Float = 0f, var grain: Float = 0f,
+    var exposure: Float = 0f, var highlights: Float = 0f, var bloom: Float = 0f, var vignette: Float = 0f,
+    // GRAIN, one control 0..2: 0..1 = how much of the photo's own grain is kept in the blur (0 = blur goes smooth), 1..2 = film grain on top
+    var grain: Float = 1f,
     var flare: Float = 0f, var ghosts: Float = 0f, var halo: Float = 0f, var coat: Float = 0f, var stars: Float = 0f,
     var streak: Float = 0f, var haze: Float = 0f, var warm: Float = 0f, var distort: Float = 0f, var field: Float = 0f,
     var astig: Float = 0f, var onion: Float = 0f, var apod: Float = 0f, var squeeze: Float = 1f,
     var sim: Int = 0, var simAmt: Float = 0f, var chrome: Float = 0f, var chromeBlue: Float = 0f,
-    var sensorGrain: Float = 1f,   // the photo's own measured grain put back where the blur removed it (0 = blurred areas go smooth)
     var colorMatch: Float = 1f,    // RAW: how much of the phone JPEG's colour the develop takes (0 camera matrix only, 1 matched)
 ) {
     fun applyLens(l: Lens) {
         fNumber = if (l.isNative) 2f else l.maxF
         blades = l.blades; round = l.round; rot = l.rot; cat = l.cat; swirl = l.swirl; rim = l.rim
-        disp = l.disp; lateral = l.lateral; highlights = l.highlights; bloom = l.bloom; vignette = l.vignette; grain = l.grain
+        disp = l.disp; lateral = l.lateral; highlights = l.highlights; bloom = l.bloom; vignette = l.vignette; grain = 1f + l.grain
         flare = l.flare; ghosts = l.ghosts; halo = l.halo; coat = l.coat; stars = l.stars; streak = l.streak
         haze = l.haze; warm = l.warm; distort = l.distort; field = l.field; astig = l.astig; onion = l.onion
         apod = l.apod; squeeze = l.squeeze; sim = l.sim; simAmt = l.simAmt; chrome = l.chrome; chromeBlue = l.chromeBlue
         strength = 1f; exposure = 0f
     }
+    /** Film grain added on top (0..1) and share of the photo's own grain kept in the blur (0..1), from the one GRAIN control. */
+    val filmGrain get() = (grain - 1f).coerceIn(0f, 1f)
+    val photoGrain get() = grain.coerceIn(0f, 1f)
 }
 
 /** Copy every user-adjustable field (used to carry camera settings into the editor). */
@@ -91,7 +95,7 @@ fun LensParams.copyFrom(s: LensParams) {
     disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
     flare = s.flare; ghosts = s.ghosts; halo = s.halo; coat = s.coat; stars = s.stars; streak = s.streak; haze = s.haze
     warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt; chrome = s.chrome; chromeBlue = s.chromeBlue
-    colorMatch = s.colorMatch; sensorGrain = s.sensorGrain
+    colorMatch = s.colorMatch
 }
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */

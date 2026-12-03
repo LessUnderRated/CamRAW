@@ -469,11 +469,11 @@ class EditorActivity : Activity() {
     )
 
     private val pm5 = listOf("-1", "-0.5", "0", "+0.5", "+1")
-    // Two different grains: FILM GRAIN is added on top; SENSOR GRAIN is the photo's own noise put back where the blur
-    // smoothed it away (at 0 the blurred areas go clean, the sharp ones keep whatever noise the photo has).
-    private val filmGrain = Ctl("FILM GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }, labels = listOf("off", "", "weak", "", "strong"))
-    private val sensorGrain = Ctl("SENSOR GRAIN", get = { it.sensorGrain }, set = { p, v -> p.sensorGrain = v }, labels = listOf("off", "25", "50", "75", "100"),
-        fmt = { if (it < 0.01f) "off · blurred areas smooth" else String.format(Locale.US, "%.0f%% of the photo's grain in the blur", it * 100) })
+    // One GRAIN control: below the middle it fades the photo's own grain out of the blurred areas (0 = clean blur, the sharp
+    // parts keep what the sensor recorded); above it, film grain is added on top of everything.
+    private val grainCtl = Ctl("GRAIN", 0f, 2f, 1f, listOf("none", "", "photo", "", "+film"), { it.grain }, { p, v -> p.grain = v },
+        fmt = { if (it < 0.01f) "none · blur smooth" else if (it <= 1f) String.format(Locale.US, "photo grain %.0f%%", it * 100)
+                else String.format(Locale.US, "photo grain + film %.0f%%", (it - 1f) * 100) })
 
     private fun controls(tab: String): List<Ctl> = when (tab) {
         "BLUR" -> listOf(
@@ -509,7 +509,7 @@ class EditorActivity : Activity() {
                 fmt = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }),
             Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
             Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
-            filmGrain, sensorGrain,
+            grainCtl,
         )
         // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
         "COLOR" -> listOf(
@@ -538,7 +538,6 @@ class EditorActivity : Activity() {
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
             Ctl("BLOOM", get = { it.bloom }, set = { p, v -> p.bloom = v }),
             Ctl("VIGNETTE", get = { it.vignette }, set = { p, v -> p.vignette = v }),
-            filmGrain, sensorGrain,
         )
         // Depth controls: each corresponds to a documented knob (Adobe Lens Blur, Depth Pro 2 README, joint bilateral upsampling).
         "DEPTH" -> listOf(
