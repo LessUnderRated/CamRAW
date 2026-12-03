@@ -26,7 +26,9 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
     /** One YUV 4:2:0 frame, planar, full-range 8-bit. u/v are (w/2) x (h/2). */
     class Frame(val w: Int, val h: Int, val y: ByteArray, val u: ByteArray, val v: ByteArray)
 
-    class Result(val w: Int, val h: Int, val argb: IntArray, val ref: Int, val used: Int, val ms: Long, val shift: List<Pair<Int, Int>>)
+    /** [shortUsed] bracket frames merged, [ratio] measured base/short exposure ratio (1 without a bracket). */
+    class Result(val w: Int, val h: Int, val argb: IntArray, val ref: Int, val used: Int, val ms: Long, val shift: List<Pair<Int, Int>>,
+                 val shortUsed: Int = 0, val ratio: Float = 1f)
 
     private val pool = Executors.newFixedThreadPool(threads)
     fun close() = pool.shutdown()
@@ -293,6 +295,6 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
                 }
             }
         }
-        return Result(w, h, out, ref, n, (System.nanoTime() - t0) / 1_000_000, shifts)
+        return Result(w, h, out, ref, n, (System.nanoTime() - t0) / 1_000_000, shifts, ns, ratio)
     }
 }

@@ -696,8 +696,16 @@ class CameraActivity : Activity() {
                         val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
                         bmp.recycle(); bmp = rot
                     }
-                    val f = File(cacheDir, "capture.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
-                    pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames in ${res.ms} ms"))
+                    val f = File(cacheDir, "capture.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                    val brk = if (res.shortUsed > 0) String.format(Locale.US, " + %d bracket (x%.1f)", res.shortUsed, res.ratio)
+                        else if (!manual) " · no bracket: manual exposure unavailable" else String.format(Locale.US, " · no bracket (clip %.1f%%)", clip * 100)
+                    pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
+                    saveBurstDebug(keep[0], keepShort.firstOrNull(), bmp, listOf(
+                        String.format(Locale.US, "live clip %.2f%% · manual %s · preview AE %.2f ms ISO %d", clip * 100, manual, exp0 / 1e6, iso0),
+                        String.format(Locale.US, "base %d x %.2f ms ISO %d · gain %.2f", keep.size, expTime / 1e6, isoUse, gain),
+                        if (bracket) String.format(Locale.US, "bracket %d x %.2f ms ISO %d · nominal x%.2f · measured x%.2f · used %d", keepShort.size, expShort / 1e6, isoShort, shortRatio, res.ratio, res.shortUsed) else "no bracket",
+                        "frames received ${frames.size} (same lens ${sameLens.size}) · exposure results ${expOf.size}"))
+                    bmp.recycle()
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "HDR+ merge failed"); toast("Merge failed: ${t.message}"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
@@ -843,23 +851,54 @@ class CameraActivity : Activity() {
      * camera YUV_420_888 is), brightened by the burst's under-exposure [gain] in linear light, rotated upright.
      */
     private fun quickLook(f: BurstMerge.Frame, gain: Float): File {
-        val w = f.w / 2; val h = f.h / 2
+        val bmp = frameBitmap(f, gain, 2)
+        val out = File(cacheDir, "capture_quick.jpg"); out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }; bmp.recycle()
+        return out
+    }
+
+    /** A YUV frame as an upright bitmap at 1/[step] resolution, brightened by [gain] in linear light (1 = as captured). */
+    private fun frameBitmap(f: BurstMerge.Frame, gain: Float, step: Int): Bitmap {
+        val w = f.w / step; val h = f.h / step
         val lut = IntArray(256) { v -> (Math.pow(minOf(1.0, Math.pow(v / 255.0, 2.2) * gain), 1 / 2.2) * 255 + 0.5).toInt() }
         fun c(x: Float) = lut[x.toInt().coerceIn(0, 255)]
-        val px = IntArray(w * h)
+        val px = IntArray(w * h); val cw = f.w / 2
         for (j in 0 until h) for (i in 0 until w) {
-            val k = 2 * j * f.w + 2 * i
-            val y = ((f.y[k].toInt() and 255) + (f.y[k + 1].toInt() and 255) + (f.y[k + f.w].toInt() and 255) + (f.y[k + f.w + 1].toInt() and 255)) * 0.25f
-            val u = (f.u[j * w + i].toInt() and 255) - 128f; val v = (f.v[j * w + i].toInt() and 255) - 128f
-            px[j * w + i] = (0xFF shl 24) or (c(y + 1.402f * v) shl 16) or (c(y - 0.344136f * u - 0.714136f * v) shl 8) or c(y + 1.772f * u)
+            val x = i * step; val y = j * step
+            val yy = f.y[y * f.w + x].toInt() and 255
+            val ci = (y / 2) * cw + x / 2
+            val u = (f.u[ci].toInt() and 255) - 128f; val v = (f.v[ci].toInt() and 255) - 128f
+            px[j * w + i] = (0xFF shl 24) or (c(yy + 1.402f * v) shl 16) or (c(yy - 0.344136f * u - 0.714136f * v) shl 8) or c(yy + 1.772f * u)
         }
         var bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
         if (sensorOrientation != 0) {
             val rot = Bitmap.createBitmap(bmp, 0, 0, w, h, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
             bmp.recycle(); bmp = rot
         }
-        val out = File(cacheDir, "capture_quick.jpg"); out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }; bmp.recycle()
-        return out
+        return bmp
+    }
+
+    /**
+     * Burst diagnostics (temporary, while HDR+ highlight handling is being tuned): one JPEG in Pictures/CamRaw/Debug with
+     * a base frame and a bracket frame exactly as the camera delivered them, the merge, and the capture numbers.
+     */
+    private fun saveBurstDebug(base: BurstMerge.Frame, short: BurstMerge.Frame?, merged: Bitmap, info: List<String>) {
+        try {
+            val a = frameBitmap(base, 1f, 4); val b = short?.let { frameBitmap(it, 1f, 4) }
+            val m = Bitmap.createScaledBitmap(merged, a.width, a.height, true)
+            val panels = listOfNotNull(a, b, m); val pad = 12; val textH = 40 * (info.size + 1)
+            val out = Bitmap.createBitmap(panels.size * a.width + (panels.size + 1) * pad, a.height + 2 * pad + textH + 40, Bitmap.Config.ARGB_8888)
+            val cv = Canvas(out); cv.drawColor(Color.BLACK)
+            val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 30f }
+            val labels = listOfNotNull("base frame (as captured)", if (b != null) "bracket frame (as captured)" else null, "merged")
+            panels.forEachIndexed { k, bm -> val x = pad + k * (a.width + pad); cv.drawText(labels[k], x.toFloat(), 34f, tp); cv.drawBitmap(bm, x.toFloat(), 44f, null) }
+            info.forEachIndexed { k, line -> cv.drawText(line, pad.toFloat(), (a.height + 44 + pad + 36 * (k + 1)).toFloat(), tp) }
+            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, android.content.ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "CamRaw_debug_${System.currentTimeMillis()}.jpg"); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw/Debug")
+            }) ?: return
+            contentResolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 90, it) }
+            panels.forEach { it.recycle() }; out.recycle()
+        } catch (t: Throwable) { CrashLog.record(this, t, "burst debug dump failed") }
     }
 
     /** Copy a YUV_420_888 image into planar arrays (handles row/pixel strides) so the Image can be closed at once. */
