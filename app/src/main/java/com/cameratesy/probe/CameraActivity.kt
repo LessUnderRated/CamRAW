@@ -648,16 +648,23 @@ class CameraActivity : Activity() {
         val dark = exp0 >= 33_000_000L                                   // >= 1/30 s: low light, more frames
         val n = if (dark) BURST_MAX else 6
         val manual = manualSensor && exp0 > 0 && iso0 > 0
+        // Under-expose by what the scene needs to keep its highlights (HDR+ meters for the highlights, Hasinoff et al.
+        // 2016): -1 EV normally, -2/-3 EV when part of the live frame is already clipped (a lamp-lit red that the
+        // preview shows as white). The merge restores brightness with a hue-preserving curve.
+        val clip = live?.clipFrac ?: 0f
+        val stops = when { clip > 0.03f -> 3; clip > 0.004f -> 2; else -> 1 }
+        val under = (1 shl stops).toDouble()
         val expTime = if (manual) {
             val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            (exp0 / 2).coerceAtLeast(range?.lower ?: 0L)
+            (exp0 / under).toLong().coerceAtLeast(range?.lower ?: 0L)
         } else 0L
-        val isoUse = if (manual && expTime * 2 > exp0 + 1000) (iso0 / 2).coerceAtLeast(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50) else iso0
-        // the brightness the merge must restore: actual exposure*ISO ratio (exposure can be clamped to the sensor minimum)
+        // exposure clamped at the sensor minimum: take the rest from ISO
+        val isoUse = if (manual) (iso0 * (exp0 / under) / expTime).toInt().coerceIn(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50, iso0) else iso0
+        // the brightness the merge must restore: actual exposure*ISO ratio
         val gain = if (manual && expTime > 0) ((exp0.toDouble() * iso0) / (expTime.toDouble() * isoUse)).toFloat().coerceIn(1f, 8f) else 1f
         val frames = ArrayList<BurstMerge.Frame>(); val ids = HashMap<Long, String?>(); val stamps = ArrayList<Long>()
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
-        toast(if (gain > 1f) "HDR+ · $n frames · -1 EV" else "Burst · $n frames")
+        toast(if (gain > 1f) String.format(Locale.US, "HDR+ · %d frames · %.1f EV", n, -kotlin.math.log2(gain)) else "Burst · $n frames")
         fun finish() {
             if (!done.compareAndSet(false, true)) return
             r.setOnImageAvailableListener(null, null)

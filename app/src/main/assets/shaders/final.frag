@@ -85,7 +85,15 @@ vec3 addGrain(vec3 s, float coc) {
     return s + vec3(ny + ncr, ny - (0.2126 * ncr + 0.0722 * ncb) / 0.7152, ny + ncb);
 }
 
-vec3 shoulder(vec3 x) { return mix(x, 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) / 0.2)), step(0.8, x)); }
+// Highlight shoulder on the brightest channel (hue kept: a lamp-lit red stays red instead of each channel clipping on its
+// own towards pink/white); only genuine over-white energy (boosted lights) fades to a white core, as on film/sensor.
+vec3 shoulder(vec3 x) {
+    float m = max(max(x.r, x.g), x.b);
+    if (m <= 0.8) return x;
+    vec3 per = mix(x, 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) / 0.2)), step(0.8, x));
+    vec3 hue = x * ((0.8 + 0.2 * (1.0 - exp(-(m - 0.8) / 0.2))) / m);
+    return mix(hue, per, smoothstep(1.0, 2.5, m));
+}
 vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 
 vec3 lutOf(sampler2D L, vec3 c) {

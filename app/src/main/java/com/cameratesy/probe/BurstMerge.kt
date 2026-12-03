@@ -227,13 +227,19 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
                     // BT.601 full range (JFIF) -> sRGB-encoded rgb
                     var r = (Y + 1.402f * V) / 255f; var g = (Y - 0.344136f * U - 0.714136f * V) / 255f; var bl = (Y + 1.772f * U) / 255f
                     if (gain > 1.001f) {
-                        // to linear, brighten by the under-exposure gain, extended Reinhard so the old white stays white
+                        // to linear, brighten by the under-exposure gain, extended Reinhard on luminance so the old white
+                        // stays white. A saturated red has low luminance, so that curve gives it nearly the full gain and its
+                        // red channel overflowed and clipped on its own - lamp-lit red fabric turned pink/white. Where the
+                        // brightest channel would pass 1, all three are scaled together instead (hue kept, as in Lottes'
+                        // "max3" tone mapping, GDC 2016); everything that fits is unchanged.
                         val lr = lutLin[(r * 255).roundToInt().coerceIn(0, 255)]; val lg = lutLin[(g * 255).roundToInt().coerceIn(0, 255)]
                         val lb = lutLin[(bl * 255).roundToInt().coerceIn(0, 255)]
                         val L = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
                         val Lg = L * gain
                         val Lt = Lg * (1f + Lg / (wh * wh)) / (1f + Lg)   // = 1 at L = 1
-                        val k = if (L > 1e-5f) Lt / L else gain
+                        var k = if (L > 1e-5f) Lt / L else gain
+                        val mx = max(lr, max(lg, lb)) * k
+                        if (mx > 1f) k /= mx
                         r = enc[(lr * k * 4096).toInt().coerceIn(0, 4096)] / 255f
                         g = enc[(lg * k * 4096).toInt().coerceIn(0, 4096)] / 255f
                         bl = enc[(lb * k * 4096).toInt().coerceIn(0, 4096)] / 255f

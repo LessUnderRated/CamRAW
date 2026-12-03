@@ -160,7 +160,11 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
         fun pack(r: Float, gg: Float, b: Float): Int {
             val rr = min(r, clip); val g2 = min(gg, clip); val bb = min(b, clip)
-            val R = (cc[0] * rr + cc[1] * g2 + cc[2] * bb) * g; val G = (cc[3] * rr + cc[4] * g2 + cc[5] * bb) * g; val B = (cc[6] * rr + cc[7] * g2 + cc[8] * bb) * g
+            var R = (cc[0] * rr + cc[1] * g2 + cc[2] * bb) * g; var G = (cc[3] * rr + cc[4] * g2 + cc[5] * bb) * g; var B = (cc[6] * rr + cc[7] * g2 + cc[8] * bb) * g
+            // Clipping each channel at 1 on its own turned bright saturated colours (lamp-lit red) pink/white: where the
+            // brightest channel passes 1, scale all three together instead (hue kept, Lottes "max3"). The rest is unchanged.
+            val mx = max(R, max(G, B))
+            if (mx > 1f) { R /= mx; G /= mx; B /= mx }
             fun q(v: Float) = encT[(v.coerceIn(0f, 1f) * ENC_N).toInt()]
             return (0xFF shl 24) or (q(R) shl 16) or (q(G) shl 8) or q(B)
         }

@@ -44,6 +44,8 @@ class LiveRenderer(
     @Volatile var latestDepth: DepthEngine.DepthMap? = null; private set
     // lens-switch smoothing inputs (from the camera's per-frame metadata)
     @Volatile var zoom = 1f
+    /** Share of the live frame at the clip point (any channel >= 250/255), for HDR+ exposure metering. */
+    @Volatile var clipFrac = 0f
     @Volatile var aeSettled = true
     fun notifyLensSwitch() = smoother.notifySwitch()
     private val smoother = LensSwitchSmoother()
@@ -183,6 +185,12 @@ class LiveRenderer(
             "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f, "uOldScale" to 1f), oesTex)
         thumbBuf.rewind(); glReadPixels(0, 0, thumb.w, thumb.h, GL_RGBA, GL_UNSIGNED_BYTE, thumbBuf)
         thumbBuf.rewind(); thumbBuf.get(thumbBytes)
+        var clipped = 0
+        for (i in 0 until thumbBytes.size / 4) {
+            val o = i * 4
+            if ((thumbBytes[o].toInt() and 255) >= 250 || (thumbBytes[o + 1].toInt() and 255) >= 250 || (thumbBytes[o + 2].toInt() and 255) >= 250) clipped++
+        }
+        clipFrac = clipped * 4f / thumbBytes.size
         smoother.update(thumbBytes, now)
         // 1) lens switch: freeze the last old-lens frame (it keeps following the zoom) and crossfade from it
         //    once the new lens' auto-exposure has settled (or after 8 frames), over 260 ms with smoothstep
