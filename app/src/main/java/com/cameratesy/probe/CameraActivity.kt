@@ -533,6 +533,7 @@ class CameraActivity : Activity() {
                 else toast("Camera session failed")
             }
         }
+        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · " + when { rawSession -> "RAW output" + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -795,6 +796,16 @@ class CameraActivity : Activity() {
         var merger: RawMerge? = null; var mergeWant = 0; var mergeGot = 0; var mergeU = 1f; var mergeRes: TotalCaptureResult? = null
         val mergeExec = java.util.concurrent.Executors.newSingleThreadExecutor()
         val mergeDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        // HDR: the editor opens on the phone's JPEG as soon as the burst is in (the camera may close then: the merge and
+        // develop only need the copied frames), and the merged develop swaps in when ready
+        var earlyPend: java.util.concurrent.CompletableFuture<Shared.Pending?>? = null
+        fun openEarly() {
+            val jb = jpeg ?: return
+            if (earlyPend != null) return
+            val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend; earlyPend = pend
+            val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
+            ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
+        }
         fun stopReaders() {
             camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null
             try { while (true) (rr.acquireNextImage() ?: break).close() } catch (_: Throwable) {}     // nothing stale for the next shot
@@ -810,13 +821,16 @@ class CameraActivity : Activity() {
          * Develop [inp] (shot [u] times under auto-exposure, capture result [rres]): open the editor on the phone's JPEG,
          * swap the develop in when done. The RAW frame itself is saved as a DNG to Pictures/CamRaw.
          */
-        fun finish(inp: RawDevelop.Input, u: Float, rres: TotalCaptureResult?) {
+        fun finish(inp: RawDevelop.Input, u: Float, rres: TotalCaptureResult?, tag: String = "RAW") {
             val jb = jpeg ?: return
             if (!done.compareAndSet(false, true)) return
-            stopReaders()
-            val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
-            val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
-            ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
+            try { stopReaders() } catch (_: Throwable) {}            // HDR: the camera may already be closed
+            val early = earlyPend
+            val pend = early ?: java.util.concurrent.CompletableFuture<Shared.Pending?>().also { Shared.pending = it }
+            if (early == null) {
+                val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
+                ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
+            }
             Thread {
                 try {
                     val t0 = System.currentTimeMillis()
@@ -867,7 +881,7 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     val hl = if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else ""
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
-                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
+                        String.format(Locale.US, "%s %dx%d · %+.1f EV%s · %d ms", tag, out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}
@@ -883,7 +897,7 @@ class CameraActivity : Activity() {
             val m = merger ?: return
             val inp = try { m.result() } catch (t: Throwable) { CrashLog.record(this, t, "RAW merge failed"); null } finally { m.close() }
             AppLog.log(this, String.format(Locale.US, "HDR merged %d RAW frames · average %.2f frames per pixel", m.frames, m.meanFrames()))
-            inp?.let { finish(it, mergeU, mergeRes) } ?: toast("HDR merge failed")
+            inp?.let { finish(it, mergeU, mergeRes, "HDR ${m.frames}× RAW") } ?: run { toast("HDR merge failed"); earlyPend?.complete(null) }
             mergeExec.shutdown()
         }
         /** The exposure is settled on [inp]: RAW develops it; HDR first shoots more frames like it and merges them. */
@@ -980,7 +994,7 @@ class CameraActivity : Activity() {
         }
         watchdog = Runnable {
             if (done.get()) return@Runnable
-            if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); mergeExec.execute { mergedFinish() }; return@Runnable }
+            if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); openEarly(); mergeExec.execute { mergedFinish() }; return@Runnable }
             AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
             val b = best
             if (b != null && jpeg != null) finish(b, bestUnder, bestRes)
@@ -1000,6 +1014,7 @@ class CameraActivity : Activity() {
                 mergeGot++
                 val data = try { rawData(img) } catch (t: Throwable) { null } finally { img.close() }
                 val last = mergeGot == mergeWant
+                if (last) openEarly()
                 mergeExec.execute {
                     if (data != null && !mergeDone.get()) try { AppLog.log(this, "HDR merge " + m.add(data)) } catch (t: Throwable) { AppLog.log(this, "HDR merge frame failed: ${t.message}") }
                     if (last) mergedFinish()
