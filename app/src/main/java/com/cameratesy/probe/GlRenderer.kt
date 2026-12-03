@@ -224,7 +224,7 @@ class GlRenderer(private val ctx: Context) {
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure,
-            "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch else 0f)))
+            "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f)))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()

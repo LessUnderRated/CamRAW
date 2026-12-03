@@ -513,8 +513,9 @@ class EditorActivity : Activity() {
         )
         // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
         "COLOR" -> listOf(
-            Ctl("COLOR MATCH", 0f, 2f, 1f, listOf("RAW", "50", "100", "150", "200"), { it.colorMatch }, { p, v -> p.colorMatch = v },
-                fmt = { if (!matchAvail) "RAW shots only" else String.format(Locale.US, "%.0f%% of the phone's colour", it * 100) }),
+            Ctl("COLOR MATCH", 0f, 1f, 1f, listOf("pre", "", "50", "", "post"), { it.colorMatch.coerceIn(0f, 1f) }, { p, v -> p.colorMatch = v },
+                fmt = { if (!matchAvail) "RAW shots only" else if (it > 0.995f) "matched"
+                        else String.format(Locale.US, "%.0f%% back to pre-match · strongly changed colours only", (1f - it) * 100) }),
         )
         "FLARE" -> listOf(
             Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),

@@ -17,7 +17,7 @@ uniform float uMaxCoc;
 uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
 uniform float uExposure;    // stops
 uniform float uMatchInv[9]; // RAW develop: inverse of its colour-match matrix (row-major)
-uniform float uMatchAmt;    // 1 - COLOR MATCH: 0 keeps the develop's colour, 1 = camera matrix only, < 0 = stronger
+uniform float uMatchAmt;    // 1 - COLOR MATCH: 0 keeps the develop's colour, 1 = back to before the match (where it mattered)
 uniform float uEdge;        // joint-bilateral range weight (EDGE SNAP), default 80
 uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), default 0.7
 uniform float uFarClip;
@@ -27,6 +27,7 @@ uniform float uFieldSoft;   // px of blur at the frame corner for in-focus subje
 uniform float uDiffPx;      // diffraction blur radius px (Airy, grows with f-number)
 out vec4 o;
 
+vec3 toEnc(vec3 l) { l = max(l, vec3(0.0)); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
 void main() {
@@ -62,13 +63,15 @@ void main() {
     if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
     vec3 lin = toLin(c) * exp2(uExposure);
-    // COLOR MATCH: blend between the develop (matched to the phone's colour) and the camera matrix alone (its inverse
-    // applied). Linear in the matrices, so values past 1 extrapolate to stronger colour. Hue-preserving clamp at 0.
+    // COLOR MATCH: back toward the develop before the per-shot colour match (its inverse matrix), only where the match
+    // changed the colour notably (strong reds, blues...); neutrals, skin and small shifts stay matched.
     if (uMatchAmt != 0.0) {
-        vec3 u = vec3(uMatchInv[0] * lin.r + uMatchInv[1] * lin.g + uMatchInv[2] * lin.b,
-                      uMatchInv[3] * lin.r + uMatchInv[4] * lin.g + uMatchInv[5] * lin.b,
-                      uMatchInv[6] * lin.r + uMatchInv[7] * lin.g + uMatchInv[8] * lin.b);
-        lin = max(lin + uMatchAmt * (u - lin), vec3(0.0));
+        vec3 u = max(vec3(uMatchInv[0] * lin.r + uMatchInv[1] * lin.g + uMatchInv[2] * lin.b,
+                          uMatchInv[3] * lin.r + uMatchInv[4] * lin.g + uMatchInv[5] * lin.b,
+                          uMatchInv[6] * lin.r + uMatchInv[7] * lin.g + uMatchInv[8] * lin.b), vec3(0.0));
+        vec3 dE = abs(toEnc(min(u, vec3(1.0))) - toEnc(min(lin, vec3(1.0))));
+        float notable = smoothstep(0.10, 0.25, max(dE.r, max(dE.g, dE.b)));
+        lin = max(lin + uMatchAmt * notable * (u - lin), vec3(0.0));
     }
     // "Clipped" uses the mean of the top two channels: a blown light (white or warm) has both high, while a saturated
     // colour (sunlit red fabric: R at 1, G/B low) has one - boosting that and clipping per channel turned red to white.
