@@ -28,8 +28,8 @@ class RawRealTest {
         val px = java.io.File(System.getProperty("raw.luts")!!.split(",")[0]).readBytes()
         val lut = CpuLut.fromStrip(IntArray(1024 * 32) { ((px[it * 3].toInt() and 255) shl 16) or ((px[it * 3 + 1].toInt() and 255) shl 8) or (px[it * 3 + 2].toInt() and 255) })
         RawDevelop().use { dev ->
-            val ev = dev.solveExposure(dev.stats(raw), lut, target)
-            val a = dev.develop(raw, ev); save(a, java.io.File(dir, "${tag}_asshot.ppm"))
+            val st = dev.stats(raw); val ev = dev.solveExposure(st, lut, target)
+            val a = dev.develop(raw, ev, white = dev.whitePoint(st, ev)); save(a, java.io.File(dir, "${tag}_asshot.ppm"))
             println("$tag as shot: EV %.2f, ${a.ms} ms".format(ev))
             val over = ShortArray(w * h) { i -> val p = ((i / w and 1) shl 1) or (i % w and 1); (black[p] + ((data[i].toInt() and 0xFFFF) - black[p]) * k).coerceIn(0f, white).toInt().toShort() }
             val o = dev.develop(RawDevelop.Input(w, h, over, cfa, black, white, gains, ccm), ev - ln(k) / ln(2f)); save(o, java.io.File(dir, "${tag}_over.ppm"))

@@ -59,7 +59,11 @@ import kotlin.math.abs
  * depth view, tap-to-focus, pinch / 0.6x·1x·3x zoom. Settings carry over to the editor.
  */
 class CameraActivity : Activity() {
-    companion object { const val BURST_MAX = 8; const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2 }
+    companion object {
+        const val BURST_MAX = 8
+        /** RAW: share of the picture that may be saturated on the sensor before the frame is shot again darker */
+        const val RAW_CLIP_OK = 0.003f
+        const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2 }
 
     private val ui = Handler(Looper.getMainLooper())
     private val camThread = HandlerThread("camera").apply { start() }
@@ -748,42 +752,48 @@ class CameraActivity : Activity() {
     }
 
     /**
-     * RAW mode: one RAW_SENSOR frame + the phone's JPEG of the same capture. The RAW is developed like a linear camera
-     * profile (RawDevelop); the JPEG only sets the exposure (median brightness after the Provia curve = the phone's).
-     * The editor then applies the absolute Fuji LUTs - the input they were designed for. Falls back to the JPEG.
+     * RAW mode: a RAW_SENSOR frame + the phone's JPEG of the same capture. The RAW is developed like a linear camera
+     * profile (RawDevelop); the JPEG only sets the exposure (median brightness after the Provia curve = the phone's)
+     * and is what the editor shows until the develop is done. The editor then applies the absolute Fuji LUTs - the
+     * input they were designed for. Falls back to the JPEG.
+     *
+     * Highlights: the phone's auto-exposure lets a lamp-lit colour saturate the sensor (the stock camera hides that
+     * with multi-frame HDR), and what the sensor did not record no develop can bring back. So when the first RAW frame
+     * has saturated areas inside the picture, the RAW is shot again 1-3 EV under it - lower ISO first (same light on
+     * the sensor, more headroom), then a shorter time - and the develop brightens that frame back.
      */
     private fun takeRaw() {
         val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = rawReader ?: return
         if (burstBusy) return; burstBusy = true
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
-        var jpeg: ByteArray? = null; var raw: RawDevelop.Input? = null; var result: TotalCaptureResult? = null; var rawImg: Image? = null
+        // RAW is the active sensor's full field; the picture is its centre 1/crop (the JPEG gets that from the ISP)
+        val native = (nativeZooms + 1f).filter { it <= z + 0.01f }.maxOrNull() ?: 1f
+        val crop = (z / native).coerceAtLeast(1f)
+        val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
+        AppLog.log(this, String.format(Locale.US, "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
+            z, crop, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100, manualSensor))
+        var jpeg: ByteArray? = null; var rawImg: Image? = null; var rawRes: TotalCaptureResult? = null
+        var shot = 0                                   // RAW frames requested so far
+        var under = 1f                                 // exposure of the current RAW frame: the first frame's / under
+        var best: RawDevelop.Input? = null; var bestClip = 0f; var bestUnder = 1f
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        var onRaw: () -> Unit = {}
+        var watchdog = Runnable {}
+        fun stopReaders() { camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null }
         fun openJpeg() {
-            val f = File(cacheDir, "capture.jpg"); jpeg?.let { f.writeBytes(it) }
+            if (!done.compareAndSet(false, true)) return
+            stopReaders()
+            val jb = jpeg ?: run { ui.post { burstBusy = false }; toast("Capture failed"); return }
+            val f = File(cacheDir, "capture.jpg"); f.writeBytes(jb)
             ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true) }
         }
-        fun tryFinish() {
-            val res = result ?: return; val img = rawImg ?: return; val jb = jpeg ?: return
+        /** Develop [inp] (shot [u] times under auto-exposure): open the editor on the phone's JPEG, swap the develop in when done. */
+        fun finish(inp: RawDevelop.Input, u: Float) {
+            val jb = jpeg ?: return
             if (!done.compareAndSet(false, true)) return
-            jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null)
-            try { raw = rawInput(img, res) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed") } finally { img.close() }
-            val inp = raw ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg(); return }
-            try {
-                // sensor clipping per CFA position (which colour channel saturates under the light)
-                val cnt = IntArray(4); val lim = inp.white * 0.98f
-                for (y in 0 until inp.h step 2) for (x in 0 until inp.w step 2) for (p in 0 until 4) {
-                    val v = (inp.data[(y + (p shr 1)) * inp.w + x + (p and 1)].toInt() and 0xFFFF).toFloat()
-                    if (v >= lim) cnt[p]++
-                }
-                val tot = (inp.w / 2) * (inp.h / 2).toFloat()
-                AppLog.log(this, String.format(Locale.US, "RAW capture %dx%d cfa %d · black %s white %.0f · WB gains %s · clipped per CFA pos %s · exp %.2f ms ISO %d · shading map %s",
-                    inp.w, inp.h, inp.cfa, inp.black.joinToString("/") { "%.0f".format(it) }, inp.white, inp.gains.joinToString("/") { "%.2f".format(it) },
-                    cnt.joinToString("/") { String.format(Locale.US, "%.2f%%", it / tot * 100) },
-                    (result?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6, result?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, if (inp.shading != null) "${inp.mapW}x${inp.mapH}" else "none"))
-                AppLog.log(this, "RAW colour matrix " + inp.ccm.joinToString(" ") { "%.3f".format(it) })
-            } catch (t: Throwable) { AppLog.log(this, "RAW stats failed: ${t.message}") }
-            // the phone's JPEG is ready now: open on it, swap the RAW develop in when it is done
+            stopReaders()
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
             val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
             ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
@@ -796,11 +806,13 @@ class CameraActivity : Activity() {
                         val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height); b.recycle()
                         px.map { 0.2126f * ((it shr 16) and 255) + 0.7152f * ((it shr 8) and 255) + 0.0722f * (it and 255) }.sorted()[px.size / 2] / 255f
                     }
-                    val out = RawDevelop().use { dev -> dev.develop(inp, dev.solveExposure(dev.stats(inp), FilmSim.cpu(this, FilmSim.PROVIA, true), target)) }
+                    // exposure and white point from the part of the frame the picture keeps (what the JPEG shows)
+                    val out = RawDevelop().use { dev ->
+                        val st = dev.stats(inp, crop)
+                        val ev = dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
+                        dev.develop(inp, ev, white = dev.whitePoint(st, ev))
+                    }
                     var bmp = Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)
-                    // RAW is the active sensor's full field: crop to the requested zoom (the JPEG gets this from the ISP)
-                    val native = (nativeZooms + 1f).filter { it <= z + 0.01f }.maxOrNull() ?: 1f
-                    val crop = (z / native).coerceAtLeast(1f)
                     if (crop > 1.01f) {
                         val cw = (bmp.width / crop).toInt(); val ch = (bmp.height / crop).toInt()
                         val c = Bitmap.createBitmap(bmp, (bmp.width - cw) / 2, (bmp.height - ch) / 2, cw, ch); bmp.recycle(); bmp = c
@@ -810,34 +822,100 @@ class CameraActivity : Activity() {
                         bmp.recycle(); bmp = rot
                     }
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
+                    val hl = if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else ""
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
-                        String.format(Locale.US, "RAW %dx%d · %+.1f EV · %d ms", out.w, out.h, out.ev, System.currentTimeMillis() - t0)))
-                    AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · zoom crop %.2f · %d ms · %s", out.w, out.h, target, out.ev, crop, System.currentTimeMillis() - t0, out.info))
+                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0)))
+                    AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
+                        out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
             }.start()
         }
-        jr.setOnImageAvailableListener({ rd ->
-            rd.acquireNextImage()?.use { img -> val b = img.planes[0].buffer; jpeg = ByteArray(b.remaining()).also { b.get(it) } }
-            camH.post { tryFinish() }
-        }, camH)
-        rr.setOnImageAvailableListener({ rd -> rawImg?.close(); rawImg = rd.acquireNextImage(); camH.post { tryFinish() } }, camH)
-        try {
-            s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(jr.surface); addTarget(rr.surface); common()
-                set(CaptureRequest.JPEG_QUALITY, 97.toByte()); set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
-                set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-            }.build(), object : CameraCaptureSession.CaptureCallback() {
-                override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) { result = res; tryFinish() }
-            }, camH)
-        } catch (t: Throwable) { burstBusy = false; toast("RAW: ${t.message}"); return }
-        camH.postDelayed({
-            if (done.compareAndSet(false, true)) {
-                jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close()
-                if (jpeg != null) { toast("RAW timed out — using JPEG"); openJpeg() } else { burstBusy = false; toast("Capture timed out") }
+        /** RAW frame number shot + 1: the first with the JPEG on auto-exposure, later ones RAW only at [e] ns, ISO [iso]. */
+        fun shoot(e: Long, iso: Int) {
+            shot++; val n = shot; val first = n == 1
+            camH.removeCallbacks(watchdog); camH.postDelayed(watchdog, 5000)
+            try {
+                s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rr.surface); common()
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    if (first) {
+                        addTarget(jr.surface)
+                        set(CaptureRequest.JPEG_QUALITY, 97.toByte()); set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                    } else {
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, e); set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(e, 33_333_333L))
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                        lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
+                    }
+                }.build(), object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) { if (n == shot) { rawRes = res; onRaw() } }
+                    override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+                        if (n != shot || done.get()) return
+                        AppLog.log(this@CameraActivity, "RAW frame $n failed (reason ${failure.reason})")
+                        best?.let { finish(it, bestUnder) } ?: openJpeg()
+                    }
+                }, camH)
+            } catch (t: Throwable) {
+                AppLog.log(this, "RAW frame $n not started: ${t.message}")
+                best?.let { finish(it, bestUnder) } ?: run { done.set(true); stopReaders(); burstBusy = false; toast("RAW: ${t.message}") }
             }
-        }, 5000)
+        }
+        onRaw = fun() {
+            val img = rawImg ?: return; val res = rawRes ?: return
+            if (jpeg == null || done.get()) return
+            rawImg = null; rawRes = null
+            val inp = try { rawInput(img, res) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed"); null } finally { img.close() }
+            if (inp == null) {
+                best?.let { finish(it, bestUnder) } ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg() }
+                return
+            }
+            val expR = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L; val isoR = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            // saturated quads inside the picture: any colour, two or more colours, red, green, blue
+            val c = try { RawDevelop().use { it.clipped(inp, crop) } } catch (t: Throwable) { FloatArray(5) }
+            AppLog.log(this, String.format(Locale.US, "RAW frame %d %dx%d cfa %d · black %s white %.0f · WB gains %s · exp %.2f ms ISO %d (planned x%.2f under) · clipped in picture %.2f%% (2+ colours %.2f%%, R %.2f%% G %.2f%% B %.2f%%) · shading map %s",
+                shot, inp.w, inp.h, inp.cfa, inp.black.joinToString("/") { "%.0f".format(it) }, inp.white, inp.gains.joinToString("/") { "%.2f".format(it) },
+                expR / 1e6, isoR, under, c[0] * 100, c[1] * 100, c[2] * 100, c[3] * 100, c[4] * 100, if (inp.shading != null) "${inp.mapW}x${inp.mapH}" else "none"))
+            if (shot == 1) AppLog.log(this, "RAW colour matrix " + inp.ccm.joinToString(" ") { "%.3f".format(it) })
+            val prev = best
+            if (prev != null && c[0] > 0.75f * bestClip) {
+                // much less exposure, about as much saturated: a light source, not a lit surface. Keep the cleaner frame.
+                AppLog.log(this, "RAW: under-exposing did not help (light source in frame), keeping the previous frame")
+                finish(prev, bestUnder); return
+            }
+            best = inp; bestClip = c[0]; bestUnder = under
+            val manual = manualSensor && expR > 0 && isoR > 0
+            if (!manual || shot >= 3 || under > 7.9f || c[0] < RAW_CLIP_OK) { finish(inp, under); return }
+            // far over (large areas, or two colours gone): 2 EV at once, else 1 EV; at most 3 EV in total
+            val f = minOf(8f / under, if (c[0] > 0.02f || c[1] > RAW_CLIP_OK) 4f else 2f)
+            val iso = Math.round(isoR / f).coerceIn(minOf(isoMin, isoR), isoR)
+            val lo = minOf(range?.lower ?: 1L, expR)
+            val e = (expR * (isoR.toDouble() / f / iso)).toLong().coerceIn(lo, expR)
+            val got = (expR.toDouble() * isoR / (e.toDouble() * iso)).toFloat()
+            if (got < 1.3f) { AppLog.log(this, "RAW: sensor already at its minimum exposure"); finish(inp, under); return }
+            under *= got
+            toast(String.format(Locale.US, "Highlights clipped — RAW again %.0f EV darker", -kotlin.math.log2(under)))
+            shoot(e, iso)
+        }
+        watchdog = Runnable {
+            if (done.get()) return@Runnable
+            AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
+            val b = best
+            if (b != null && jpeg != null) finish(b, bestUnder)
+            else if (jpeg != null) { toast("RAW timed out — using JPEG"); openJpeg() }
+            else { done.set(true); stopReaders(); burstBusy = false; toast("Capture timed out") }
+        }
+        jr.setOnImageAvailableListener({ rd ->
+            try { rd.acquireNextImage()?.use { img -> val b = img.planes[0].buffer; jpeg = ByteArray(b.remaining()).also { b.get(it) } } } catch (_: Throwable) {}
+            onRaw()
+        }, camH)
+        rr.setOnImageAvailableListener({ rd ->
+            val img = try { rd.acquireNextImage() } catch (_: Throwable) { null }
+            if (img != null) { rawImg?.close(); rawImg = img; onRaw() }
+        }, camH)
+        shoot(0L, 0)
     }
 
     /** RAW_SENSOR image + its capture result -> RawDevelop input (black/white level, WB gains, colour matrix, shading map). */

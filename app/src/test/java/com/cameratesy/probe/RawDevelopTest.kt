@@ -83,7 +83,7 @@ class RawDevelopTest {
         }
         val lut = CpuLut(d)
         RawDevelop(2).use { dev ->
-            val st = dev.stats(makeRaw(0), 4)
+            val st = dev.stats(makeRaw(0), step = 4)
             val ev = dev.solveExposure(st, lut, 0.55f)
             // check: the median after the solve is the target
             val o = FloatArray(3); val g = 2f.pow(ev)
@@ -121,15 +121,16 @@ class RawDevelopTest {
         else floatArrayOf(0.03f * tex * light, 0.03f * tex * light, 0.035f * tex * light)
     }
 
-    private fun lampRaw(seed: Long = 7): RawDevelop.Input {
+    /** [under]: shot that many times darker by lowering the ISO - same light on the sensor, less of its range used */
+    private fun lampRaw(seed: Long = 7, under: Float = 1f): RawDevelop.Input {
         val pat = intArrayOf(1, 2, 0, 1)                                                           // GBRG, as on the device
         val inv = inv3(lampCcm); val black = FloatArray(4) { 256f }; val white = 4095f
         val rnd = java.util.Random(seed); val data = ShortArray(lw * lh)
         for (y in 0 until lh) for (x in 0 until lw) {
             val s = lampScene(x, y); val c = pat[((y and 1) shl 1) or (x and 1)]
             val cam = inv[c * 3] * s[0] + inv[c * 3 + 1] * s[1] + inv[c * 3 + 2] * s[2]
-            val v = max(0f, cam / (when (c) { 0 -> lampGains[0]; 2 -> lampGains[3]; else -> 1f }))
-            val noisy = v + rnd.nextGaussian().toFloat() * kotlin.math.sqrt(8e-4f * v + 2e-5f)   // shot + read noise, about ISO 500
+            val v = max(0f, cam / (when (c) { 0 -> lampGains[0]; 2 -> lampGains[3]; else -> 1f })) / under
+            val noisy = v + rnd.nextGaussian().toFloat() * kotlin.math.sqrt(8e-4f / under * v + 2e-5f / under)   // shot + read noise, about ISO 500
             data[y * lw + x] = (256.5f + noisy * (white - 256f)).coerceIn(0f, white).toInt().toShort()
         }
         return RawDevelop.Input(lw, lh, data, 2, black, white, lampGains, lampCcm)
@@ -205,6 +206,78 @@ class RawDevelopTest {
             val r = meanRgb(out.argb, lw, 754, 800, 770, 880); val rFar = meanRgb(out.argb, lw, 800, 800, 860, 880)
             println("  colour edge: left ${l.joinToString { "%.0f".format(it) }} (far ${lFar.joinToString { "%.0f".format(it) }}) | right ${r.joinToString { "%.0f".format(it) }} (far ${rFar.joinToString { "%.0f".format(it) }})")
             for (k in 0 until 3) { assertEquals(lFar[k], l[k], 5f); assertEquals(rFar[k], r[k], 5f) }
+        }
+    }
+
+    /**
+     * The same scene shot 2 EV darker (what the camera does when the first frame has saturated areas) and brightened
+     * back by the develop: nothing lit by the lamp may come out pink or white, brighter squares stay brighter.
+     */
+    @Test fun shotForTheHighlightsKeepsLitRedRed() {
+        val auto = lampRaw(); val dark = lampRaw(under = 4f)
+        RawDevelop(4).use { dev ->
+            val c1 = dev.clipped(auto); val c4 = dev.clipped(dark)
+            println("clipped: auto ${c1.joinToString { "%.2f%%".format(it * 100) }} | 2 EV under ${c4.joinToString { "%.2f%%".format(it * 100) }}")
+            assertTrue("auto-exposed frame must ask for a darker one", c1[0] > 0.003f && c1[2] > c1[3])
+            // what is left is the bulb and the far end of the white card (4.8x white), not the blanket
+            assertTrue("darker frame must be nearly free of saturation", c4[0] < 0.01f && c4[0] < 0.75f * c1[0])
+            val st = dev.stats(dark); val white = dev.whitePoint(st, 2f)
+            val out = dev.develop(dark, 2f, half = false, white = white)
+            println("lamp, 2 EV under: white point $white · ${out.info}")
+            System.getProperty("raw.dbg")?.takeIf { it.isNotEmpty() }?.let { savePpm(out.argb, lw, lh, java.io.File(it, "lamp_under.ppm")) }
+            assertTrue("white point should be where the lit squares are: $white", white > 2f && white < 6f)
+            val isRed = { x: Int, y: Int -> x in 150 until 1050 && y in 50 until 700 && (((x - 150) / 100) + ((y - 50) / 100)) % 2 == 0 }
+            val inv = inv3(lampCcm)
+            fun over(x: Int, y: Int): Float { val s = lampScene(x, y); return (inv[0] * s[0] + inv[1] * s[1] + inv[2] * s[2]) / lampGains[0] }
+            var last = 0f
+            for ((lo, hi) in listOf(0.1f to 0.2f, 0.2f to 0.4f, 0.4f to 0.76f, 0.76f to 1.2f, 1.2f to 1.8f, 1.8f to 3f)) {
+                val m = meanRgb(out.argb, lw, 150, 50, 1050, 700) { x, y -> isRed(x, y) && isRed(x - 6, y - 6) && isRed(x + 6, y + 6) && over(x, y) >= lo && over(x, y) < hi }
+                println("  red at %.2f..%.2fx the auto-exposed sensor range: ${m.joinToString { "%.0f".format(it) }}".format(lo, hi))
+                // sRGB-encoded: green and blue at most a quarter of red means linear below 5 % - a saturated red
+                assertTrue("red at $lo..$hi came out ${m.toList()}", m[1] < 0.3f * m[0] && m[2] < 0.3f * m[0])
+                assertTrue("brighter squares must stay brighter ($lo..$hi: ${m[0]} after $last)", m[0] > last + 2f)
+                last = m[0]
+            }
+            // every single pixel of the lit squares: no white or pink holes
+            var pale = 0; var n = 0
+            for (y in 50 until 700) for (x in 150 until 1050) if (isRed(x, y) && isRed(x - 6, y - 6) && isRed(x + 6, y + 6) && over(x, y) > 0.5f &&
+                (x - 800) * (x - 800) + (y - 250) * (y - 250) > 40 * 40) {                       // not the bulb itself
+                val c = rgbOf(out.argb[y * lw + x]); n++; if (c[1] > 0.5f * c[0] || c[2] > 0.5f * c[0]) pale++
+            }
+            println("  pale pixels in the lit red squares: $pale of $n")
+            assertTrue("$pale of $n lit red pixels are pale", pale < n / 2000)
+            for (x0 in listOf(100, 500, 700, 800, 900, 1000, 1100)) {
+                val m = meanRgb(out.argb, lw, x0, 710, x0 + 60, 770)
+                println("  white card x=$x0: ${m.joinToString { "%.0f".format(it) }}")
+                assertTrue("white card at $x0 not neutral: ${m.toList()}", abs(m[0] - m[1]) < 8f && abs(m[2] - m[1]) < 8f)
+            }
+            // below the shoulder nothing changes: mid grey 0.18 -> 118
+            val grey = meanRgb(out.argb, lw, 320, 800, 580, 880)
+            println("  mid grey: ${grey.joinToString { "%.0f".format(it) }}")
+            for (k in 0 until 3) assertEquals(118f, grey[k], 4f)
+        }
+    }
+
+    /** A zoomed picture is the centre of the RAW frame: the exposure must come from that part, not from the dark surround. */
+    @Test fun exposureFollowsTheZoomCrop() {
+        val fw = 640; val fh = 480; val data = ShortArray(fw * fh)
+        val gains = floatArrayOf(2f, 1f, 1f, 1.5f); val pat = intArrayOf(0, 1, 1, 2)
+        for (y in 0 until fh) for (x in 0 until fw) {
+            val inside = x in fw / 4 until fw * 3 / 4 && y in fh / 4 until fh * 3 / 4
+            val c = pat[((y and 1) shl 1) or (x and 1)]
+            val v = (if (inside) 0.2f else 0.02f) * (0.8f + 0.4f * hash(x / 2, y / 2)) / (when (c) { 0 -> gains[0]; 2 -> gains[3]; else -> 1f })
+            data[y * fw + x] = (64.5f + v * (1023f - 64f)).toInt().toShort()
+        }
+        val raw = RawDevelop.Input(fw, fh, data, 0, FloatArray(4) { 64f }, 1023f, gains, floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))
+        val n = CpuLut.N; val d = FloatArray(n * n * n * 3)
+        for (b in 0 until n) for (g in 0 until n) for (r in 0 until n) { val o = ((b * n + g) * n + r) * 3; d[o] = r / 31f; d[o + 1] = g / 31f; d[o + 2] = b / 31f }
+        val lut = CpuLut(d); val target = RawDevelop.enc(0.2f)
+        RawDevelop(2).use { dev ->
+            val full = dev.solveExposure(dev.stats(raw), lut, target); val zoomed = dev.solveExposure(dev.stats(raw, 2f), lut, target)
+            println("EV for the whole frame %.2f, for the 2x crop %.2f".format(full, zoomed))
+            assertEquals(0f, zoomed, 0.15f)
+            assertTrue("whole-frame exposure is the dark surround's", full > 2.5f)
+            val c = dev.clipped(raw, 2f); assertEquals(0f, c[0], 0f)
         }
     }
 

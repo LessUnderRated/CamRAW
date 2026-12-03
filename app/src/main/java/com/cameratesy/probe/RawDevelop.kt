@@ -438,45 +438,80 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         return arrayOf(cr, cb)
     }
 
-    /** Saturation point after WB (for the exposure statistics only): the channel with the smallest gain clips first. */
-    private fun clipLevel(inp: Input) = minOf(gainOf(inp, 0), gainOf(inp, 1), gainOf(inp, 2))
-
     /**
-     * Small linear-sRGB sample of the frame (2x2 superpixels every [step] quads), before the exposure gain:
-     * for the exposure solve. Returns interleaved rgb.
+     * Small linear-sRGB sample of the picture (2x2 superpixels every [step] quads), before the exposure gain: for the
+     * exposure solve and the white point. [crop] > 1: only the centre 1/crop of the frame - the part a zoomed picture
+     * keeps (the phone's JPEG, which sets the exposure target, shows only that part). A quad with a saturated sample
+     * counts as neutral at its brightest channel, as the develop renders it. Returns interleaved rgb.
      */
-    fun stats(inp: Input, step: Int = 8): FloatArray {
-        val pat = pattern(inp.cfa); val clip = clipLevel(inp)
+    fun stats(inp: Input, crop: Float = 1f, step: Int = 8): FloatArray {
+        val pat = pattern(inp.cfa); val scale = scales(inp)
         val qw = inp.w / 2; val qh = inp.h / 2
+        val cw = (qw / max(1f, crop)).toInt().coerceIn(1, qw); val ch = (qh / max(1f, crop)).toInt().coerceIn(1, qh)
+        val x0 = (qw - cw) / 2; val y0 = (qh - ch) / 2
+        val st = min(step, max(1, min(cw, ch) / 96))
         val out = ArrayList<Float>()
         val rgb = FloatArray(3); val cnt = IntArray(3)
-        var qy = step / 2
-        while (qy < qh) {
-            var qx = step / 2
-            while (qx < qw) {
-                rgb.fill(0f); cnt.fill(0)
+        var qy = y0 + st / 2
+        while (qy < y0 + ch) {
+            var qx = x0 + st / 2
+            while (qx < x0 + cw) {
+                rgb.fill(0f); cnt.fill(0); var clipped = false
                 for (p in 0 until 4) {
                     val x = qx * 2 + (p and 1); val y = qy * 2 + (p shr 1); val c = pat[p]
-                    val v = ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) / max(1f, inp.white - inp.black[p])
-                    rgb[c] += v.coerceIn(0f, 1f) * shadingAt(inp, c, x, y) * gainOf(inp, c); cnt[c]++
+                    val v = ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                    if (v >= CLIP_HI) clipped = true
+                    rgb[c] += min(v, 1f) * shadingAt(inp, c, x, y) * gainOf(inp, c); cnt[c]++
                 }
-                for (c in 0 until 3) rgb[c] = min(rgb[c] / max(1, cnt[c]), clip)
+                for (c in 0 until 3) rgb[c] /= max(1, cnt[c])
+                if (clipped) { val top = max(rgb[0], max(rgb[1], rgb[2])); rgb.fill(top) }
                 val cc = inp.ccm
                 out += max(0f, cc[0] * rgb[0] + cc[1] * rgb[1] + cc[2] * rgb[2])
                 out += max(0f, cc[3] * rgb[0] + cc[4] * rgb[1] + cc[5] * rgb[2])
                 out += max(0f, cc[6] * rgb[0] + cc[7] * rgb[1] + cc[8] * rgb[2])
-                qx += step
+                qx += st
             }
-            qy += step
+            qy += st
         }
         return out.toFloatArray()
+    }
+
+    /**
+     * Share of the quads in the centre 1/[crop] of the frame with a saturated sample: [0] any colour, [1] two or more
+     * colours (far over: the colour there cannot be rebuilt), [2..4] red / green / blue.
+     */
+    fun clipped(inp: Input, crop: Float = 1f): FloatArray {
+        val pat = pattern(inp.cfa)
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val cw = (qw / max(1f, crop)).toInt().coerceIn(1, qw); val ch = (qh / max(1f, crop)).toInt().coerceIn(1, qh)
+        val x0 = (qw - cw) / 2; val y0 = (qh - ch) / 2
+        val lim = IntArray(4) { (inp.black[it] + CLIP_HI * (inp.white - inp.black[it])).toInt() }
+        val n = IntArray(5)
+        for (qy in y0 until y0 + ch) for (qx in x0 until x0 + cw) {
+            var m = 0
+            for (p in 0 until 4) if ((inp.data[(qy * 2 + (p shr 1)) * inp.w + qx * 2 + (p and 1)].toInt() and 0xFFFF) >= lim[p]) m = m or (1 shl pat[p])
+            if (m != 0) { n[0]++; if (m and (m - 1) != 0) n[1]++; for (c in 0 until 3) if (m and (1 shl c) != 0) n[2 + c]++ }
+        }
+        return FloatArray(5) { n[it] / (cw * ch).toFloat() }
+    }
+
+    /**
+     * Level (linear, after the exposure gain [ev]) the output shoulder maps to white: the [pct] quantile of the
+     * brightest channel over [stats] - the brightest part of the picture that is more than a few specular points.
+     * 1 when the picture fits the output range anyway.
+     */
+    fun whitePoint(stats: FloatArray, ev: Float, pct: Float = 0.995f): Float {
+        val n = stats.size / 3; if (n == 0) return 1f
+        val mx = FloatArray(n) { max(stats[it * 3], max(stats[it * 3 + 1], stats[it * 3 + 2])) }
+        mx.sort()
+        return (mx[((n - 1) * pct).toInt()] * 2f.pow(ev)).coerceIn(1f, WHITE_MAX)
     }
 
     /**
      * Exposure (EV) so the median luma after [lut] (applied to the sRGB-encoded linear image) equals [targetMedian]
      * (median luma of the phone's JPEG, sRGB-encoded 0..1). Bisection: the LUT output rises with exposure.
      */
-    fun solveExposure(stats: FloatArray, lut: CpuLut, targetMedian: Float, lo: Float = -3f, hi: Float = 4f): Float {
+    fun solveExposure(stats: FloatArray, lut: CpuLut, targetMedian: Float, lo: Float = -3f, hi: Float = 6f): Float {
         val n = stats.size / 3; val lum = FloatArray(n); val o = FloatArray(3)
         fun median(ev: Float): Float {
             val g = 2f.pow(ev)
@@ -494,20 +529,27 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     /**
      * Full develop. [half]: 2x2 superpixels (for very large sensors), else full resolution: Malvar-He-Cutler green, red
      * and blue from interpolated (and denoised, strength [denoise]) colour differences.
-     * Output ARGB, linear light encoded with the sRGB transfer function (no tone curve).
+     * Output ARGB, linear light encoded with the sRGB transfer function. No tone curve below [SHOULDER]; above it a
+     * shoulder brings everything up to [white] (see [whitePoint]) into the output range.
      */
-    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f): Output {
+    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f): Output {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
+        val wT = (max(1f, white) - SHOULDER) / (1f - SHOULDER)
         fun pack(r: Float, gg: Float, b: Float): Int {
             var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * g; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * g; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * g
-            // Brighter than the output range: compress the brightest channel with a smooth shoulder and scale the other
-            // two with it, so the colour keeps its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its
-            // own turns bright saturated colours (lamp-lit red) pink, then white.
+            // The brightest channel goes through the shoulder and the other two are scaled with it, so the colour keeps
+            // its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its own turns bright saturated
+            // colours (lamp-lit red) pink, then white. The shoulder (extended Reinhard above SHOULDER) is the identity
+            // when the picture's white point is 1, so a scene that fits the range stays linear.
             val mx = max(R, max(G, B))
-            if (mx > KNEE) { val k = (KNEE + (1f - KNEE) * (1f - exp(-(mx - KNEE) / (1f - KNEE)))) / mx; R *= k; G *= k; B *= k }
+            if (mx > SHOULDER) {
+                val t = (mx - SHOULDER) / (1f - SHOULDER)
+                val k = (if (t >= wT) 1f else SHOULDER + (1f - SHOULDER) * t * (1f + t / (wT * wT)) / (1f + t)) / mx
+                R *= k; G *= k; B *= k
+            }
             fun q(v: Float) = encT[(v.coerceIn(0f, 1f) * ENC_N).toInt()]
             return (0xFF shl 24) or (q(R) shl 16) or (q(G) shl 8) or q(B)
         }
@@ -517,8 +559,8 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val clippedShare = highlights(inp, m)
         val t2 = System.currentTimeMillis()
         val noise = noiseModel(inp)
-        fun info(dn: String) = String.format(java.util.Locale.US, "clipped quads %.2f%% (rebuilt in %d ms) · noise var %.2e*x + %.2e · chroma denoise %s",
-            clippedShare * 100, t2 - t1, noise[0], noise[1], dn)
+        fun info(dn: String) = String.format(java.util.Locale.US, "white point %.2f · clipped quads %.2f%% (rebuilt in %d ms) · noise var %.2e*x + %.2e · chroma denoise %s",
+            max(1f, white), clippedShare * 100, t2 - t1, noise[0], noise[1], dn)
         if (half) {
             val ow = w / 2; val oh = h / 2; val out = IntArray(ow * oh)
             parallel(oh) { a, b ->
@@ -593,8 +635,9 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         private const val KC = 3f
         /** white-balanced level from which the demosaic stops extrapolating (around the first channel's clip level) */
         private const val HL = 0.9f
-        /** output shoulder starts here (linear) */
-        private const val KNEE = 0.9f
+        /** output shoulder: starts here (linear); the white point it can bring into range is at most WHITE_MAX */
+        private const val SHOULDER = 0.5f
+        private const val WHITE_MAX = 8f
         fun enc(l: Float): Float { val v = l.coerceIn(0f, 1f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
