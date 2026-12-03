@@ -803,17 +803,22 @@ class CameraActivity : Activity() {
             Thread {
                 try {
                     val t0 = System.currentTimeMillis()
-                    val target = run {
-                        val o = BitmapFactory.Options().apply { inSampleSize = 8 }
-                        val b = BitmapFactory.decodeByteArray(jb, 0, jb.size, o)
-                        val px = IntArray(b.width * b.height); b.getPixels(px, 0, b.width, 0, 0, b.width, b.height); b.recycle()
-                        px.map { 0.2126f * ((it shr 16) and 255) + 0.7152f * ((it shr 8) and 255) + 0.0722f * (it and 255) }.sorted()[px.size / 2] / 255f
-                    }
-                    // exposure and white point from the part of the frame the picture keeps (what the JPEG shows)
+                    // the phone's JPEG of this frame, small: its median brightness sets the exposure, its colours the colour match
+                    val jb0 = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 8 })
+                    val jw = jb0.width; val jh = jb0.height
+                    val px = IntArray(jw * jh); jb0.getPixels(px, 0, jw, 0, 0, jw, jh); jb0.recycle()
+                    val target = px.map { 0.2126f * ((it shr 16) and 255) + 0.7152f * ((it shr 8) and 255) + 0.0722f * (it and 255) }.sorted()[px.size / 2] / 255f
+                    val decT = FloatArray(256) { RawDevelop.dec(it / 255f) }
+                    val jlin = FloatArray(jw * jh * 3).also { a -> for (i in px.indices) { a[i * 3] = decT[(px[i] shr 16) and 255]; a[i * 3 + 1] = decT[(px[i] shr 8) and 255]; a[i * 3 + 2] = decT[px[i] and 255] } }
+                    // the HAL turns the JPEG's pixels by JPEG_ORIENTATION, or only tags it: a landscape JPEG was not turned
+                    val jrot = if ((sensorOrientation == 90 || sensorOrientation == 270) && jw > jh) 0 else sensorOrientation
                     val out = RawDevelop().use { dev ->
-                        val st = dev.stats(inp, crop)
+                        val cm = try { dev.matchColour(inp, crop, jlin, jw, jh, jrot) } catch (t: Throwable) { RawDevelop.ColourMatch(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), "colour match failed: ${t.message}") }
+                        AppLog.log(this, "RAW " + cm.info)
+                        val inpC = dev.withMatrix(inp, cm.m)
+                        val st = dev.stats(inpC, crop)
                         val ev = dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
-                        dev.develop(inp, ev, white = dev.whitePoint(st, ev), crop = crop)
+                        dev.develop(inpC, ev, white = dev.whitePoint(st, ev), crop = crop)
                     }
                     var bmp = Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)
                     if (crop > 1.01f) {

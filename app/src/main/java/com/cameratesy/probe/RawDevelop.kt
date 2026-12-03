@@ -545,6 +545,119 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             reds.map { st[it * 3 + 1] / st[it * 3] }.sorted()[reds.size / 2], grey[n / 20], grey[n / 2])
     }
 
+    /** [inp] with its colour matrix replaced by [m] x the camera's (m acts on linear sRGB). */
+    fun withMatrix(inp: Input, m: FloatArray): Input {
+        val c = inp.ccm; val o = FloatArray(9)
+        for (r in 0 until 3) for (k in 0 until 3) o[r * 3 + k] = m[r * 3] * c[k] + m[r * 3 + 1] * c[3 + k] + m[r * 3 + 2] * c[6 + k]
+        return Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, inp.gains, o, inp.shading, inp.mapW, inp.mapH)
+    }
+
+    class ColourMatch(val m: FloatArray, val info: String)
+
+    /**
+     * Colour of the phone's own JPEG of the same frame, fitted as a 3x3 matrix on top of the camera's colour matrix.
+     * The capture result's COLOR_CORRECTION_TRANSFORM is only the first colour step of the phone's processing: its
+     * JPEG then saturates colours further (a lamp-lit red: G/R 0.25 after the matrix, ~0.05 in the phone's JPEG),
+     * so the RAW develop came out washed out next to the phone's picture.
+     * Both images are cut into GX x GY blocks over the picture (centre 1/[crop] of the sensor; the JPEG is that crop,
+     * turned by [rot] degrees clockwise); uniform, unclipped, not too dark blocks are compared as chromaticities
+     * (rgb / (r+g+b), so the phone's local tone mapping and brightness do not matter). Each output row is fitted by
+     * weighted least squares with the row summing to 1 (white stays white: the WB is the RAW's) and a pull towards
+     * the identity, so a picture without colour variety keeps the camera's matrix. Saturated blocks weigh more.
+     * [jpeg]: linear RGB of the JPEG, [jw] x [jh], interleaved.
+     */
+    fun matchColour(inp: Input, crop: Float, jpeg: FloatArray, jw: Int, jh: Int, rot: Int): ColourMatch {
+        val pat = pattern(inp.cfa); val scale = scales(inp); val cc = inp.ccm
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val cw = (qw / max(1f, crop)).toInt().coerceIn(1, qw); val ch = (qh / max(1f, crop)).toInt().coerceIn(1, qh)
+        val x0 = (qw - cw) / 2; val y0 = (qh - ch) / 2
+        val nb = GX * GY
+        // RAW side: per block sums of linear sRGB, of the brightest channel and its square, clipped flag
+        val rs = DoubleArray(nb * 5); val clip = BooleanArray(nb); val rn = IntArray(nb)
+        val st = max(1, min(cw / (GX * 8), ch / (GY * 8)))
+        for (qy in y0 until y0 + ch step st) for (qx in x0 until x0 + cw step st) {
+            val b = min(GY - 1, (qy - y0) * GY / ch) * GX + min(GX - 1, (qx - x0) * GX / cw)
+            var r = 0f; var g = 0f; var bl = 0f; var cl = false
+            for (p in 0 until 4) {
+                val x = qx * 2 + (p and 1); val y = qy * 2 + (p shr 1); val c = pat[p]
+                val v = ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                if (v >= CLIP_LO) cl = true
+                val lv = v * shadingAt(inp, c, x, y) * gainOf(inp, c)
+                when (c) { 0 -> r += lv; 2 -> bl += lv; else -> g += 0.5f * lv }
+            }
+            val R = cc[0] * r + cc[1] * g + cc[2] * bl; val G = cc[3] * r + cc[4] * g + cc[5] * bl; val B = cc[6] * r + cc[7] * g + cc[8] * bl
+            val mx = max(R, max(G, B))
+            rs[b * 5] += R.toDouble(); rs[b * 5 + 1] += G.toDouble(); rs[b * 5 + 2] += B.toDouble(); rs[b * 5 + 3] += mx.toDouble(); rs[b * 5 + 4] += (mx * mx).toDouble()
+            rn[b]++; if (cl) clip[b] = true
+        }
+        // JPEG side: each pixel back to sensor-picture coordinates (u, v in 0..1)
+        val js = DoubleArray(nb * 5); val jn = IntArray(nb); val jclip = BooleanArray(nb)
+        for (y in 0 until jh) for (x in 0 until jw) {
+            val a = (x + 0.5f) / jw; val c = (y + 0.5f) / jh
+            val u: Float; val v: Float
+            when (rot) { 90 -> { u = c; v = 1f - a }; 180 -> { u = 1f - a; v = 1f - c }; 270 -> { u = 1f - c; v = a }; else -> { u = a; v = c } }
+            val b = min(GY - 1, (v * GY).toInt()) * GX + min(GX - 1, (u * GX).toInt())
+            val i = (y * jw + x) * 3; val R = jpeg[i]; val G = jpeg[i + 1]; val B = jpeg[i + 2]
+            val mx = max(R, max(G, B)); if (mx > 0.97f) jclip[b] = true
+            js[b * 5] += R.toDouble(); js[b * 5 + 1] += G.toDouble(); js[b * 5 + 2] += B.toDouble(); js[b * 5 + 3] += mx.toDouble(); js[b * 5 + 4] += (mx * mx).toDouble(); jn[b]++
+        }
+        val d = ArrayList<FloatArray>(); val t = ArrayList<FloatArray>(); val wts = ArrayList<Float>()
+        val lr = ArrayList<Double>(); val lj = ArrayList<Double>()
+        for (b in 0 until nb) {
+            if (rn[b] < 4 || jn[b] < 4 || clip[b] || jclip[b]) continue
+            fun cv(sum: DoubleArray, n: Int): Double { val m = sum[b * 5 + 3] / n; val v = sum[b * 5 + 4] / n - m * m; return if (m <= 0) 9.0 else kotlin.math.sqrt(max(0.0, v)) / m }
+            if (cv(rs, rn[b]) > 0.35 || cv(js, jn[b]) > 0.35) continue                     // edges: the two images do not line up exactly
+            val dr = FloatArray(3) { (rs[b * 5 + it] / rn[b]).toFloat() }; val jr = FloatArray(3) { (js[b * 5 + it] / jn[b]).toFloat() }
+            if (max(dr[0], max(dr[1], dr[2])) < 0.002f || max(jr[0], max(jr[1], jr[2])) < 0.03f) continue   // too dark: noise and the JPEG's black level
+            val ds = dr.sum(); val jsum = jr.sum(); if (ds <= 0f || jsum <= 0f) continue
+            val dn = FloatArray(3) { dr[it] / ds }; val tn = FloatArray(3) { jr[it] / jsum }
+            val sat = (tn.maxOrNull()!! - tn.minOrNull()!!) / tn.maxOrNull()!!
+            d += dn; t += tn; wts += 1f + 4f * sat
+            lr += ln(ds.toDouble()); lj += ln(jsum.toDouble())
+        }
+        val id = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        if (d.size < MATCH_MIN) return ColourMatch(id, "colour match off (${d.size} usable blocks)")
+        // the two pictures must show the same thing: block brightness has to go up and down together (a JPEG that is
+        // turned or cropped differently would teach the fit nonsense colours)
+        val corr = run {
+            val ma = lr.average(); val mb = lj.average(); var sab = 0.0; var saa = 0.0; var sbb = 0.0
+            for (i in lr.indices) { val a = lr[i] - ma; val b = lj[i] - mb; sab += a * b; saa += a * a; sbb += b * b }
+            if (saa <= 1e-12 || sbb <= 1e-12) 0.0 else sab / kotlin.math.sqrt(saa * sbb)
+        }
+        if (corr < MATCH_CORR) return ColourMatch(id, String.format(java.util.Locale.US, "colour match off: JPEG does not line up with the RAW (brightness correlation %.2f, %d blocks)", corr, d.size))
+        val wsum = wts.sum(); val lam = MATCH_RIDGE * wsum
+        val m = FloatArray(9)
+        for (r in 0 until 3) {
+            // m_r = (a, b, 1 - a - b): residual a (d0 - d2) + b (d1 - d2) + d2 - t_r
+            var s00 = lam.toDouble(); var s01 = 0.0; var s11 = lam.toDouble(); var y0s = lam.toDouble() * id[r * 3]; var y1s = lam.toDouble() * id[r * 3 + 1]
+            for (i in d.indices) {
+                val e0 = d[i][0] - d[i][2]; val e1 = d[i][1] - d[i][2]; val y = t[i][r] - d[i][2]; val w = wts[i]
+                s00 += w * e0 * e0; s01 += w * e0 * e1; s11 += w * e1 * e1; y0s += w * e0 * y; y1s += w * e1 * y
+            }
+            val det = s00 * s11 - s01 * s01
+            val a = ((y0s * s11 - y1s * s01) / det).toFloat(); val bb = ((y1s * s00 - y0s * s01) / det).toFloat()
+            m[r * 3] = a.coerceIn(-2f, 3f); m[r * 3 + 1] = bb.coerceIn(-2f, 3f); m[r * 3 + 2] = 1f - m[r * 3] - m[r * 3 + 1]
+        }
+        fun err(mm: FloatArray): Double {
+            var e = 0.0
+            for (i in d.indices) for (r in 0 until 3) { val v = mm[r * 3] * d[i][0] + mm[r * 3 + 1] * d[i][1] + mm[r * 3 + 2] * d[i][2] - t[i][r]; e += wts[i] * v * v }
+            return kotlin.math.sqrt(e / wsum)
+        }
+        val e0 = err(id); val e1 = err(m)
+        // reds: G/R in the develop, in the JPEG, after the fit (the most saturated tenth of the red blocks)
+        val reds = d.indices.filter { t[it][0] > 1.8f * max(t[it][1], t[it][2]) }.sortedBy { t[it][1] / t[it][0] }
+        val redInfo = if (reds.size >= 3) {
+            val k = reds.take(max(3, reds.size / 10))
+            fun med(f: (Int) -> Float) = k.map(f).sorted()[k.size / 2]
+            String.format(java.util.Locale.US, " · reds (%d blocks) G/R RAW %.3f JPEG %.3f fitted %.3f", reds.size,
+                med { d[it][1] / d[it][0] }, med { t[it][1] / t[it][0] },
+                med { (m[3] * d[it][0] + m[4] * d[it][1] + m[5] * d[it][2]) / max(1e-6f, m[0] * d[it][0] + m[1] * d[it][1] + m[2] * d[it][2]) })
+        } else ""
+        if (e1 > 0.9 * e0) return ColourMatch(id, String.format(java.util.Locale.US, "colour match off: no gain (error %.4f -> %.4f, %d blocks)%s", e0, e1, d.size, redInfo))
+        return ColourMatch(m, String.format(java.util.Locale.US, "colour match %d blocks (correlation %.2f) · error %.4f -> %.4f · matrix %s%s",
+            d.size, corr, e0, e1, m.joinToString(" ") { "%.3f".format(java.util.Locale.US, it) }, redInfo))
+    }
+
     /** Gaussian pyramid step: 5-tap binomial blur, then every second sample (clamped borders). */
     private fun down(src: FloatArray, w: Int, h: Int): Triple<FloatArray, Int, Int> {
         val ow = (w + 1) / 2; val oh = (h + 1) / 2
@@ -791,6 +904,12 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         /** local tone mapping: from this white point; compression at most LTM_RATIO (HDR+ limits it to 8); weight
          *  table size, mid-tone weight width (Mertens et al.: 0.2) and how much a quad may be brightened */
         private const val LTM_FROM = 1.3f
+        /** colour match against the phone's JPEG: block grid, blocks needed, pull towards the camera's own matrix */
+        private const val GX = 48
+        private const val GY = 36
+        private const val MATCH_MIN = 40
+        private const val MATCH_RIDGE = 0.02f
+        private const val MATCH_CORR = 0.6
         private const val LTM_RATIO = 8f
         private const val LTM_N = 1024
         private const val LTM_SIGMA = 0.2f

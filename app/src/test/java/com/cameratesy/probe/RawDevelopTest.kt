@@ -264,6 +264,54 @@ class RawDevelopTest {
         }
     }
 
+    /**
+     * The phone's JPEG is more saturated than the camera's colour matrix (lamp-lit red: G/R ~0.05 vs 0.25). A "JPEG"
+     * made from the same RAW with a known saturation boost, turned 90 degrees as the phone stores it: the colour match
+     * must find the boost from the two images, keep white white, and make the develop's reds as saturated as the JPEG's.
+     */
+    @Test fun colourMatchFindsThePhonesSaturation() {
+        val k = 0.45f; val lw3 = floatArrayOf(0.2126f, 0.7152f, 0.0722f)
+        // the camera's matrix is the scene's colour washed out by k; the "JPEG" has the scene's true colour
+        val wash = FloatArray(9) { (if (it / 3 == it % 3) 1f - k else 0f) + k * lw3[it % 3] }
+        val sat = FloatArray(9) { (if (it / 3 == it % 3) 1f / (1f - k) else 0f) - k / (1f - k) * lw3[it % 3] }   // its inverse
+        val truth = lampRaw(under = 4f)
+        RawDevelop(4).use { dev ->
+            val raw = dev.withMatrix(truth, wash)
+            val jpg = dev.develop(truth, 1f, half = true, denoise = 0f)
+            // turn 90 degrees clockwise, as the phone's JPEG is stored, and linearise
+            val jw = jpg.h; val jh = jpg.w; val lin = FloatArray(jw * jh * 3)
+            for (y in 0 until jpg.h) for (x in 0 until jpg.w) {
+                val c = jpg.argb[y * jpg.w + x]; val nx = jpg.h - 1 - y; val ny = x; val i = (ny * jw + nx) * 3
+                lin[i] = RawDevelop.dec(((c shr 16) and 255) / 255f); lin[i + 1] = RawDevelop.dec(((c shr 8) and 255) / 255f); lin[i + 2] = RawDevelop.dec((c and 255) / 255f)
+            }
+            val cm = dev.matchColour(raw, 1f, lin, jw, jh, 90)
+            println("colour match: ${cm.info}")
+            println("  true boost: ${sat.joinToString(" ") { "%.3f".format(it) }}")
+            for (r in 0 until 3) assertEquals("row $r must keep white white", 1f, cm.m[r * 3] + cm.m[r * 3 + 1] + cm.m[r * 3 + 2], 1e-4f)
+            // the scene has few hues (red, greys, two muted patches), so the matrix itself is not pinned down - what it
+            // does to those hues is
+            // the matched develop's lit red against the JPEG's
+            val a = dev.develop(dev.withMatrix(raw, cm.m), 1f, half = true, denoise = 0f)
+            val base = dev.develop(raw, 1f, half = true, denoise = 0f)
+            fun gr(o: RawDevelop.Output): Float {
+                var g = 0.0; var r = 0.0
+                for (y in 150 until 200) for (x in 300 until 345) { val c = o.argb[y * o.w + x]; r += RawDevelop.dec(((c shr 16) and 255) / 255f); g += RawDevelop.dec(((c shr 8) and 255) / 255f) }
+                return (g / r).toFloat()
+            }
+            println("  red square G/R: camera matrix %.3f · JPEG %.3f · matched %.3f".format(gr(base), gr(jpg), gr(a)))
+            assertEquals(gr(jpg), gr(a), 0.25f * gr(jpg) + 0.005f)
+            // no colour variety (a grey card only): keep the camera's matrix
+            val grey = FloatArray(jw * jh * 3) { 0.18f }
+            val none = dev.matchColour(raw, 1f, grey, jw, jh, 90)
+            println("  grey-only JPEG: ${none.info}")
+            assertTrue("a JPEG without colour must not change the matrix", none.m.contentEquals(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)))
+            // the JPEG read the wrong way round: the blocks do not line up, keep the camera's matrix
+            val wrong = dev.matchColour(raw, 1f, lin, jw, jh, 270)
+            println("  JPEG turned the wrong way: ${wrong.info}")
+            assertTrue("misaligned JPEG must not change the matrix", wrong.m.contentEquals(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)))
+        }
+    }
+
     /** A zoomed picture is the centre of the RAW frame: the exposure must come from that part, not from the dark surround. */
     @Test fun exposureFollowsTheZoomCrop() {
         val fw = 640; val fh = 480; val data = ShortArray(fw * fh)
