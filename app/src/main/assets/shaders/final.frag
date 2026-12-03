@@ -1,5 +1,5 @@
 #version 300 es
-// Pass 4: denoise blurred regions, lateral CA, bloom/halation, vignetting, highlight roll-off, grain.
+// Pass 4: smooth mip blotches in blurred regions and put the sensor grain back, lateral CA, bloom/halation, vignetting, highlight roll-off, grain.
 precision highp float;
 uniform sampler2D uBokeh;
 uniform sampler2D uSrc;      // for CoC (denoise mask)
@@ -26,6 +26,17 @@ uniform float uChromeBlue;   // Color Chrome FX Blue: the same for blues only
 // Provia is the base look when no simulation is chosen (abpy: "intended to be applied to an image with linear contrast").
 uniform float uAbs;
 uniform sampler2D uLutBase;  // absolute Provia
+// Sensor grain put back where the blur removed it (NoiseProfile: measured from the photo itself).
+// A real lens blurs before the sensor, so the sensor's grain is the same at every depth; blurring the photo instead
+// wipes its grain out of the background. Google's portrait mode re-adds measured noise for this reason
+// (Wadhwa et al. 2018, sec. 6); the measurement/synthesis follows AV1 film grain (strength per brightness, grain size).
+uniform sampler2D uGrainTex; // periodic unit-variance grain tile: r = luma, g = B-Y, b = R-Y (128 + 32 v)
+uniform float uGrainScale;   // tile uv per output pixel (source px per output px / tile size)
+uniform float uNoiseY[8];    // luma grain sd per brightness bin (sRGB-encoded values)
+uniform float uNoiseC;       // chroma grain sd
+uniform float uSrcPx;        // source pixels per output pixel
+uniform vec2 uGrainArea;     // correlation area (px^2) of the luma / chroma grain
+uniform float uNoiseAmt;     // 0 = off
 out vec4 o;
 
 // Soft transparent edges when drawing to the camera screen (window origin is bottom-left).
@@ -40,16 +51,38 @@ float edgeAlpha() {
 
 float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
 
-vec3 smoothFetch(vec2 uv, float k) {
+// The bokeh pass reads colour from a mip level sized to its tap spacing; at large blur the level's texels show as faint
+// blotches about a tenth of the blur radius across (the photo's grain, averaged into a coarser pattern). Smooth them
+// over that scale, only with neighbours at the same blur, so in-focus edges next to the background stay put.
+vec3 smoothFetch(vec2 uv, float coc) {
     vec3 c = texture(uBokeh, uv).rgb;
-    if (k < 0.01) return c;
-    vec2 t = 1.0 / uRes;
-    vec3 n = texture(uBokeh, uv + vec2(t.x, 0.0)).rgb + texture(uBokeh, uv - vec2(t.x, 0.0)).rgb
-           + texture(uBokeh, uv + vec2(0.0, t.y)).rgb + texture(uBokeh, uv - vec2(0.0, t.y)).rgb;
-    vec3 dgl = texture(uBokeh, uv + t).rgb + texture(uBokeh, uv - t).rgb
-             + texture(uBokeh, uv + vec2(t.x, -t.y)).rgb + texture(uBokeh, uv + vec2(-t.x, t.y)).rgb;
-    vec3 blur = (4.0 * c + 2.0 * n + dgl) / 16.0;
-    return mix(c, blur, k);
+    float a = abs(coc);
+    if (a < 1.5) return c;
+    float rad = clamp(0.1 * a, 1.0, 12.0);
+    vec3 acc = c; float wsum = 1.0;
+    for (int i = 0; i < 12; i++) {
+        float t = (float(i) + 0.5) / 12.0;
+        float ang = float(i) * 2.39996;
+        vec2 q = uv + vec2(cos(ang), sin(ang)) * rad * sqrt(t) / uRes;
+        float cn = texture(uSrc, q).a;
+        float w = (1.0 - smoothstep(0.15, 0.35, abs(cn - coc) / a)) * step(0.0, cn * coc);
+        acc += w * texture(uBokeh, q).rgb; wsum += w;
+    }
+    return mix(c, acc / wsum, smoothstep(1.5, 6.0, a));
+}
+
+vec3 addGrain(vec3 s, float coc) {
+    float r = abs(coc) * uSrcPx;                                   // blur radius in source pixels
+    if (uNoiseAmt <= 0.0 || r < 0.5) return s;
+    // share of the grain's variance the blur removed: averaging over pi r^2 keeps area/(pi r^2) of it
+    vec2 keep = clamp(uGrainArea / (3.14159 * r * r), 0.0, 1.0);
+    vec2 m = sqrt(1.0 - keep) * uNoiseAmt;
+    vec3 g = (texture(uGrainTex, gl_FragCoord.xy * uGrainScale).rgb * 255.0 - 128.0) / 32.0;
+    float x = clamp(dot(s, vec3(0.2126, 0.7152, 0.0722)) * 8.0 - 0.5, 0.0, 7.0);
+    int i0 = int(floor(x)); int i1 = min(i0 + 1, 7);
+    float sy = mix(uNoiseY[i0], uNoiseY[i1], x - float(i0));
+    float ny = g.r * sy * m.x, ncb = g.g * uNoiseC * m.y, ncr = g.b * uNoiseC * m.y;
+    return s + vec3(ny + ncr, ny - (0.2126 * ncr + 0.0722 * ncb) / 0.7152, ny + ncb);
 }
 
 vec3 shoulder(vec3 x) { return mix(x, 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) / 0.2)), step(0.8, x)); }
@@ -84,13 +117,14 @@ void main() {
         float r2 = dot(d, d) / dot(vec2(0.5 * uRes.x / uRes.y, 0.5), vec2(0.5 * uRes.x / uRes.y, 0.5));
         uv = 0.5 + (uv - 0.5) * (1.0 + uDistort * r2) / (1.0 + max(uDistort, 0.0));
     }
-    float k = smoothstep(1.5, 6.0, abs(texture(uSrc, uv).a));
+    float coc = texture(uSrc, uv).a;
     vec2 cpos = uv - 0.5;
     vec2 dr = cpos * uLateral * 0.006;
-    vec3 col;
-    col.r = smoothFetch(uv + dr, k).r;
-    col.g = smoothFetch(uv, k).g;
-    col.b = smoothFetch(uv - dr, k).b;
+    vec3 col = smoothFetch(uv, coc);
+    if (abs(uLateral) > 1e-3) {
+        col.r = smoothFetch(uv + dr, texture(uSrc, uv + dr).a).r;
+        col.b = smoothFetch(uv - dr, texture(uSrc, uv - dr).a).b;
+    }
     col += uBloomAmt * 0.5 * texture(uBloom, uv).rgb;
     col += uFlareAmt * texture(uFlare, uv).rgb;
     col += uHaze * (0.025 + 0.35 * texture(uBloom, uv).rgb);          // veiling glare lifts shadows
@@ -101,12 +135,12 @@ void main() {
     col *= mix(1.0, cos4, uVignette);
     vec3 s;
     if (uAbs > 0.5) {
-        s = toSrgb(col);                                   // the film curve does the highlight roll-off
+        s = addGrain(toSrgb(col), coc);                    // the film curve does the highlight roll-off
         vec3 base = lutOf(uLutBase, s);
         s = uSimAmt > 0.001 ? mix(base, lut(s), uSimAmt) : base;
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
     } else {
-        s = toSrgb(shoulder(col));
+        s = addGrain(toSrgb(shoulder(col)), coc);
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }

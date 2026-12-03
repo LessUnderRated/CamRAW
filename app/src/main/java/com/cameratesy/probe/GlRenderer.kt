@@ -134,7 +134,7 @@ class GlRenderer(private val ctx: Context) {
             when (v) {
                 is Int -> glUniform1i(loc, v)
                 is Float -> glUniform1f(loc, v)
-                is FloatArray -> glUniform2f(loc, v[0], v[1])
+                is FloatArray -> if (v.size == 2) glUniform2f(loc, v[0], v[1]) else glUniform1fv(loc, v.size, v, 0)
                 else -> error("uniform $n type")
             }
         }
@@ -146,6 +146,30 @@ class GlRenderer(private val ctx: Context) {
             glScissor(0, y, out.w, scissorRows); glDrawArrays(GL_TRIANGLES, 0, 3); glFinish(); y += scissorRows
         }
         glDisable(GL_SCISSOR_TEST)
+    }
+
+    private var grain: Tex? = null
+    private var noise = NoiseProfile.NONE
+    /** Width of the photo the noise was measured on / that the output stands for (export resolution). */
+    @Volatile var srcWidth = 0
+    /** Re-add the photo's measured grain where the blur removed it (0 = off). */
+    @Volatile var noiseAmt = 1f
+
+    fun setNoise(p: NoiseProfile.P) {
+        val px = if (p.any) NoiseProfile.tile(p, GRAIN_N) else null          // CPU work off the GL thread
+        onGl {
+            noise = p; del(grain); grain = null
+            if (px != null) {
+                val bb = ByteBuffer.allocateDirect(px.size * 4).order(ByteOrder.nativeOrder())
+                for (c in px) { bb.put((c shr 16).toByte()); bb.put((c shr 8).toByte()); bb.put(c.toByte()); bb.put(-1) }
+                bb.rewind()
+                val id = newTex(GRAIN_N, GRAIN_N, GL_LINEAR_MIPMAP_LINEAR)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, GRAIN_N, GRAIN_N, 0, GL_RGBA, GL_UNSIGNED_BYTE, bb)
+                glGenerateMipmap(GL_TEXTURE_2D)
+                grain = Tex(id, GRAIN_N, GRAIN_N)
+            }
+        }
     }
 
     /** Set the photo (upright). The depth guide is derived from it. */
@@ -225,13 +249,21 @@ class GlRenderer(private val ctx: Context) {
 
         val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
-            "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32)), mapOf(
+            "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
+            "uGrainTex" to (grain ?: img)), mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
-            "uGrain" to p.grain, "uSeed" to 3.1f), rows)
+            "uGrain" to p.grain, "uSeed" to 3.1f) + noiseUniforms(w), rows)
 
         Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+    }
+
+    private fun noiseUniforms(w: Int): Map<String, Any> {
+        val srcPx = if (srcWidth > 0) srcWidth.toFloat() / w else 1f
+        val area = { s: Float -> maxOf(1f, 4f * Math.PI.toFloat() * s * s) }
+        return mapOf("uNoiseAmt" to (if (grain != null) noiseAmt else 0f), "uNoiseY" to noise.y, "uNoiseC" to noise.c,
+            "uSrcPx" to srcPx, "uGrainScale" to srcPx / GRAIN_N, "uGrainArea" to floatArrayOf(area(noise.ySize), area(noise.cSize)))
     }
 
     private fun readback(fin: Tex, w: Int, hh: Int): Bitmap {
@@ -244,6 +276,7 @@ class GlRenderer(private val ctx: Context) {
     }
 
     companion object {
+        private const val GRAIN_N = 512
         fun flareUniforms(p: LensParams, L: LensMath.U, res: FloatArray, aspect: Float): Map<String, Any> = mapOf(
             "uRes" to res, "uGhosts" to p.flare, "uGhostCount" to p.ghosts, "uHalo" to p.halo * p.flare, "uCoat" to p.coat,
             "uStars" to L.starAmt, "uStarN" to L.starN, "uStarLen" to L.starLen, "uStarRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
@@ -255,7 +288,7 @@ class GlRenderer(private val ctx: Context) {
 
     fun release() {
         onGl {
-            targets.values.forEach { del(it) }; del(image); del(guide); del(depth)
+            targets.values.forEach { del(it) }; del(image); del(guide); del(depth); del(grain)
             EGL14.eglMakeCurrent(dpy, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             EGL14.eglDestroySurface(dpy, surf); EGL14.eglDestroyContext(dpy, eglCtx)
         }

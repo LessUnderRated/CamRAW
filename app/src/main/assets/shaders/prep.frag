@@ -66,12 +66,17 @@ void main() {
     float defocus = smoothstep(1.5, 8.0, abs(coc));
     // Only real lights (a near-clipped spot clearly brighter than its surround), not whole blown walls/windows:
     // the old gate boosted every clipped area, which washed out bright scenes.
-    float ring = 0.0;
-    for (int i = 0; i < 8; i++) {
-        float a = float(i) * 0.785398;
-        ring += dot(texture(uImage, uv + vec2(cos(a), sin(a)) * 10.0 / uRes).rgb, vec3(0.2126, 0.7152, 0.0722));
+    float boost = uHighlights * defocus * pow(smoothstep(0.88, 1.0, m), 3.0);
+    if (boost > 0.0) {
+        // surround probed at a fixed fraction of the frame (10 px at the 1440 px preview), so export matches preview
+        vec2 rr = 10.0 * max(uRes.x, uRes.y) / 1440.0 / uRes;
+        float ring = 0.0;
+        for (int i = 0; i < 8; i++) {
+            float a = float(i) * 0.785398;
+            ring += dot(texture(uImage, uv + vec2(cos(a), sin(a)) * rr).rgb, vec3(0.2126, 0.7152, 0.0722));
+        }
+        float isolated = smoothstep(0.12, 0.35, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring / 8.0);
+        lin *= 1.0 + 12.0 * boost * isolated;
     }
-    float isolated = smoothstep(0.12, 0.35, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring / 8.0);
-    lin *= 1.0 + uHighlights * 12.0 * defocus * pow(smoothstep(0.88, 1.0, m), 3.0) * isolated;
     o = vec4(lin, coc);
 }

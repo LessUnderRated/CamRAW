@@ -1,7 +1,19 @@
 package com.cameratesy.probe
 
+import android.net.Uri
+import java.util.concurrent.CompletableFuture
+
 /** Lens + settings chosen on the camera screen, handed to the editor for the photo just taken. */
 object Shared {
     @Volatile var lensId: String = "planar50"
     @Volatile var params: LensParams? = null
+
+    /** The finished capture: [linear] = a RAW develop (absolute film LUTs); [note] is shown when it is swapped in. */
+    class Pending(val uri: Uri, val linear: Boolean, val note: String)
+
+    /**
+     * A capture still being processed (HDR+ merge, RAW develop). The editor opens at once on a quick image (the burst's
+     * first frame / the phone JPEG) and swaps this in when it completes; null = keep the quick image.
+     */
+    @Volatile var pending: CompletableFuture<Pending?>? = null
 }

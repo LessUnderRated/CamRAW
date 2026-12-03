@@ -41,7 +41,7 @@ function pass(prog, out, texs, u) {
   }
   for (const [name, v] of Object.entries(u)) {
     const loc = gl.getUniformLocation(prog, name); if (loc === null) continue;
-    if (Array.isArray(v)) gl.uniform2f(loc, v[0], v[1]);
+    if (Array.isArray(v)) { if (v.length === 2) gl.uniform2f(loc, v[0], v[1]); else gl.uniform1fv(loc, v); }
     else if (name === 'uTaps' || name === 'uRadius') gl.uniform1i(loc, v); else gl.uniform1f(loc, v);
   }
   gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -133,10 +133,20 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   if (p.sim) { const li = await loadImg(dir + p.sim + '.png'); lutT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
   if (p.abs) { const li = await loadImg('filmsim/abs/provia.png'); baseT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
   const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
+  // p.noise: grain profile + tile from NoiseProfileTest.realPhoto (grain.json / grain.png), as GlRenderer.setNoise
+  let nu = {uNoiseAmt: 0};
+  if (p.noise) {
+    const np = await (await fetch(p.noise + '.json')).json(); const gi = await loadImg(p.noise + '.png');
+    const gt = tex(gi.width, gi.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gi, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    gl.generateMipmap(gl.TEXTURE_2D); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    ft.uGrainTex = gt; const srcPx = np.w / W, area = s => Math.max(1, 4 * Math.PI * s * s);
+    nu = {uNoiseAmt: p.noiseAmt ?? 1, uNoiseY: np.y, uNoiseC: np.c, uSrcPx: srcPx, uGrainScale: srcPx / gi.width, uGrainArea: [area(np.ySize), area(np.cSize)]};
+  }
   pass(SH.final, fin, ft,
        {uAbs: p.abs ? 1 : 0, uSimAmt: p.sim ? (p.simAmt ?? 1) : 0, uChrome: p.chrome || 0, uChromeBlue: p.chromeBlue || 0,uRes: [W, H], uLateral: p.lateral, uBloomAmt: p.bloom,
        uFlareAmt: lens.focal > 0 ? 1 : 0, uHaze: p.haze || 0, uWarm: p.warm || 0, uDistort: L.distortK,
-       uVignette: L.vignette, uGrain: p.grain, uSeed: 3.1});
+       uVignette: L.vignette, uGrain: p.grain, uSeed: 3.1, ...nu});
   const px = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
   const ms = performance.now() - t0;
   const oc = document.createElement('canvas'); oc.width = W; oc.height = H; const ctx = oc.getContext('2d');

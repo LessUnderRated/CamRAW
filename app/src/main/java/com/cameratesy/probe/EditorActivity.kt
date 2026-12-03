@@ -64,6 +64,8 @@ class EditorActivity : Activity() {
     private var previewShown: Bitmap? = null     // what "compare" shows (the Provia rendering for a linear RAW develop)
     /** Photo is a linear RAW develop (CameraActivity RAW mode): display/depth input get the absolute Provia LUT. */
     private var linear = false
+    /** A merge / RAW develop is still on its way (Shared.pending); Save waits for it. */
+    @Volatile private var merging = false
     private val provia by lazy { FilmSim.cpu(this, FilmSim.PROVIA, true) }
     private fun disp(b: Bitmap): Bitmap = if (linear) provia.apply(b) else b
     private var depth: DepthEngine.DepthMap? = null
@@ -104,7 +106,11 @@ class EditorActivity : Activity() {
         phoneEq = intent.getFloatExtra("phoneEq", 0f)
         linear = intent.getBooleanExtra("linear", false)
         intent.getFloatArrayExtra("focus")?.let { if (it.size == 2) focusUv = it }
+        val pend = if (intent.getBooleanExtra("pending", false)) Shared.pending else null
+        merging = pend != null
         work.execute { load(uri) }
+        // queued behind load on the single work thread, so the swap always lands on a loaded editor
+        pend?.whenComplete { p, _ -> work.execute { swapIn(p) } }
     }
 
     // ------------------------------------------------------------------ loading
@@ -122,7 +128,8 @@ class EditorActivity : Activity() {
             DepthEngine.warmUp(this).get()
             val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
             depth = d; depthOrig = d
-            renderer = GlRenderer(this).also { it.linearSrc = linear; it.setImage(pv); it.setDepth(d, pv) }
+            renderer = GlRenderer(this).also { it.linearSrc = linear; it.srcWidth = bmp.width; it.setImage(pv); it.setDepth(d, pv) }
+            measureNoise(bmp)
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             val fromCamera = intent.getBooleanExtra("withSettings", false)
             ui.post {
@@ -132,8 +139,45 @@ class EditorActivity : Activity() {
                 selectLens(start)
                 if (fromCamera) Shared.params?.let { params.copyFrom(it); params.view = 0; updateTitle(); requestRender() }
             }
+            if (merging) setPill("Merging…")
         } catch (t: Throwable) {
             ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Failed: ${t.message}", Toast.LENGTH_LONG).show() }
+        }
+    }
+
+    /** Sensor grain, measured on the full photo (a crop doesn't change it); the renderer puts it back where it blurs. */
+    private fun measureNoise(bmp: Bitmap) {
+        try {
+            renderer?.setNoise(NoiseProfile.estimate({ x, y, w, h, out -> bmp.getPixels(out, 0, w, x, y, w, h) }, bmp.width, bmp.height))
+        } catch (t: Throwable) { android.util.Log.w("CamRaw", "noise profile", t) }
+    }
+
+    /** The finished merge / RAW develop replaces the quick image; lens, settings and focus point stay. Work thread. */
+    private fun swapIn(p: Shared.Pending?) {
+        try {
+            if (p == null || renderer == null) return
+            val (bmp, _) = decode(p.uri)
+            linear = p.linear; renderer?.linearSrc = p.linear
+            fullOrig = bmp; full = bmp
+            measureNoise(bmp)
+            rebuild(bmp)
+            setPill(p.note)
+        } catch (t: Throwable) { setPill("Swap failed: ${t.message}") }
+        finally { merging = false; ui.post { requestRender() } }
+    }
+
+    /** Depth for [fo] (new photo or LOW LIGHT toggled) and renderer/crop state rebuilt from it. Work thread. */
+    private fun rebuild(fo: Bitmap) {
+        val s = 1440f / max(fo.width, fo.height)
+        val pv = if (s < 1f) Bitmap.createScaledBitmap(fo, (fo.width * s).toInt(), (fo.height * s).toInt(), true) else fo
+        val shown = disp(pv)
+        val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
+        depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
+        if (LensMath.cropFactor(lens ?: return, params, phoneEq) <= 1.001f) {
+            renderer?.srcWidth = fo.width; renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
+            params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
+            previewShown = shown
+            ui.post { if (!comparing && lastFrame == null) image.setImageBitmap(shown); setBackdrop(shown) }
         }
     }
 
@@ -176,16 +220,7 @@ class EditorActivity : Activity() {
         val fo = fullOrig ?: return
         spinner.visibility = View.VISIBLE
         work.execute {
-            try {
-                val s = 1440f / max(fo.width, fo.height)
-                val pv = if (s < 1f) Bitmap.createScaledBitmap(fo, (fo.width * s).toInt(), (fo.height * s).toInt(), true) else fo
-                val d = DepthEngine.estimate(this, disp(pv), phoneEq, params.lowLight)
-                depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
-                if (LensMath.cropFactor(lens ?: return@execute, params, phoneEq) <= 1.001f) {
-                    renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
-                    params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
-                }
-            } catch (t: Throwable) { setPill("Depth failed: ${t.message}") }
+            try { rebuild(fo) } catch (t: Throwable) { setPill("Depth failed: ${t.message}") }
             ui.post { spinner.visibility = View.GONE; if (currentTab == "DEPTH") selectTab("DEPTH"); requestRender() }
         }
     }
@@ -204,7 +239,7 @@ class EditorActivity : Activity() {
         val k = if (curCrop > 0f) c / curCrop else 1f   // forced rebuild: same crop, keep focus
         focusUv = floatArrayOf(((focusUv[0] - 0.5f) * k + 0.5f).coerceIn(0f, 1f), ((focusUv[1] - 0.5f) * k + 0.5f).coerceIn(0f, 1f))
         curCrop = c; full = fc; preview = pv; depth = dc
-        r.setImage(pv); r.setDepth(dc, pv)
+        r.srcWidth = fc.width; r.setImage(pv); r.setDepth(dc, pv)
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
         ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(shown) }
@@ -253,6 +288,7 @@ class EditorActivity : Activity() {
     }
 
     private fun save() {
+        if (merging) { setPill("Still merging — one moment"); return }
         val r = renderer ?: return; val l = lens ?: return; val f = full ?: return; val pv = preview ?: return
         spinner.visibility = View.VISIBLE
         work.execute {

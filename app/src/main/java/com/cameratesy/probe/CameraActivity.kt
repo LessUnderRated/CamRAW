@@ -13,7 +13,6 @@ import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageFormat
-import android.graphics.YuvImage
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RenderEffect
@@ -184,7 +183,6 @@ class CameraActivity : Activity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        rootView = root
         backdrop = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setRenderEffect(RenderEffect.createBlurEffect(90f, 90f, Shader.TileMode.CLAMP))
@@ -663,12 +661,17 @@ class CameraActivity : Activity() {
         fun finish() {
             if (!done.compareAndSet(false, true)) return
             r.setOnImageAvailableListener(null, null)
-            ui.post { hidePreview() }
             // keep frames shot by the same physical lens as the first one
             val firstId = stamps.firstOrNull()?.let { ids[it] }
             val keep = frames.indices.filter { ids[stamps[it]].let { id -> id == null || firstId == null || id == firstId } }.map { frames[it] }
             if (keep.isEmpty()) { burstBusy = false; toast("Burst failed"); return }
+            val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
             Thread {
+                // all frames are in: show the first one in the editor now, swap the merge in when it is done
+                try {
+                    val q = quickLook(keep[0], gain)
+                    ui.post { openEditor(Uri.fromFile(q), eq, focus, true, pending = true) }
+                } catch (t: Throwable) { CrashLog.record(this, t, "quick look failed") }
                 try {
                     val bm = BurstMerge(); val res = bm.merge(keep, gain); bm.close()
                     var bmp = Bitmap.createBitmap(res.argb, res.w, res.h, Bitmap.Config.ARGB_8888)
@@ -677,17 +680,15 @@ class CameraActivity : Activity() {
                         bmp.recycle(); bmp = rot
                     }
                     val f = File(cacheDir, "capture.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
-                    toast("Merged ${res.used} frames in ${res.ms} ms")
-                    ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true) }
+                    pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames in ${res.ms} ms"))
                 } catch (t: Throwable) {
-                    CrashLog.record(this, t, "HDR+ merge failed"); burstBusy = false; toast("Merge failed: ${t.message}")
-                }
+                    CrashLog.record(this, t, "HDR+ merge failed"); toast("Merge failed: ${t.message}"); pend.complete(null)
+                } finally { ui.post { burstBusy = false } }
             }.start()
         }
         r.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
             img.use { if (frames.size < n) { frames += toFrame(it); stamps += it.timestamp } }
-            if (frames.size == 1) showPreview(frames[0], sensorOrientation)
             if (frames.size >= n) finish()
         }, camH)
         val reqs = List(n) {
@@ -735,6 +736,10 @@ class CameraActivity : Activity() {
             jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null)
             try { raw = rawInput(img, res) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed") } finally { img.close() }
             val inp = raw ?: run { toast("RAW unavailable — using JPEG"); openJpeg(); return }
+            // the phone's JPEG is ready now: open on it, swap the RAW develop in when it is done
+            val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
+            val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
+            ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
             Thread {
                 try {
                     val t0 = System.currentTimeMillis()
@@ -758,15 +763,11 @@ class CameraActivity : Activity() {
                         bmp.recycle(); bmp = rot
                     }
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
-                    toast(String.format(Locale.US, "RAW %dx%d · %+.1f EV · %d ms", out.w, out.h, out.ev, System.currentTimeMillis() - t0))
-                    ui.post {
-                        burstBusy = false
-                        startActivity(Intent(this, EditorActivity::class.java).setData(Uri.fromFile(f)).putExtra("phoneEq", eq).putExtra("withSettings", true)
-                            .putExtra("linear", true).putExtra("focus", focus).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
-                    }
+                    pend.complete(Shared.Pending(Uri.fromFile(f), true,
+                        String.format(Locale.US, "RAW %dx%d · %+.1f EV · %d ms", out.w, out.h, out.ev, System.currentTimeMillis() - t0)))
                 } catch (t: Throwable) {
-                    CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — using JPEG"); openJpeg()
-                }
+                    CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
+                } finally { ui.post { burstBusy = false } }
             }.start()
         }
         jr.setOnImageAvailableListener({ rd ->
@@ -816,27 +817,29 @@ class CameraActivity : Activity() {
         return RawDevelop.Input(w, h, data, cfa, black, white, gains, ccm, shading, mw, mh)
     }
 
-    private var previewView: ImageView? = null
-    private var rootView: FrameLayout? = null
-
-    /** The first frame, shown full-frame over the viewfinder while the rest of the burst is captured and merged. */
-    private fun showPreview(f: BurstMerge.Frame, rot: Int) {
-        val nv21 = ByteArray(f.w * f.h + f.w * f.h / 2)
-        System.arraycopy(f.y, 0, nv21, 0, f.w * f.h)
-        var o = f.w * f.h
-        for (i in f.v.indices) { nv21[o++] = f.v[i]; nv21[o++] = f.u[i] }
-        val out = java.io.ByteArrayOutputStream()
-        YuvImage(nv21, ImageFormat.NV21, f.w, f.h, null).compressToJpeg(android.graphics.Rect(0, 0, f.w, f.h), 85, out)
-        var bmp = BitmapFactory.decodeByteArray(out.toByteArray(), 0, out.size())
-        if (rot != 0) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(rot.toFloat()) }, true)
-        ui.post {
-            hidePreview()
-            previewView = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK); setImageBitmap(bmp) }
-            rootView?.addView(previewView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    /**
+     * Quick look at a burst frame while the merge runs: half resolution straight from YUV (BT.601 full range, as
+     * camera YUV_420_888 is), brightened by the burst's under-exposure [gain] in linear light, rotated upright.
+     */
+    private fun quickLook(f: BurstMerge.Frame, gain: Float): File {
+        val w = f.w / 2; val h = f.h / 2
+        val lut = IntArray(256) { v -> (Math.pow(minOf(1.0, Math.pow(v / 255.0, 2.2) * gain), 1 / 2.2) * 255 + 0.5).toInt() }
+        fun c(x: Float) = lut[x.toInt().coerceIn(0, 255)]
+        val px = IntArray(w * h)
+        for (j in 0 until h) for (i in 0 until w) {
+            val k = 2 * j * f.w + 2 * i
+            val y = ((f.y[k].toInt() and 255) + (f.y[k + 1].toInt() and 255) + (f.y[k + f.w].toInt() and 255) + (f.y[k + f.w + 1].toInt() and 255)) * 0.25f
+            val u = (f.u[j * w + i].toInt() and 255) - 128f; val v = (f.v[j * w + i].toInt() and 255) - 128f
+            px[j * w + i] = (0xFF shl 24) or (c(y + 1.402f * v) shl 16) or (c(y - 0.344136f * u - 0.714136f * v) shl 8) or c(y + 1.772f * u)
         }
+        var bmp = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888)
+        if (sensorOrientation != 0) {
+            val rot = Bitmap.createBitmap(bmp, 0, 0, w, h, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
+            bmp.recycle(); bmp = rot
+        }
+        val out = File(cacheDir, "capture_quick.jpg"); out.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }; bmp.recycle()
+        return out
     }
-
-    private fun hidePreview() { previewView?.let { rootView?.removeView(it) }; previewView = null }
 
     /** Copy a YUV_420_888 image into planar arrays (handles row/pixel strides) so the Image can be closed at once. */
     private fun toFrame(img: Image): BurstMerge.Frame {
@@ -869,9 +872,10 @@ class CameraActivity : Activity() {
         }
     }
 
-    private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean) {
+    private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false) {
+        if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
-            .apply { if (focus != null) putExtra("focus", focus) }
+            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
