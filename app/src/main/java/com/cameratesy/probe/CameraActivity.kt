@@ -831,10 +831,26 @@ class CameraActivity : Activity() {
                         val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
                         bmp.recycle(); bmp = rot
                     }
+                    // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab)
+                    val phone = try {
+                        val t1 = System.currentTimeMillis()
+                        val dv = bmp; val fd = maxOf(1, (maxOf(dv.width, dv.height) + 383) / 384)
+                        val dev = PhoneLook.boxDown({ x, y, w, h, o -> dv.getPixels(o, 0, w, x, y, w, h) }, dv.width, dv.height, fd)
+                        var jbm = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 4 })
+                        val rotJ = ((sensorOrientation - jrot) % 360 + 360) % 360
+                        if (rotJ != 0) { val r = Bitmap.createBitmap(jbm, 0, 0, jbm.width, jbm.height, android.graphics.Matrix().apply { postRotate(rotJ.toFloat()) }, true); jbm.recycle(); jbm = r }
+                        val jm = jbm; val fjp = maxOf(1, (maxOf(jm.width, jm.height) + 383) / 384)
+                        val jpg = PhoneLook.boxDown({ x, y, w, h, o -> jm.getPixels(o, 0, w, x, y, w, h) }, jm.width, jm.height, fjp)
+                        val m = PhoneLook.build(dev, dv.width / fd, dv.height / fd, jpg, jm.width / fjp, jm.height / fjp,
+                            PhoneLook.inverse(FilmSim.cpu(this, FilmSim.PROVIA, true)))
+                        jm.recycle()
+                        AppLog.log(this, "RAW " + (m?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
+                        m
+                    } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}"); null }
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     val hl = if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else ""
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
-                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv))
+                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}

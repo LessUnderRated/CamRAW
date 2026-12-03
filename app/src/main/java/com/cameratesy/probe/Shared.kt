@@ -10,7 +10,7 @@ object Shared {
 
     /** The finished capture: [linear] = a RAW develop (absolute film LUTs); [note] is shown when it is swapped in. */
     /** [matchInv]: inverse of the colour-match matrix baked into a RAW develop (the editor's COLOR MATCH slider undoes it), row-major. */
-    class Pending(val uri: Uri, val linear: Boolean, val note: String, val matchInv: FloatArray? = null)
+    class Pending(val uri: Uri, val linear: Boolean, val note: String, val matchInv: FloatArray? = null, val phone: PhoneLook.Map? = null)
 
     /**
      * A capture still being processed (HDR+ merge, RAW develop). The editor opens at once on a quick image (the burst's

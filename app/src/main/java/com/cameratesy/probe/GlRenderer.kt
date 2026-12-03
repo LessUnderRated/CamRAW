@@ -90,6 +90,26 @@ class GlRenderer(private val ctx: Context) {
     @Volatile var linearSrc = false
     /** RAW develop: inverse of its colour-match matrix (row-major), null when there is none */
     @Volatile var matchInv: FloatArray? = null
+    /** RAW develop: the phone JPEG's look as a low-res difference map + its guide (PhoneLook), null when there is none */
+    private var phoneDiff: Tex? = null
+    private var phoneGuide: Tex? = null
+    /** Centre crop of the current image relative to the develop the phone map was made for (LENS FOV mapping). */
+    @Volatile var phoneCrop = 1f
+    val hasPhone get() = phoneDiff != null
+
+    fun setPhone(m: PhoneLook.Map?) = onGl {
+        del(phoneDiff); del(phoneGuide); phoneDiff = null; phoneGuide = null
+        if (m != null) { phoneDiff = rgbTex(m.w, m.h, m.diff); phoneGuide = rgbTex(m.w, m.h, m.guide) }
+    }
+
+    private fun rgbTex(w: Int, h: Int, rgb: FloatArray): Tex {
+        val id = newTex(w, h, GL_NEAREST)
+        val fb = ByteBuffer.allocateDirect(w * h * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        for (i in 0 until w * h) { fb.put(rgb[i * 3]); fb.put(rgb[i * 3 + 1]); fb.put(rgb[i * 3 + 2]); fb.put(0f) }
+        fb.rewind()
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, fb)
+        return Tex(id, w, h)
+    }
     private fun lutTex(p: LensParams): Tex = Tex(if (p.sim > 0) luts.texture(p.sim, linearSrc) else 0, 1024, 32)
 
     private fun newTex(w: Int, h: Int, filter: Int): Int {
@@ -219,12 +239,14 @@ class GlRenderer(private val ctx: Context) {
             return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
         }
         val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
-        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd), mapOf(
+        val pd = phoneDiff; val pg = phoneGuide
+        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img)), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure,
-            "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f)))
+            "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
+            "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()

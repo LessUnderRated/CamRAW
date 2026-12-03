@@ -18,6 +18,13 @@ uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded
 uniform float uExposure;    // stops
 uniform float uMatchInv[9]; // RAW develop: inverse of its colour-match matrix (row-major)
 uniform float uMatchAmt;    // 1 - COLOR MATCH: 0 keeps the develop's colour, 1 = back to before the match (where it mattered)
+// PHONE LOOK: the phone JPEG's large-scale colour/brightness minus the develop (sRGB-encoded), low-res, and the develop
+// at that resolution as the guide for a joint-bilateral upsample (no bleeding across edges).
+uniform sampler2D uPhoneDiff;
+uniform sampler2D uPhoneGuide;
+uniform vec2 uPhoneRes;
+uniform float uPhoneAmt;    // 0 = develop .. 1 = phone look
+uniform float uPhoneCrop;   // the image is the centre 1/crop of the develop the map was made for
 uniform float uEdge;        // joint-bilateral range weight (EDGE SNAP), default 80
 uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), default 0.7
 uniform float uFarClip;
@@ -27,6 +34,20 @@ uniform float uFieldSoft;   // px of blur at the frame corner for in-focus subje
 uniform float uDiffPx;      // diffraction blur radius px (Airy, grows with f-number)
 out vec4 o;
 
+vec3 phoneDelta(vec2 uv, vec3 c) {
+    vec2 q = (0.5 + (uv - 0.5) / uPhoneCrop) * uPhoneRes - 0.5;
+    vec2 b = floor(q);
+    vec3 acc = vec3(0.0); float ws = 0.0;
+    for (int j = -1; j <= 2; j++) for (int i = -1; i <= 2; i++) {
+        vec2 cell = b + vec2(float(i), float(j));
+        vec2 tuv = (clamp(cell, vec2(0.0), uPhoneRes - 1.0) + 0.5) / uPhoneRes;
+        vec2 dd = cell - q;
+        vec3 dc = texture(uPhoneGuide, tuv).rgb - c;
+        float w = exp(-dot(dd, dd) * 0.7) * (exp(-dot(dc, dc) * 40.0) + 1e-3);
+        acc += w * texture(uPhoneDiff, tuv).rgb; ws += w;
+    }
+    return acc / ws;
+}
 vec3 toEnc(vec3 l) { l = max(l, vec3(0.0)); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 
@@ -62,6 +83,12 @@ void main() {
     float floorPx = length(vec2(uFieldSoft * dot(fq, fq), uDiffPx));
     if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
+    // PHONE LOOK: add the phone's large-scale difference (detail stays the RAW's); tiny differences are left alone
+    if (uPhoneAmt > 0.0) {
+        vec3 d = phoneDelta(uv, c);
+        d *= smoothstep(0.02, 0.06, max(abs(d.r), max(abs(d.g), abs(d.b))));
+        c = clamp(c + uPhoneAmt * d, 0.0, 1.0);
+    }
     vec3 lin = toLin(c) * exp2(uExposure);
     // COLOR MATCH: back toward the develop before the per-shot colour match (its inverse matrix), only where the match
     // changed the colour notably (strong reds, blues...); neutrals, skin and small shifts stay matched.

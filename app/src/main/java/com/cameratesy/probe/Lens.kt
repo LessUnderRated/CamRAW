@@ -71,6 +71,7 @@ data class LensParams(
     var streak: Float = 0f, var haze: Float = 0f, var warm: Float = 0f, var distort: Float = 0f, var field: Float = 0f,
     var astig: Float = 0f, var onion: Float = 0f, var apod: Float = 0f, var squeeze: Float = 1f,
     var sim: Int = 0, var simAmt: Float = 0f, var chrome: Float = 0f, var chromeBlue: Float = 0f,
+    var phoneLook: Float = 0f,     // RAW: 0 = the develop, 1 = the phone JPEG's large-scale colour/brightness (PhoneLook)
     var colorMatch: Float = 1f,    // RAW: how much of the phone JPEG's colour the develop takes (0 camera matrix only, 1 matched)
 ) {
     fun applyLens(l: Lens) {
@@ -95,7 +96,7 @@ fun LensParams.copyFrom(s: LensParams) {
     disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
     flare = s.flare; ghosts = s.ghosts; halo = s.halo; coat = s.coat; stars = s.stars; streak = s.streak; haze = s.haze
     warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt; chrome = s.chrome; chromeBlue = s.chromeBlue
-    colorMatch = s.colorMatch
+    colorMatch = s.colorMatch; phoneLook = s.phoneLook
 }
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */

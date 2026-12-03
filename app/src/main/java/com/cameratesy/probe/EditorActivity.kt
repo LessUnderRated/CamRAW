@@ -66,6 +66,7 @@ class EditorActivity : Activity() {
     private var linear = false
     /** the photo is a RAW develop with a colour match the COLOR MATCH slider can scale */
     @Volatile private var matchAvail = false
+    @Volatile private var phoneAvail = false
     /** A merge / RAW develop is still on its way (Shared.pending); Save waits for it. */
     @Volatile private var merging = false
     private val provia by lazy { FilmSim.cpu(this, FilmSim.PROVIA, true) }
@@ -162,7 +163,7 @@ class EditorActivity : Activity() {
         try {
             if (p == null || renderer == null) return
             val (bmp, _) = decode(p.uri)
-            linear = p.linear; renderer?.linearSrc = p.linear; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null
+            linear = p.linear; renderer?.linearSrc = p.linear; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null; renderer?.setPhone(p.phone); phoneAvail = p.phone != null
             fullOrig = bmp; full = bmp
             measureNoise(bmp)
             rebuild(bmp)
@@ -180,7 +181,7 @@ class EditorActivity : Activity() {
         val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
         depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
         if (LensMath.cropFactor(lens ?: return, params, phoneEq) <= 1.001f) {
-            renderer?.srcWidth = fo.width; renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
+            renderer?.srcWidth = fo.width; renderer?.phoneCrop = 1f; renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             previewShown = shown
             ui.post { if (!comparing && lastFrame == null) image.setImageBitmap(shown); setBackdrop(shown) }
@@ -244,7 +245,7 @@ class EditorActivity : Activity() {
         // keep the focus point on the same scene point
         val k = if (curCrop > 0f) c / curCrop else 1f   // forced rebuild: same crop, keep focus
         focusUv = floatArrayOf(((focusUv[0] - 0.5f) * k + 0.5f).coerceIn(0f, 1f), ((focusUv[1] - 0.5f) * k + 0.5f).coerceIn(0f, 1f))
-        curCrop = c; full = fc; preview = pv; depth = dc
+        curCrop = c; full = fc; preview = pv; depth = dc; r.phoneCrop = c
         r.srcWidth = fc.width; r.setImage(pv); r.setDepth(dc, pv)
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
@@ -516,6 +517,9 @@ class EditorActivity : Activity() {
             Ctl("COLOR MATCH", 0f, 1f, 1f, listOf("pre", "", "50", "", "post"), { it.colorMatch.coerceIn(0f, 1f) }, { p, v -> p.colorMatch = v },
                 fmt = { if (!matchAvail) "RAW shots only" else if (it > 0.995f) "matched"
                         else String.format(Locale.US, "%.0f%% back to pre-match · strongly changed colours only", (1f - it) * 100) }),
+            // the phone JPEG's look (colour and blown highlights, as on the camera screen), large scale only (PhoneLook)
+            Ctl("PHONE LOOK", get = { it.phoneLook }, set = { p, v -> p.phoneLook = v }, labels = listOf("RAW", "25", "50", "75", "phone"),
+                fmt = { if (!phoneAvail) "RAW shots only" else if (it < 0.005f) "off · RAW develop" else String.format(Locale.US, "%.0f%% of the phone's look", it * 100) }),
         )
         "FLARE" -> listOf(
             Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),
