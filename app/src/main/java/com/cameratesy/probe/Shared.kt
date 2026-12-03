@@ -9,7 +9,8 @@ object Shared {
     @Volatile var params: LensParams? = null
 
     /** The finished capture: [linear] = a RAW develop (absolute film LUTs); [note] is shown when it is swapped in. */
-    class Pending(val uri: Uri, val linear: Boolean, val note: String)
+    /** [matchInv]: inverse of the colour-match matrix baked into a RAW develop (the editor's COLOR MATCH slider undoes it), row-major. */
+    class Pending(val uri: Uri, val linear: Boolean, val note: String, val matchInv: FloatArray? = null)
 
     /**
      * A capture still being processed (HDR+ merge, RAW develop). The editor opens at once on a quick image (the burst's

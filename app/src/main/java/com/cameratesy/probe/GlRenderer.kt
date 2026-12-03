@@ -23,6 +23,8 @@ import kotlin.math.max
  * prep -> tilemax -> dilate(x,y) -> bokeh -> bright -> blur(x,y) -> final.
  * All GL calls happen on one private thread; public methods are blocking and thread-safe.
  */
+private val IDENTITY3 = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+
 class GlRenderer(private val ctx: Context) {
 
     private val thread = HandlerThread("gl").apply { start() }
@@ -86,6 +88,8 @@ class GlRenderer(private val ctx: Context) {
     private val luts by lazy { FilmSim.Cache(ctx) }
     /** The photo is a linear RAW develop (absolute film LUTs, Provia base); see RawDevelop. */
     @Volatile var linearSrc = false
+    /** RAW develop: inverse of its colour-match matrix (row-major), null when there is none */
+    @Volatile var matchInv: FloatArray? = null
     private fun lutTex(p: LensParams): Tex = Tex(if (p.sim > 0) luts.texture(p.sim, linearSrc) else 0, 1024, 32)
 
     private fun newTex(w: Int, h: Int, filter: Int): Int {
@@ -221,7 +225,8 @@ class GlRenderer(private val ctx: Context) {
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
-            "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure))
+            "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure,
+            "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch else 0f)))
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()

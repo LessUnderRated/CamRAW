@@ -64,6 +64,8 @@ class EditorActivity : Activity() {
     private var previewShown: Bitmap? = null     // what "compare" shows (the Provia rendering for a linear RAW develop)
     /** Photo is a linear RAW develop (CameraActivity RAW mode): display/depth input get the absolute Provia LUT. */
     private var linear = false
+    /** the photo is a RAW develop with a colour match the COLOR MATCH slider can scale */
+    @Volatile private var matchAvail = false
     /** A merge / RAW develop is still on its way (Shared.pending); Save waits for it. */
     @Volatile private var merging = false
     private val provia by lazy { FilmSim.cpu(this, FilmSim.PROVIA, true) }
@@ -160,7 +162,7 @@ class EditorActivity : Activity() {
         try {
             if (p == null || renderer == null) return
             val (bmp, _) = decode(p.uri)
-            linear = p.linear; renderer?.linearSrc = p.linear
+            linear = p.linear; renderer?.linearSrc = p.linear; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null
             fullOrig = bmp; full = bmp
             measureNoise(bmp)
             rebuild(bmp)
@@ -503,6 +505,9 @@ class EditorActivity : Activity() {
             Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
             Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
             Ctl("GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }, labels = listOf("off", "", "weak", "", "strong")),
+            // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
+            Ctl("COLOR MATCH", 0f, 2f, 1f, listOf("RAW", "50", "100", "150", "200"), { it.colorMatch }, { p, v -> p.colorMatch = v },
+                fmt = { if (!matchAvail) "RAW shots only" else String.format(Locale.US, "%.0f%% of the phone's colour", it * 100) }),
         )
         "FLARE" -> listOf(
             Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),

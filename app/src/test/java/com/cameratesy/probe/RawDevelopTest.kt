@@ -288,6 +288,9 @@ class RawDevelopTest {
             println("colour match: ${cm.info}")
             println("  true boost: ${sat.joinToString(" ") { "%.3f".format(it) }}")
             for (r in 0 until 3) assertEquals("row $r must keep white white", 1f, cm.m[r * 3] + cm.m[r * 3 + 1] + cm.m[r * 3 + 2], 1e-4f)
+            // the editor's COLOR MATCH slider undoes the match with the inverse: inverse x matrix = identity
+            val inv = RawDevelop.inverse3(cm.m)
+            for (r in 0 until 3) for (c in 0 until 3) assertEquals((if (r == c) 1f else 0f), (0 until 3).sumOf { (inv[r * 3 + it] * cm.m[it * 3 + c]).toDouble() }.toFloat(), 1e-4f)
             // the scene has few hues (red, greys, two muted patches), so the matrix itself is not pinned down - what it
             // does to those hues is
             // the matched develop's lit red against the JPEG's

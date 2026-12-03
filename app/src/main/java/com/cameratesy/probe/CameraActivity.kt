@@ -812,9 +812,11 @@ class CameraActivity : Activity() {
                     val jlin = FloatArray(jw * jh * 3).also { a -> for (i in px.indices) { a[i * 3] = decT[(px[i] shr 16) and 255]; a[i * 3 + 1] = decT[(px[i] shr 8) and 255]; a[i * 3 + 2] = decT[px[i] and 255] } }
                     // the HAL turns the JPEG's pixels by JPEG_ORIENTATION, or only tags it: a landscape JPEG was not turned
                     val jrot = if ((sensorOrientation == 90 || sensorOrientation == 270) && jw > jh) 0 else sensorOrientation
+                    var matchInv: FloatArray? = null
                     val out = RawDevelop().use { dev ->
                         val cm = try { dev.matchColour(inp, crop, jlin, jw, jh, jrot) } catch (t: Throwable) { RawDevelop.ColourMatch(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), "colour match failed: ${t.message}") }
                         AppLog.log(this, "RAW " + cm.info)
+                        matchInv = RawDevelop.inverse3(cm.m)
                         val inpC = dev.withMatrix(inp, cm.m)
                         val st = dev.stats(inpC, crop)
                         val ev = dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
@@ -832,7 +834,7 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     val hl = if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else ""
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
-                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0)))
+                        String.format(Locale.US, "RAW %dx%d · %+.1f EV%s · %d ms", out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}

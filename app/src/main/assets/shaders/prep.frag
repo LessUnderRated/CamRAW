@@ -16,6 +16,8 @@ uniform float uCocK;        // CoC radius in px = uCocK * (1 - S/D)
 uniform float uMaxCoc;
 uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
 uniform float uExposure;    // stops
+uniform float uMatchInv[9]; // RAW develop: inverse of its colour-match matrix (row-major)
+uniform float uMatchAmt;    // 1 - COLOR MATCH: 0 keeps the develop's colour, 1 = camera matrix only, < 0 = stronger
 uniform float uEdge;        // joint-bilateral range weight (EDGE SNAP), default 80
 uniform float uSpatial;     // joint-bilateral spatial weight (1/SMOOTH^2), default 0.7
 uniform float uFarClip;
@@ -60,6 +62,14 @@ void main() {
     if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
     vec3 lin = toLin(c) * exp2(uExposure);
+    // COLOR MATCH: blend between the develop (matched to the phone's colour) and the camera matrix alone (its inverse
+    // applied). Linear in the matrices, so values past 1 extrapolate to stronger colour. Hue-preserving clamp at 0.
+    if (uMatchAmt != 0.0) {
+        vec3 u = vec3(uMatchInv[0] * lin.r + uMatchInv[1] * lin.g + uMatchInv[2] * lin.b,
+                      uMatchInv[3] * lin.r + uMatchInv[4] * lin.g + uMatchInv[5] * lin.b,
+                      uMatchInv[6] * lin.r + uMatchInv[7] * lin.g + uMatchInv[8] * lin.b);
+        lin = max(lin + uMatchAmt * (u - lin), vec3(0.0));
+    }
     // "Clipped" uses the mean of the top two channels: a blown light (white or warm) has both high, while a saturated
     // colour (sunlit red fabric: R at 1, G/B low) has one - boosting that and clipping per channel turned red to white.
     float m = 0.5 * (max(max(c.r, c.g), c.b) + max(min(c.r, c.g), min(max(c.r, c.g), c.b)));

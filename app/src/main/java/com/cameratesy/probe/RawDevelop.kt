@@ -914,6 +914,15 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         private const val LTM_N = 1024
         private const val LTM_SIGMA = 0.2f
         private const val LTM_MAX_UP = 1.5f
+        /** Inverse of a row-major 3x3 matrix (identity if singular). */
+        fun inverse3(m: FloatArray): FloatArray {
+            val a = m[0]; val b = m[1]; val c = m[2]; val d = m[3]; val e = m[4]; val f = m[5]; val g = m[6]; val h = m[7]; val i = m[8]
+            val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+            if (abs(det) < 1e-6f) return floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+            return floatArrayOf((e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det,
+                (f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det,
+                (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det)
+        }
         fun enc(l: Float): Float { val v = l.coerceIn(0f, 1f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
