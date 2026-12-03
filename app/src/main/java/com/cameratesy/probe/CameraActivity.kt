@@ -648,29 +648,39 @@ class CameraActivity : Activity() {
         val dark = exp0 >= 33_000_000L                                   // >= 1/30 s: low light, more frames
         val n = if (dark) BURST_MAX else 6
         val manual = manualSensor && exp0 > 0 && iso0 > 0
-        // Under-expose by what the scene needs to keep its highlights (HDR+ meters for the highlights, Hasinoff et al.
-        // 2016): -1 EV normally, -2/-3 EV when part of the live frame is already clipped (a lamp-lit red that the
-        // preview shows as white). The merge restores brightness with a hue-preserving curve.
+        // Base frames 1 EV under (noise is averaged over the burst). If part of the live frame is already clipped (a
+        // lamp-lit red the preview shows as white), add a bracket: 2 frames 2-3 EV shorter still, used only where the
+        // base frames clip (HDR+ with bracketing). Pushing the whole burst darker instead made the processed 8-bit
+        // frames far noisier once brightened back.
         val clip = live?.clipFrac ?: 0f
-        val stops = when { clip > 0.03f -> 3; clip > 0.004f -> 2; else -> 1 }
-        val under = (1 shl stops).toDouble()
-        val expTime = if (manual) {
-            val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-            (exp0 / under).toLong().coerceAtLeast(range?.lower ?: 0L)
-        } else 0L
-        // exposure clamped at the sensor minimum: take the rest from ISO
-        val isoUse = if (manual) (iso0 * (exp0 / under) / expTime).toInt().coerceIn(chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50, iso0) else iso0
-        // the brightness the merge must restore: actual exposure*ISO ratio
+        val bracket = manual && clip > 0.004f
+        val nShort = if (bracket) 2 else 0
+        val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
+        /** Exposure time + ISO giving exp0*iso0 / [under], shortening the exposure first, then lowering ISO. */
+        fun expFor(under: Double): Pair<Long, Int> {
+            val e = (exp0 / under).toLong().coerceAtLeast(range?.lower ?: 0L)
+            return e to (iso0 * (exp0 / under) / e).toInt().coerceIn(isoMin, iso0)
+        }
+        val (expTime, isoUse) = if (manual) expFor(2.0) else 0L to iso0
+        val (expShort, isoShort) = if (bracket) expFor(if (clip > 0.03f) 16.0 else 8.0) else 0L to 0
+        // the brightness the merge must restore: actual exposure*ISO ratio (exposure can be clamped to the sensor minimum)
         val gain = if (manual && expTime > 0) ((exp0.toDouble() * iso0) / (expTime.toDouble() * isoUse)).toFloat().coerceIn(1f, 8f) else 1f
+        val shortRatio = if (bracket) ((expTime.toDouble() * isoUse) / (expShort.toDouble() * isoShort)).toFloat() else 1f
         val frames = ArrayList<BurstMerge.Frame>(); val ids = HashMap<Long, String?>(); val stamps = ArrayList<Long>()
+        val expOf = java.util.concurrent.ConcurrentHashMap<Long, Double>()   // timestamp -> exposure time x ISO
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
-        toast(if (gain > 1f) String.format(Locale.US, "HDR+ · %d frames · %.1f EV", n, -kotlin.math.log2(gain)) else "Burst · $n frames")
+        toast(if (gain > 1f) String.format(Locale.US, "HDR+ · %d frames · -1 EV%s", n, if (bracket) String.format(Locale.US, " + %d at %.0f EV", nShort, -1 - kotlin.math.log2(shortRatio)) else "") else "Burst · $n frames")
         fun finish() {
             if (!done.compareAndSet(false, true)) return
             r.setOnImageAvailableListener(null, null)
             // keep frames shot by the same physical lens as the first one
             val firstId = stamps.firstOrNull()?.let { ids[it] }
-            val keep = frames.indices.filter { ids[stamps[it]].let { id -> id == null || firstId == null || id == firstId } }.map { frames[it] }
+            val sameLens = frames.indices.filter { ids[stamps[it]].let { id -> id == null || firstId == null || id == firstId } }
+            // bracket frames: identified by their exposure (fallback: capture order)
+            val isShort = { k: Int -> expOf[stamps[k]]?.let { it < expTime.toDouble() * isoUse * 0.75 } ?: (k >= n) }
+            val keep = sameLens.filter { !isShort(it) }.map { frames[it] }
+            val keepShort = if (bracket) sameLens.filter { isShort(it) }.map { frames[it] } else emptyList()
             if (keep.isEmpty()) { burstBusy = false; toast("Burst failed"); return }
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend
             Thread {
@@ -680,7 +690,7 @@ class CameraActivity : Activity() {
                     ui.post { openEditor(Uri.fromFile(q), eq, focus, true, pending = true) }
                 } catch (t: Throwable) { CrashLog.record(this, t, "quick look failed") }
                 try {
-                    val bm = BurstMerge(); val res = bm.merge(keep, gain); bm.close()
+                    val bm = BurstMerge(); val res = bm.merge(keep, gain, keepShort, shortRatio); bm.close()
                     var bmp = Bitmap.createBitmap(res.argb, res.w, res.h, Bitmap.Config.ARGB_8888)
                     if (sensorOrientation != 0) {
                         val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
@@ -695,17 +705,19 @@ class CameraActivity : Activity() {
         }
         r.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
-            img.use { if (frames.size < n) { frames += toFrame(it); stamps += it.timestamp } }
-            if (frames.size >= n) finish()
+            img.use { if (frames.size < n + nShort) { frames += toFrame(it); stamps += it.timestamp } }
+            if (frames.size >= n + nShort) finish()
         }, camH)
-        val reqs = List(n) {
+        val reqs = List(n + nShort) { k ->
+            val sh = k >= n
             d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(r.surface); common()
                 set(CaptureRequest.CONTROL_AWB_LOCK, true)
                 if (manual) {
+                    val e = if (sh) expShort else expTime; val iso = if (sh) isoShort else isoUse
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, expTime); set(CaptureRequest.SENSOR_SENSITIVITY, isoUse)
-                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(expTime, 33_333_333L))
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, e); set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(e, 33_333_333L))
                 } else set(CaptureRequest.CONTROL_AE_LOCK, true)
                 lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
             }.build()
@@ -715,6 +727,8 @@ class CameraActivity : Activity() {
                 override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) {
                     val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
                     ids[ts] = res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+                    val e = res.get(CaptureResult.SENSOR_EXPOSURE_TIME); val iso = res.get(CaptureResult.SENSOR_SENSITIVITY)
+                    if (e != null && iso != null) expOf[ts] = e.toDouble() * iso
                 }
             }, camH)
         } catch (t: Throwable) { burstBusy = false; toast("Burst: ${t.message}"); return }

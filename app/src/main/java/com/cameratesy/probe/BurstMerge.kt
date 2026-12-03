@@ -17,7 +17,8 @@ import kotlin.math.sqrt
  *  - coarse-to-fine tile alignment (global search at 1/16, 16x16 tiles at 1/4, refined at full res)
  *  - per-pixel robust weights: frames that disagree with the reference beyond the noise level
  *    (motion, misalignment) are rejected, so moving subjects come from the reference only (no ghosts)
- *  - the merged (less noisy) frame is brightened by the under-exposure gain with a highlight shoulder
+ *  - optional exposure bracket: a few much shorter frames fill in where the merged frames clip (lamp-lit colours)
+ *  - the merged (less noisy) frame is brightened by the under-exposure gain with a hue-preserving highlight curve
  * Pure Kotlin (no Android types) so it can be tested on the JVM.
  */
 class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)) {
@@ -108,12 +109,23 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
 
     /**
      * @param gain linear brightening applied after the merge (2^EV of the under-exposure); 1 = none
+     * @param short exposure bracket: a few much shorter frames, used only where the merged base frames are clipped
+     *        (HDR+ with bracketing / exposure fusion), so a lamp-lit red keeps its colour without darkening the whole burst
+     * @param shortRatio nominal exposure ratio base / short (refined from the frames themselves)
      */
-    fun merge(frames: List<Frame>, gain: Float = 2f): Result {
+    fun merge(frames: List<Frame>, gain: Float = 2f, short: List<Frame> = emptyList(), shortRatio: Float = 4f): Result {
         val t0 = System.nanoTime()
         val w = frames[0].w; val h = frames[0].h
-        val n = frames.size
-        val q = frames.map { down4(it.y, w, h) }                      // 1/4 res
+        val n = frames.size; val ns = short.size
+        val lutLin = FloatArray(256) { val c = it / 255f; if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f) }
+        val enc = IntArray(4097) { val l = it / 4096f; (255f * (if (l <= 0.0031308f) l * 12.92f else 1.055f * l.pow(1 / 2.4f) - 0.055f) + 0.5f).toInt().coerceIn(0, 255) }
+        // short frames brightened to the base exposure, for alignment only (clipped where the base clips too)
+        val matched = short.map { f ->
+            val m = ByteArray(256) { v -> enc[(lutLin[v] * shortRatio * 4096).toInt().coerceIn(0, 4096)].toByte() }
+            Frame(w, h, ByteArray(w * h) { m[f.y[it].toInt() and 255] }, f.u, f.v)
+        }
+        val all = frames + matched
+        val q = all.map { down4(it.y, w, h) }                        // 1/4 res
         val qq = q.map { down4(it) }                                  // 1/16 res
         val qu = frames.map { down2c(it.u, w / 2, h / 2) }; val qv = frames.map { down2c(it.v, w / 2, h / 2) }   // chroma at 1/4
         // reference: sharpest of the first 3 (least shake)
@@ -121,9 +133,9 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
 
         // tile grid at full res: 64 px tiles (16 px at 1/4)
         val T = 64; val tw = (w + T - 1) / T; val th = (h + T - 1) / T
-        val offX = Array(n) { IntArray(tw * th) }; val offY = Array(n) { IntArray(tw * th) }
+        val offX = Array(n + ns) { IntArray(tw * th) }; val offY = Array(n + ns) { IntArray(tw * th) }
         val shifts = ArrayList<Pair<Int, Int>>()
-        for (f in 0 until n) {
+        for (f in 0 until n + ns) {
             if (f == ref) { shifts += 0 to 0; continue }
             // 1) global translation at 1/16 (+-8 px there = +-128 full res)
             var gx = 0; var gy = 0; var best = Float.MAX_VALUE
@@ -144,7 +156,7 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
                     }
                     var fx = bx * 4; var fy = by * 4; var fb = Int.MAX_VALUE
                     for (dy in -3..3) for (dx in -3..3) {
-                        val s = sadFull(frames[ref].y, frames[f].y, w, h, ti * T, tj * T, T, bx * 4 + dx, by * 4 + dy)
+                        val s = sadFull(all[ref].y, all[f].y, w, h, ti * T, tj * T, T, bx * 4 + dx, by * 4 + dy)
                         if (s < fb) { fb = s; fx = bx * 4 + dx; fy = by * 4 + dy }
                     }
                     offX[f][tj * tw + ti] = fx; offY[f][tj * tw + ti] = fy
@@ -200,12 +212,27 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
             }
         }
 
-        // merge Y at full res, UV at half res; tone map; output ARGB
+        // exposure ratio base/short measured on mid-tones both frames see (the ISP's tone curve isn't exactly sRGB)
+        val ratio = if (ns == 0) 1f else run {
+            val rs = ArrayList<Float>(); val sq = down4(short[0].y, w, h); val (gx, gy) = shifts[n]
+            var j = 0
+            while (j < qh) { var i = 0; while (i < qw) {
+                val b = q[ref].p[j * qw + i].roundToInt().coerceIn(0, 255); val sv = sq.at(i + gx / 4, j + gy / 4).roundToInt().coerceIn(0, 255)
+                if (b in 60..200 && sv >= 12) rs += lutLin[b] / lutLin[sv]
+                i += 2 }; j += 2 }
+            if (rs.size < 200) shortRatio else { rs.sort(); rs[rs.size / 2].coerceIn(shortRatio * 0.5f, shortRatio * 2f) }
+        }
+
+        // merge Y at full res, UV at half res; fill clipped areas from the short frames; tone map; output ARGB
         val out = IntArray(w * h)
-        val lutLin = FloatArray(256) { val c = it / 255f; if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f) }
-        val enc = IntArray(4097) { val l = it / 4096f; (255f * (if (l <= 0.0031308f) l * 12.92f else 1.055f * l.pow(1 / 2.4f) - 0.055f) + 0.5f).toInt().coerceIn(0, 255) }
-        val wh = max(gain, 1f)
+        val wh = max(gain, 1f) * ratio          // the brightest the short frames can show maps to white
+        fun dec(yy: Float, uu: Float, vv: Float, o: FloatArray) {
+            o[0] = lutLin[(yy + 1.402f * vv).roundToInt().coerceIn(0, 255)]
+            o[1] = lutLin[(yy - 0.344136f * uu - 0.714136f * vv).roundToInt().coerceIn(0, 255)]
+            o[2] = lutLin[(yy + 1.772f * uu).roundToInt().coerceIn(0, 255)]
+        }
         par(h) { a, b ->
+            val lb = FloatArray(3); val ls = FloatArray(3)
             for (j in a until b) {
                 val qj = min(j / 4, qh - 1)
                 for (i in 0 until w) {
@@ -223,26 +250,43 @@ class BurstMerge(private val threads: Int = Runtime.getRuntime().availableProces
                         su += wt * ((fr.u[ci].toInt() and 255) - 128); sv += wt * ((fr.v[ci].toInt() and 255) - 128)
                         sw += wt
                     }
-                    val Y = sy / sw; val U = su / sw; val V = sv / sw
-                    // BT.601 full range (JFIF) -> sRGB-encoded rgb
-                    var r = (Y + 1.402f * V) / 255f; var g = (Y - 0.344136f * U - 0.714136f * V) / 255f; var bl = (Y + 1.772f * U) / 255f
-                    if (gain > 1.001f) {
-                        // to linear, brighten by the under-exposure gain, extended Reinhard on luminance so the old white
-                        // stays white. A saturated red has low luminance, so that curve gives it nearly the full gain and its
-                        // red channel overflowed and clipped on its own - lamp-lit red fabric turned pink/white. Where the
-                        // brightest channel would pass 1, all three are scaled together instead (hue kept, as in Lottes'
-                        // "max3" tone mapping, GDC 2016); everything that fits is unchanged.
-                        val lr = lutLin[(r * 255).roundToInt().coerceIn(0, 255)]; val lg = lutLin[(g * 255).roundToInt().coerceIn(0, 255)]
-                        val lb = lutLin[(bl * 255).roundToInt().coerceIn(0, 255)]
-                        val L = 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+                    // BT.601 full range (JFIF) -> linear rgb
+                    dec(sy / sw, su / sw, sv / sw, lb)
+                    // clipped in the base exposure: take the short frames (scaled to the base exposure) instead
+                    if (ns > 0) {
+                        val mx = max(lb[0], max(lb[1], lb[2]))
+                        val t = ((mx - 0.62f) / (0.88f - 0.62f)).coerceIn(0f, 1f).let { it * it * (3 - 2 * it) }   // linear 0.62..0.88 = enc ~0.81..0.95
+                        if (t > 0f) {
+                            var ty = 0f; var tu = 0f; var tv = 0f
+                            for (k in 0 until ns) {
+                                val x = (i + offAt(offX[n + k], i, j).roundToInt()).coerceIn(0, w - 1)
+                                val y = (j + offAt(offY[n + k], i, j).roundToInt()).coerceIn(0, h - 1)
+                                val fr = short[k]; val ci = (y / 2) * (w / 2) + min(x / 2, w / 2 - 1)
+                                ty += fr.y[y * w + x].toInt() and 255; tu += (fr.u[ci].toInt() and 255) - 128; tv += (fr.v[ci].toInt() and 255) - 128
+                            }
+                            dec(ty / ns, tu / ns, tv / ns, ls)
+                            for (c in 0 until 3) lb[c] += t * (ls[c] * ratio - lb[c])   // the base's clipped values are wrong in every channel
+                        }
+                    }
+                    var r: Float; var g: Float; var bl: Float
+                    if (gain > 1.001f || ns > 0) {
+                        // brighten by the under-exposure gain, extended Reinhard on luminance (white = the brightest the
+                        // frames can hold). A saturated red has low luminance, so that curve gives it nearly the full
+                        // gain and its red channel overflowed and clipped on its own - lamp-lit red fabric turned
+                        // pink/white. Where the brightest channel would pass 1, all three are scaled together instead
+                        // (hue kept, as in Lottes' "max3" tone mapping, GDC 2016); everything that fits is unchanged.
+                        val L = 0.2126f * lb[0] + 0.7152f * lb[1] + 0.0722f * lb[2]
                         val Lg = L * gain
-                        val Lt = Lg * (1f + Lg / (wh * wh)) / (1f + Lg)   // = 1 at L = 1
+                        val Lt = Lg * (1f + Lg / (wh * wh)) / (1f + Lg)
                         var k = if (L > 1e-5f) Lt / L else gain
-                        val mx = max(lr, max(lg, lb)) * k
+                        val mx = max(lb[0], max(lb[1], lb[2])) * k
                         if (mx > 1f) k /= mx
-                        r = enc[(lr * k * 4096).toInt().coerceIn(0, 4096)] / 255f
-                        g = enc[(lg * k * 4096).toInt().coerceIn(0, 4096)] / 255f
-                        bl = enc[(lb * k * 4096).toInt().coerceIn(0, 4096)] / 255f
+                        r = enc[(lb[0] * k * 4096).toInt().coerceIn(0, 4096)] / 255f
+                        g = enc[(lb[1] * k * 4096).toInt().coerceIn(0, 4096)] / 255f
+                        bl = enc[(lb[2] * k * 4096).toInt().coerceIn(0, 4096)] / 255f
+                    } else {
+                        val yy = sy / sw; val uu = su / sw; val vv = sv / sw
+                        r = (yy + 1.402f * vv) / 255f; g = (yy - 0.344136f * uu - 0.714136f * vv) / 255f; bl = (yy + 1.772f * uu) / 255f
                     }
                     out[j * w + i] = (255 shl 24) or ((r * 255).roundToInt().coerceIn(0, 255) shl 16) or
                         ((g * 255).roundToInt().coerceIn(0, 255) shl 8) or (bl * 255).roundToInt().coerceIn(0, 255)

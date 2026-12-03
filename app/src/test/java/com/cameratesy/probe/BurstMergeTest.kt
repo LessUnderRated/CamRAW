@@ -2,6 +2,7 @@ package com.cameratesy.probe
 
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.pow
 import java.io.File
 import java.util.Random
 import kotlin.math.cos
@@ -102,5 +103,52 @@ class BurstMergeTest {
         bm.close()
         assertTrue("merge should cut noise by >= 3 dB (got ${merged - single})", merged - single >= 3.0)
         assertTrue("moving object must not ghost (merged $ghost vs single $ghostSingle)", ghost >= ghostSingle - 1.0)
+    }
+
+    /**
+     * Lamp-lit red fabric: the base frames clip it to pink-white (as the phone ISP does), two frames 2 EV shorter hold
+     * the real red. The bracketed merge must give red back there and leave the rest as the plain merge gives it.
+     */
+    @Test fun bracketRecoversClippedColour() {
+        val w = 640; val h = 480
+        fun enc(l: Float): Int { val v = l.coerceIn(0f, 1f); return (255f * (if (v <= 0.0031308f) v * 12.92f else 1.055f * v.toDouble().pow(1 / 2.4).toFloat() - 0.055f) + 0.5f).toInt() }
+        // scene in linear light at the BASE exposure: grey ramp + a red patch 3x over white
+        fun scene(i: Int, j: Int): FloatArray =
+            if (i in 240 until 400 && j in 160 until 320) floatArrayOf(3.0f, 0.28f, 0.2f) else { val v = 0.05f + 0.4f * i / w; floatArrayOf(v, v * 0.95f, v * 0.9f) }
+        fun frame(expo: Float, sx: Int, sy: Int, rnd: Random): BurstMerge.Frame {
+            val rgb = IntArray(w * h)
+            for (j in 0 until h) for (i in 0 until w) {
+                val c = scene((i + sx).coerceIn(0, w - 1), (j + sy).coerceIn(0, h - 1)).map { it * expo }
+                // ISP-like clip: a clipped channel drags the others towards white (pink-white fabric in the preview)
+                val over = ((c.maxOrNull()!! - 1f) / 0.5f).coerceIn(0f, 1f)
+                val cc = c.map { (it + over * (1f - it)).coerceIn(0f, 1f) }
+                fun q(v: Float) = (enc(v) + rnd.nextGaussian() * 2.0).toInt().coerceIn(0, 255)
+                rgb[j * w + i] = (q(cc[0]) shl 16) or (q(cc[1]) shl 8) or q(cc[2])
+            }
+            val y = ByteArray(w * h); val u = ByteArray(w * h / 4); val v = ByteArray(w * h / 4)
+            for (k in 0 until w * h) { val c = rgb[k]; y[k] = (0.299 * ((c shr 16) and 255) + 0.587 * ((c shr 8) and 255) + 0.114 * (c and 255)).toInt().coerceIn(0, 255).toByte() }
+            for (j in 0 until h / 2) for (i in 0 until w / 2) {
+                var su = 0.0; var sv = 0.0
+                for (d in 0 until 4) { val c = rgb[(j * 2 + d / 2) * w + i * 2 + d % 2]; val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+                    val yy = 0.299 * r + 0.587 * g + 0.114 * b; su += 128 + 0.564 * (b - yy); sv += 128 + 0.713 * (r - yy) }
+                u[j * (w / 2) + i] = (su / 4).toInt().coerceIn(0, 255).toByte(); v[j * (w / 2) + i] = (sv / 4).toInt().coerceIn(0, 255).toByte()
+            }
+            return BurstMerge.Frame(w, h, y, u, v)
+        }
+        val rnd = Random(3)
+        val base = List(4) { frame(1f, it * 3, -it * 2, rnd) }
+        val short = List(2) { frame(0.25f, 5 + it, 4, rnd) }
+        BurstMerge().let { bm ->
+            val plain = bm.merge(base, gain = 1.0001f)
+            val br = bm.merge(base, gain = 1.0001f, short = short, shortRatio = 4f)
+            bm.close()
+            fun at(a: IntArray, i: Int, j: Int) = a[(j - br.shift[br.ref].second) * w + i].let { intArrayOf((it shr 16) and 255, (it shr 8) and 255, it and 255) }
+            val pc = at(plain.argb, 320, 240); val bc = at(br.argb, 320, 240)
+            val pg = at(plain.argb, 100, 400); val bg = at(br.argb, 100, 400)
+            println("red patch: plain ${pc.toList()} bracketed ${bc.toList()} | grey: plain ${pg.toList()} bracketed ${bg.toList()}")
+            assertTrue("plain merge is pink-white there (test premise)", pc[1] > 150)
+            assertTrue("bracketed red must be saturated: ${bc.toList()}", bc[0] > 180 && bc[1] < 0.45 * bc[0] && bc[2] < 0.45 * bc[0])
+            assertTrue("grey must stay neutral", kotlin.math.abs(bg[0] - bg[2]) < 25)
+        }
     }
 }
