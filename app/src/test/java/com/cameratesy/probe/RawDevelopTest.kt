@@ -226,6 +226,8 @@ class RawDevelopTest {
             println("lamp, 2 EV under: white point $white · ${out.info}")
             System.getProperty("raw.dbg")?.takeIf { it.isNotEmpty() }?.let { savePpm(out.argb, lw, lh, java.io.File(it, "lamp_under.ppm")) }
             assertTrue("white point should be where the lit squares are: $white", white > 2f && white < 6f)
+            val glob = dev.develop(dark, 2f, half = false, white = 1.29f)   // global curve only, for comparison
+            System.getProperty("raw.dbg")?.takeIf { it.isNotEmpty() }?.let { savePpm(glob.argb, lw, lh, java.io.File(it, "lamp_under_global.ppm")) }
             val isRed = { x: Int, y: Int -> x in 150 until 1050 && y in 50 until 700 && (((x - 150) / 100) + ((y - 50) / 100)) % 2 == 0 }
             val inv = inv3(lampCcm)
             fun over(x: Int, y: Int): Float { val s = lampScene(x, y); return (inv[0] * s[0] + inv[1] * s[1] + inv[2] * s[2]) / lampGains[0] }
@@ -235,7 +237,7 @@ class RawDevelopTest {
                 println("  red at %.2f..%.2fx the auto-exposed sensor range: ${m.joinToString { "%.0f".format(it) }}".format(lo, hi))
                 // sRGB-encoded: green and blue at most a quarter of red means linear below 5 % - a saturated red
                 assertTrue("red at $lo..$hi came out ${m.toList()}", m[1] < 0.3f * m[0] && m[2] < 0.3f * m[0])
-                assertTrue("brighter squares must stay brighter ($lo..$hi: ${m[0]} after $last)", m[0] > last + 2f)
+                assertTrue("brighter squares must stay brighter ($lo..$hi: ${m[0]} after $last)", m[0] > last + 2f || (last > 250f && m[0] >= last - 0.5f))
                 last = m[0]
             }
             // every single pixel of the lit squares: no white or pink holes
@@ -251,10 +253,14 @@ class RawDevelopTest {
                 println("  white card x=$x0: ${m.joinToString { "%.0f".format(it) }}")
                 assertTrue("white card at $x0 not neutral: ${m.toList()}", abs(m[0] - m[1]) < 8f && abs(m[2] - m[1]) < 8f)
             }
-            // below the shoulder nothing changes: mid grey 0.18 -> 118
+            // mid grey 0.18 -> 118 with the global curve; local tone mapping (compression x4.4) may darken it a little
             val grey = meanRgb(out.argb, lw, 320, 800, 580, 880)
             println("  mid grey: ${grey.joinToString { "%.0f".format(it) }}")
-            for (k in 0 until 3) assertEquals(118f, grey[k], 4f)
+            for (k in 0 until 3) assertEquals(112f, grey[k], 8f)
+            // the white card keeps its gradation instead of running into white (global curve: flat from x=800)
+            val c800 = meanRgb(out.argb, lw, 800, 710, 860, 770)[1]; val c1100 = meanRgb(out.argb, lw, 1100, 710, 1160, 770)[1]
+            assertTrue("white card gradation lost: $c800 -> $c1100", c1100 > c800 + 4f)
+            println("  colour probe: ${dev.colourProbe(dark)}")
         }
     }
 

@@ -527,19 +527,158 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /**
+     * Colour of the brightest saturated reds in the picture (centre 1/[crop]): linear sRGB after WB and the colour
+     * matrix, before exposure, as G/R and B/R (the lower, the more saturated), plus the dark squares' level next to
+     * them is not known here - only the picture's 5th-percentile grey. For the log: tells whether a pale red comes from
+     * the sensor data or from later steps.
+     */
+    fun colourProbe(inp: Input, crop: Float = 1f): String {
+        val st = stats(inp, crop, 2)
+        val n = st.size / 3
+        val reds = (0 until n).filter { val r = st[it * 3]; r > 1e-4f && r > 1.8f * max(st[it * 3 + 1], st[it * 3 + 2]) }.sortedByDescending { st[it * 3] }
+        val grey = FloatArray(n) { max(st[it * 3], max(st[it * 3 + 1], st[it * 3 + 2])) }.also { it.sort() }
+        if (reds.size < 20) return String.format(java.util.Locale.US, "no saturated red (%d samples) · dark 5%% %.4f · median %.4f", reds.size, grey[n / 20], grey[n / 2])
+        val top = reds.take(max(20, reds.size / 20))
+        val gr = top.map { st[it * 3 + 1] / st[it * 3] }.sorted(); val br = top.map { st[it * 3 + 2] / st[it * 3] }.sorted()
+        return String.format(java.util.Locale.US, "brightest reds (%d of %d samples): R %.4f G/R %.3f B/R %.3f · all reds G/R %.3f · picture dark 5%% %.4f median %.4f",
+            top.size, n, st[top[top.size / 2] * 3], gr[gr.size / 2], br[br.size / 2],
+            reds.map { st[it * 3 + 1] / st[it * 3] }.sorted()[reds.size / 2], grey[n / 20], grey[n / 2])
+    }
+
+    /** Gaussian pyramid step: 5-tap binomial blur, then every second sample (clamped borders). */
+    private fun down(src: FloatArray, w: Int, h: Int): Triple<FloatArray, Int, Int> {
+        val ow = (w + 1) / 2; val oh = (h + 1) / 2
+        val tmp = FloatArray(ow * h); val out = FloatArray(ow * oh)
+        parallel(h) { a, b ->
+            for (y in a until b) for (x in 0 until ow) {
+                val c = 2 * x; val r = y * w
+                tmp[y * ow + x] = (src[r + max(c - 2, 0)] + 4f * src[r + max(c - 1, 0)] + 6f * src[r + c] +
+                    4f * src[r + min(c + 1, w - 1)] + src[r + min(c + 2, w - 1)]) / 16f
+            }
+        }
+        parallel(oh) { a, b ->
+            for (y in a until b) { val c = 2 * y
+                for (x in 0 until ow) out[y * ow + x] = (tmp[max(c - 2, 0) * ow + x] + 4f * tmp[max(c - 1, 0) * ow + x] + 6f * tmp[c * ow + x] +
+                    4f * tmp[min(c + 1, h - 1) * ow + x] + tmp[min(c + 2, h - 1) * ow + x]) / 16f }
+        }
+        return Triple(out, ow, oh)
+    }
+
+    /** Coarser pyramid level [src] (sw x sh) bilinearly up to w x h, at [x], [y]. */
+    private fun upAt(src: FloatArray, sw: Int, sh: Int, x: Int, y: Int): Float {
+        val fx = ((x + 0.5f) * 0.5f - 0.5f).coerceIn(0f, sw - 1f); val fy = ((y + 0.5f) * 0.5f - 0.5f).coerceIn(0f, sh - 1f)
+        val x0 = min(fx.toInt(), sw - 1); val y0 = min(fy.toInt(), sh - 1); val x1 = min(x0 + 1, sw - 1); val y1 = min(y0 + 1, sh - 1)
+        val ax = fx - x0; val ay = fy - y0
+        return (src[y0 * sw + x0] * (1 - ax) + src[y0 * sw + x1] * ax) * (1 - ay) + (src[y1 * sw + x0] * (1 - ax) + src[y1 * sw + x1] * ax) * ay
+    }
+
+    /**
+     * Local tone mapping as in HDR+ (Hasinoff et al. 2016, sec. 6): from the picture's grey level two synthetic
+     * exposures are made - long (gain [g], the exposure that matches the phone's brightness, for the shadows) and short
+     * (g / [ratio], for the highlights) - gamma-encoded and blended with exposure fusion (Mertens et al. 2007: Laplacian
+     * pyramid, per-pixel weight favouring mid-tones). The fused grey level, linear again, divided by the long one is a
+     * gain per quad; the develop multiplies the colour by it, so hue and saturation stay as they are. The grey level is
+     * the brightest channel (not luma): a saturated red is as close to clipping as its red channel.
+     * Lamp-lit red next to the black squares: the lamp-lit area gets the short exposure, the room the long one, and
+     * the contrast between neighbours (red vs. black square) is kept instead of being squeezed by a global curve.
+     * Returns the gain per quad (qw x qh, relative to [g]).
+     */
+    private fun localToneMap(inp: Input, m: FloatArray, g0: Float, ratio: Float, crop: Float): FloatArray {
+        val pat = pattern(inp.cfa); val cc = inp.ccm; val w = inp.w; val qw = w / 2; val qh = inp.h / 2; val n = qw * qh
+        val grey = FloatArray(n)
+        parallel(qh) { a, b ->
+            val s = FloatArray(3)
+            for (qy in a until b) for (qx in 0 until qw) {
+                s.fill(0f)
+                for (p in 0 until 4) s[pat[p]] += m[(qy * 2 + (p shr 1)) * w + qx * 2 + (p and 1)] * (if (pat[p] == 1) 0.5f else 1f)
+                val r = cc[0] * s[0] + cc[1] * s[1] + cc[2] * s[2]; val gg = cc[3] * s[0] + cc[4] * s[1] + cc[5] * s[2]; val bb = cc[6] * s[0] + cc[7] * s[1] + cc[8] * s[2]
+                grey[qy * qw + qx] = max(0f, max(r, max(gg, bb)))
+            }
+        }
+        // mid-tone median of the picture (centre 1/crop), to keep its brightness: fusion pulls the mid-tones down a little
+        val cw = (qw / max(1f, crop)).toInt().coerceAtLeast(1); val ch = (qh / max(1f, crop)).toInt().coerceAtLeast(1)
+        val st = max(1, min(cw, ch) / 200)
+        val sample = ArrayList<Int>()
+        var yy = (qh - ch) / 2; while (yy < (qh + ch) / 2) { var xx = (qw - cw) / 2; while (xx < (qw + cw) / 2) { sample += yy * qw + xx; xx += st }; yy += st }
+        val idx = sample.toIntArray()
+        val wt = FloatArray(LTM_N + 1) { val e = it.toFloat() / LTM_N; exp(-(e - 0.5f) * (e - 0.5f) / (2f * LTM_SIGMA * LTM_SIGMA)) + 1e-3f }
+        fun eOf(v: Float) = enc(v)
+        var gl = g0; var gain = FloatArray(n)
+        repeat(2) { iter ->
+            val gs = gl / ratio
+            // level 0: both exposures and the short one's share of the weight
+            var e1 = FloatArray(n); var e2 = FloatArray(n); var ws = FloatArray(n)
+            parallel(qh) { a, b ->
+                for (i in a * qw until b * qw) {
+                    val s1 = eOf(grey[i] * gs); val s2 = eOf(grey[i] * gl)
+                    e1[i] = s1; e2[i] = s2
+                    val w1 = wt[(s1 * LTM_N).toInt()]; val w2 = wt[(s2 * LTM_N).toInt()]
+                    ws[i] = w1 / (w1 + w2)
+                }
+            }
+            // Gaussian pyramids, down to a few samples
+            val p1 = arrayListOf(e1); val p2 = arrayListOf(e2); val pw = arrayListOf(ws); val dims = arrayListOf(qw to qh)
+            while (dims.last().first > 8 && dims.last().second > 8) {
+                val (dw, dh) = dims.last()
+                val a1 = down(p1.last(), dw, dh); p1 += a1.first; p2 += down(p2.last(), dw, dh).first; pw += down(pw.last(), dw, dh).first; dims += a1.second to a1.third
+            }
+            // collapse: coarsest level blended, then each finer level adds the blended Laplacian detail
+            val top = dims.size - 1
+            var acc = FloatArray(p1[top].size) { pw[top][it] * p1[top][it] + (1 - pw[top][it]) * p2[top][it] }
+            for (l in top - 1 downTo 0) {
+                val (lw, lh) = dims[l]; val (sw, sh) = dims[l + 1]
+                val c1 = p1[l + 1]; val c2 = p2[l + 1]; val prev = acc; val f1 = p1[l]; val f2 = p2[l]; val fw = pw[l]
+                val nx = FloatArray(lw * lh)
+                parallel(lh) { a, b ->
+                    for (y in a until b) for (x in 0 until lw) {
+                        val i = y * lw + x
+                        val d1 = f1[i] - upAt(c1, sw, sh, x, y); val d2 = f2[i] - upAt(c2, sw, sh, x, y)
+                        nx[i] = upAt(prev, sw, sh, x, y) + fw[i] * d1 + (1 - fw[i]) * d2
+                    }
+                }
+                acc = nx
+            }
+            e1 = FloatArray(0); e2 = FloatArray(0); ws = FloatArray(0)
+            val fused = acc
+            parallel(qh) { a, b ->
+                for (i in a * qw until b * qw) {
+                    val lg = grey[i] * gl
+                    gain[i] = if (lg < 1e-5f) 1f else (dec(fused[i].coerceIn(0f, 1f)) / lg).coerceIn(1f / ratio, LTM_MAX_UP)
+                }
+            }
+            if (iter == 0) {
+                // keep the picture's median grey level where the exposure solve put it
+                val before = FloatArray(idx.size) { grey[idx[it]] * gl }; val after = FloatArray(idx.size) { grey[idx[it]] * gl * gain[idx[it]] }
+                before.sort(); after.sort()
+                val k = if (after[after.size / 2] > 1e-5f) (before[before.size / 2] / after[after.size / 2]).coerceIn(1f, 2f) else 1f
+                if (k < 1.02f) return gain.also { for (i in it.indices) it[i] *= gl / g0 }
+                gl *= k
+            }
+        }
+        for (i in gain.indices) gain[i] *= gl / g0
+        return gain
+    }
+
+    /**
      * Full develop. [half]: 2x2 superpixels (for very large sensors), else full resolution: Malvar-He-Cutler green, red
      * and blue from interpolated (and denoised, strength [denoise]) colour differences.
-     * Output ARGB, linear light encoded with the sRGB transfer function. No tone curve below [SHOULDER]; above it a
-     * shoulder brings everything up to [white] (see [whitePoint]) into the output range.
+     * Output ARGB, linear light encoded with the sRGB transfer function. [white]: the picture's white point at this
+     * exposure (see [whitePoint]). Up to LTM_FROM: no tone curve below [SHOULDER], a hue-preserving shoulder above it
+     * brings [white] into range. Brighter scenes: local tone mapping ([localToneMap], dynamic range compressed by
+     * [white], at most LTM_RATIO) - like the phone's own HDR rendering. [crop]: the part of the frame the picture keeps.
      */
-    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f): Output {
+    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f): Output {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
-        val wT = (max(1f, white) - SHOULDER) / (1f - SHOULDER)
-        fun pack(r: Float, gg: Float, b: Float): Int {
-            var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * g; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * g; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * g
+        val ltm = white > LTM_FROM
+        val ratio = min(max(1f, white), LTM_RATIO)
+        // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
+        val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
+        fun pack(r: Float, gg: Float, b: Float, lg: Float = 1f): Int {
+            val gk = g * lg
+            var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * gk; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * gk; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * gk
             // The brightest channel goes through the shoulder and the other two are scaled with it, so the colour keeps
             // its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its own turns bright saturated
             // colours (lamp-lit red) pink, then white. The shoulder (extended Reinhard above SHOULDER) is the identity
@@ -559,8 +698,19 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val clippedShare = highlights(inp, m)
         val t2 = System.currentTimeMillis()
         val noise = noiseModel(inp)
-        fun info(dn: String) = String.format(java.util.Locale.US, "white point %.2f · clipped quads %.2f%% (rebuilt in %d ms) · noise var %.2e*x + %.2e · chroma denoise %s",
-            max(1f, white), clippedShare * 100, t2 - t1, noise[0], noise[1], dn)
+        val qw = w / 2; val qh = h / 2
+        val lgain = if (ltm) localToneMap(inp, m, g, ratio, crop) else null
+        val t2b = System.currentTimeMillis()
+        /** local tone-map gain at pixel (x, y): bilinear between quad centres */
+        fun lgAt(x: Int, y: Int): Float {
+            val lgm = lgain ?: return 1f
+            val fx = ((x - 0.5f) * 0.5f).coerceIn(0f, qw - 1f); val fy = ((y - 0.5f) * 0.5f).coerceIn(0f, qh - 1f)
+            val x0 = min(fx.toInt(), qw - 1); val y0 = min(fy.toInt(), qh - 1); val x1 = min(x0 + 1, qw - 1); val y1 = min(y0 + 1, qh - 1)
+            val ax = fx - x0; val ay = fy - y0
+            return (lgm[y0 * qw + x0] * (1 - ax) + lgm[y0 * qw + x1] * ax) * (1 - ay) + (lgm[y1 * qw + x0] * (1 - ax) + lgm[y1 * qw + x1] * ax) * ay
+        }
+        fun info(dn: String) = String.format(java.util.Locale.US, "white point %.2f · local tone map %s · clipped quads %.2f%% (rebuilt in %d ms) · noise var %.2e*x + %.2e · chroma denoise %s",
+            max(1f, white), if (ltm) String.format(java.util.Locale.US, "x%.1f (%d ms)", ratio, t2b - t2) else "off", clippedShare * 100, t2 - t1, noise[0], noise[1], dn)
         if (half) {
             val ow = w / 2; val oh = h / 2; val out = IntArray(ow * oh)
             parallel(oh) { a, b ->
@@ -568,14 +718,14 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 for (qy in a until b) for (qx in 0 until ow) {
                     s.fill(0f); n.fill(0)
                     for (p in 0 until 4) { val c = pat[p]; s[c] += m[(qy * 2 + (p shr 1)) * w + qx * 2 + (p and 1)]; n[c]++ }
-                    out[qy * ow + qx] = pack(s[0] / max(1, n[0]), s[1] / max(1, n[1]), s[2] / max(1, n[2]))
+                    out[qy * ow + qx] = pack(s[0] / max(1, n[0]), s[1] / max(1, n[1]), s[2] / max(1, n[2]), lgain?.get(qy * qw + qx) ?: 1f)
                 }
             }
             return Output(ow, oh, out, ev, System.currentTimeMillis() - t0, info("off (superpixels)"))
         }
         val ch = chroma(inp, m, gains, noise, denoise)      // m is the green plane from here on
         val t3 = System.currentTimeMillis()
-        val cr = ch[0]; val cb = ch[1]; val qw = w / 2; val qh = h / 2
+        val cr = ch[0]; val cb = ch[1]
         val pr = pat.indexOf(0); val pb = pat.indexOf(2)
         val rx = pr and 1; val ry = pr shr 1; val bx = pb and 1; val by = pb shr 1
         val out = IntArray(w * h)
@@ -607,7 +757,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                         val d = m[(qy * 2 + by) * w + qx * 2 + bx] - gv; val wt = 1f / (1f + d * d * inv)
                         sw += wt; sr += wt * cb[qy * qw + qx]
                     }
-                    out[y * w + x] = pack(r, gv, gv + sr / sw)
+                    out[y * w + x] = pack(r, gv, gv + sr / sw, lgAt(x, y))
                 }
             }
         }
@@ -637,7 +787,14 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         private const val HL = 0.9f
         /** output shoulder: starts here (linear); the white point it can bring into range is at most WHITE_MAX */
         private const val SHOULDER = 0.5f
-        private const val WHITE_MAX = 8f
+        private const val WHITE_MAX = 16f
+        /** local tone mapping: from this white point; compression at most LTM_RATIO (HDR+ limits it to 8); weight
+         *  table size, mid-tone weight width (Mertens et al.: 0.2) and how much a quad may be brightened */
+        private const val LTM_FROM = 1.3f
+        private const val LTM_RATIO = 8f
+        private const val LTM_N = 1024
+        private const val LTM_SIGMA = 0.2f
+        private const val LTM_MAX_UP = 1.5f
         fun enc(l: Float): Float { val v = l.coerceIn(0f, 1f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
