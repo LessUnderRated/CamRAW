@@ -706,11 +706,6 @@ class CameraActivity : Activity() {
                         else if (!manual) " · no bracket: manual exposure unavailable" else String.format(Locale.US, " · no bracket (clip %.1f%%)", clip * 100)
                     pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
                     AppLog.log(this, String.format(Locale.US, "HDR+ merged %d + %d bracket · ref %d · measured ratio x%.2f · %d ms · %dx%d", res.used, res.shortUsed, res.ref, res.ratio, res.ms, res.w, res.h))
-                    saveBurstDebug(keep[0], keepShort.firstOrNull(), bmp, listOf(
-                        String.format(Locale.US, "live clip %.2f%% · manual %s · preview AE %.2f ms ISO %d", clip * 100, manual, exp0 / 1e6, iso0),
-                        String.format(Locale.US, "base %d x %.2f ms ISO %d · gain %.2f", keep.size, expTime / 1e6, isoUse, gain),
-                        if (bracket) String.format(Locale.US, "bracket %d x %.2f ms ISO %d · nominal x%.2f · measured x%.2f · used %d", keepShort.size, expShort / 1e6, isoShort, shortRatio, res.ratio, res.shortUsed) else "no bracket",
-                        "frames received ${frames.size} (same lens ${sameLens.size}) · exposure results ${expOf.size}"))
                     bmp.recycle()
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "HDR+ merge failed"); toast("Merge failed: ${t.message}"); pend.complete(null)
@@ -817,7 +812,7 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
                         String.format(Locale.US, "RAW %dx%d · %+.1f EV · %d ms", out.w, out.h, out.ev, System.currentTimeMillis() - t0)))
-                    AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · zoom crop %.2f · %d ms", out.w, out.h, target, out.ev, crop, System.currentTimeMillis() - t0))
+                    AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · zoom crop %.2f · %d ms · %s", out.w, out.h, target, out.ev, crop, System.currentTimeMillis() - t0, out.info))
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
@@ -901,29 +896,7 @@ class CameraActivity : Activity() {
         return bmp
     }
 
-    /**
-     * Burst diagnostics (temporary, while HDR+ highlight handling is being tuned): one JPEG in Pictures/CamRaw/Debug with
-     * a base frame and a bracket frame exactly as the camera delivered them, the merge, and the capture numbers.
-     */
-    private fun saveBurstDebug(base: BurstMerge.Frame, short: BurstMerge.Frame?, merged: Bitmap, info: List<String>) {
-        try {
-            val a = frameBitmap(base, 1f, 4); val b = short?.let { frameBitmap(it, 1f, 4) }
-            val m = Bitmap.createScaledBitmap(merged, a.width, a.height, true)
-            val panels = listOfNotNull(a, b, m); val pad = 12; val textH = 40 * (info.size + 1)
-            val out = Bitmap.createBitmap(panels.size * a.width + (panels.size + 1) * pad, a.height + 2 * pad + textH + 40, Bitmap.Config.ARGB_8888)
-            val cv = Canvas(out); cv.drawColor(Color.BLACK)
-            val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 30f }
-            val labels = listOfNotNull("base frame (as captured)", if (b != null) "bracket frame (as captured)" else null, "merged")
-            panels.forEachIndexed { k, bm -> val x = pad + k * (a.width + pad); cv.drawText(labels[k], x.toFloat(), 34f, tp); cv.drawBitmap(bm, x.toFloat(), 44f, null) }
-            info.forEachIndexed { k, line -> cv.drawText(line, pad.toFloat(), (a.height + 44 + pad + 36 * (k + 1)).toFloat(), tp) }
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, android.content.ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "CamRaw_debug_${System.currentTimeMillis()}.jpg"); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw/Debug")
-            }) ?: return
-            contentResolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 90, it) }
-            panels.forEach { it.recycle() }; out.recycle()
-        } catch (t: Throwable) { CrashLog.record(this, t, "burst debug dump failed") }
-    }
+    
 
     /** Copy a YUV_420_888 image into planar arrays (handles row/pixel strides) so the Image can be closed at once. */
     private fun toFrame(img: Image): BurstMerge.Frame {

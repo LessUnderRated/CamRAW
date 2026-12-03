@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sin
 
@@ -89,6 +90,121 @@ class RawDevelopTest {
             val lum = (0 until st.size / 3).map { i -> lut.apply(RawDevelop.enc(st[i * 3] * g), RawDevelop.enc(st[i * 3 + 1] * g), RawDevelop.enc(st[i * 3 + 2] * g), o); 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2] }.sorted()
             println("solved EV %.3f median %.3f".format(ev, lum[lum.size / 2]))
             assertEquals(0.55f, lum[lum.size / 2], 0.01f)
+        }
+    }
+
+    // ---- lamp scene: the capture that came out pink (Galaxy S26, tungsten lamp on a red/black checked blanket) ----
+    private val lw = 1200; private val lh = 900
+    private val lampCcm = floatArrayOf(1.391f, -0.266f, -0.125f, -0.336f, 1.250f, 0.086f, -0.164f, -1.313f, 2.477f)   // from the device log
+    private val lampGains = floatArrayOf(1.36f, 1f, 1f, 2.95f)
+    private fun hash(x: Int, y: Int): Float { var n = x * 374761393 + y * 668265263; n = (n xor (n ushr 13)) * 1274126177; return ((n xor (n ushr 16)) and 0xFFFF) / 65535f }
+
+    /** linear sRGB scene radiance (already exposed: 1 = output white) */
+    private fun lampScene(x: Int, y: Int): FloatArray {
+        // test patches along the bottom
+        if (y >= 780) {
+            return when {
+                x < 300 -> floatArrayOf(0.012f, 0.012f, 0.012f)                                   // dark neutral
+                x < 600 -> floatArrayOf(0.18f, 0.18f, 0.18f)                                      // mid grey
+                x < 900 -> if (x < 750) floatArrayOf(0.20f, 0.12f, 0.10f) else floatArrayOf(0.12f, 0.14f, 0.20f)   // colour edge
+                else -> floatArrayOf(0.02f, 0.02f, 0.03f)
+            }
+        }
+        if (y >= 700) { val e = 0.1f * 60f.pow(x / (lw - 1f)); return floatArrayOf(0.8f * e, 0.8f * e, 0.8f * e) }   // white card, 0.08 .. 4.8
+        val dx = x - 800f; val dy = y - 250f; val d2 = dx * dx + dy * dy
+        if (d2 < 28f * 28f) return floatArrayOf(40f, 36f, 30f)                                    // the bulb
+        val light = 7f / (1f + d2 / (150f * 150f)) + 0.05f
+        if (x < 150 || x >= 1050 || y < 50) return floatArrayOf(0.02f * light, 0.02f * light, 0.03f * light)
+        val red = (((x - 150) / 100) + ((y - 50) / 100)) % 2 == 0
+        val tex = 0.85f + 0.3f * hash(x / 2, y / 2)                                               // fabric weave
+        return if (red) floatArrayOf(0.55f * tex * light, 0.02f * tex * light, 0.02f * tex * light)
+        else floatArrayOf(0.03f * tex * light, 0.03f * tex * light, 0.035f * tex * light)
+    }
+
+    private fun lampRaw(seed: Long = 7): RawDevelop.Input {
+        val pat = intArrayOf(1, 2, 0, 1)                                                           // GBRG, as on the device
+        val inv = inv3(lampCcm); val black = FloatArray(4) { 256f }; val white = 4095f
+        val rnd = java.util.Random(seed); val data = ShortArray(lw * lh)
+        for (y in 0 until lh) for (x in 0 until lw) {
+            val s = lampScene(x, y); val c = pat[((y and 1) shl 1) or (x and 1)]
+            val cam = inv[c * 3] * s[0] + inv[c * 3 + 1] * s[1] + inv[c * 3 + 2] * s[2]
+            val v = max(0f, cam / (when (c) { 0 -> lampGains[0]; 2 -> lampGains[3]; else -> 1f }))
+            val noisy = v + rnd.nextGaussian().toFloat() * kotlin.math.sqrt(8e-4f * v + 2e-5f)   // shot + read noise, about ISO 500
+            data[y * lw + x] = (256.5f + noisy * (white - 256f)).coerceIn(0f, white).toInt().toShort()
+        }
+        return RawDevelop.Input(lw, lh, data, 2, black, white, lampGains, lampCcm)
+    }
+
+    private fun rgbOf(c: Int) = floatArrayOf(((c shr 16) and 255).toFloat(), ((c shr 8) and 255).toFloat(), (c and 255).toFloat())
+    private fun meanRgb(argb: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int, pick: (Int, Int) -> Boolean = { _, _ -> true }): FloatArray {
+        val s = DoubleArray(3); var n = 0
+        for (y in y0 until y1) for (x in x0 until x1) if (pick(x, y)) { val c = rgbOf(argb[y * w + x]); for (k in 0 until 3) s[k] += c[k]; n++ }
+        return FloatArray(3) { (s[it] / max(1, n)).toFloat() }
+    }
+    private fun chromaSd(argb: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int): Pair<Float, Float> {
+        // sd of luma and of the colour differences over 4x4 block means (blotches, not just pixel noise)
+        val ys = ArrayList<Float>(); val cs = ArrayList<Float>()
+        var y = y0
+        while (y + 4 <= y1) { var x = x0; while (x + 4 <= x1) { val m = meanRgb(argb, w, x, y, x + 4, y + 4); ys += 0.2126f * m[0] + 0.7152f * m[1] + 0.0722f * m[2]; cs += m[0] - m[1]; cs += m[2] - m[1]; x += 4 }; y += 4 }
+        fun sd(l: List<Float>): Float { val mu = l.average(); return kotlin.math.sqrt(l.sumOf { (it - mu) * (it - mu) } / l.size).toFloat() }
+        val half = cs.size / 2
+        return sd(ys) to kotlin.math.sqrt((sd(cs.filterIndexed { i, _ -> i % 2 == 0 }).pow(2) + sd(cs.filterIndexed { i, _ -> i % 2 == 1 }).pow(2)) / 2f).also { check(half > 0) }
+    }
+    private fun savePpm(argb: IntArray, w: Int, h: Int, f: java.io.File) {
+        val b = ByteArray(w * h * 3); for (i in 0 until w * h) { val c = argb[i]; b[i * 3] = (c shr 16).toByte(); b[i * 3 + 1] = (c shr 8).toByte(); b[i * 3 + 2] = c.toByte() }
+        f.outputStream().use { it.write("P6\n$w $h\n255\n".toByteArray()); it.write(b) }
+    }
+
+    @Test fun lampLitRedStaysRed() {
+        val raw = lampRaw()
+        RawDevelop(4).use { dev ->
+            val out = dev.develop(raw, 0f, half = false)
+            println("lamp: ${out.info} · ${out.ms} ms")
+            System.getProperty("raw.dbg")?.takeIf { it.isNotEmpty() }?.let { savePpm(out.argb, lw, lh, java.io.File(it, "lamp_new.ppm")) }
+            val isRed = { x: Int, y: Int -> x in 150 until 1050 && y in 50 until 700 && (((x - 150) / 100) + ((y - 50) / 100)) % 2 == 0 }
+            // red squares by how far the red channel is past the sensor range
+            val inv = inv3(lampCcm)
+            fun over(x: Int, y: Int): Float { val s = lampScene(x, y); return (inv[0] * s[0] + inv[1] * s[1] + inv[2] * s[2]) / lampGains[0] }
+            for ((name, lo, hi, maxG) in listOf(
+                arrayOf("red, within the sensor range but past the old clamp", 0.76f, 0.9f, 80f),
+                arrayOf("red, sensor clipped up to 1.5x", 1.0f, 1.5f, 90f),
+                arrayOf("red, sensor clipped 1.5x .. 2.5x (rolling off to white)", 1.5f, 2.5f, 256f))) {
+                val m = meanRgb(out.argb, lw, 150, 50, 1050, 700) { x, y -> isRed(x, y) && isRed(x - 6, y - 6) && isRed(x + 6, y + 6) && over(x, y) >= lo as Float && over(x, y) < hi as Float }
+                println("  $name: ${m.joinToString { "%.0f".format(it) }}")
+                // red, or red on its way to white - never another hue
+                assertTrue("$name should be red, got ${m.toList()}", m[0] > 235f && m[1] < maxG as Float && m[2] < maxG && abs(m[1] - m[2]) < 12f)
+            }
+            // white card: neutral at every exposure, also far past clipping (no magenta)
+            for (x0 in listOf(100, 500, 700, 800, 900, 1000, 1100)) {
+                val m = meanRgb(out.argb, lw, x0, 710, x0 + 60, 770)
+                println("  white card x=$x0: ${m.joinToString { "%.0f".format(it) }}")
+                assertTrue("white card at $x0 not neutral: ${m.toList()}", abs(m[0] - m[1]) < 8f && abs(m[2] - m[1]) < 8f)
+            }
+            val bulb = meanRgb(out.argb, lw, 790, 240, 810, 260)
+            assertTrue("bulb must be white: ${bulb.toList()}", bulb.all { it > 250f })
+            // shadows: no colour cast from clamped noise
+            // (mean in linear light, as the eye averages grain; truth 0.012)
+            val dark = DoubleArray(3); var dn = 0
+            for (y in 800 until 880) for (x in 20 until 280) { val c = rgbOf(out.argb[y * lw + x]); for (k in 0 until 3) dark[k] += RawDevelop.dec(c[k] / 255f).toDouble(); dn++ }
+            for (k in 0 until 3) dark[k] /= dn.toDouble()
+            println("  dark patch, linear: ${dark.joinToString { "%.4f".format(it) }}")
+            assertTrue("dark patch cast: ${dark.toList()}", abs(dark[0] - dark[1]) < 0.0015 && abs(dark[2] - dark[1]) < 0.0015 && abs(dark[1] - 0.012) < 0.002)
+            // chroma noise: down a lot against no denoise, brightness grain untouched
+            val off = dev.develop(raw, 0f, half = false, denoise = 0f)
+            System.getProperty("raw.dbg")?.takeIf { it.isNotEmpty() }?.let { savePpm(off.argb, lw, lh, java.io.File(it, "lamp_nodenoise.ppm")) }
+            run { val d2 = DoubleArray(3); var n2 = 0
+                for (y in 800 until 880) for (x in 20 until 280) { val c = rgbOf(off.argb[y * lw + x]); for (k in 0 until 3) d2[k] += RawDevelop.dec(c[k] / 255f).toDouble(); n2++ }
+                println("  dark patch, linear, no denoise: ${d2.joinToString { "%.4f".format(it / n2) }}") }
+            val a = chromaSd(off.argb, lw, 320, 800, 580, 880); val b = chromaSd(out.argb, lw, 320, 800, 580, 880)
+            println("  grey patch (4x4 means): luma sd %.2f -> %.2f, colour sd %.2f -> %.2f".format(a.first, b.first, a.second, b.second))
+            println("  noise profile, no denoise: ${NoiseProfile.estimate(off.argb, lw, lh)}"); println("  noise profile:             ${NoiseProfile.estimate(out.argb, lw, lh)}")
+            assertTrue("colour noise should drop at least 3x (${a.second} -> ${b.second})", b.second < a.second / 3f)
+            assertTrue("brightness grain must stay (${a.first} -> ${b.first})", b.first > a.first * 0.8f && b.first < a.first * 1.1f)
+            // a colour edge with little brightness contrast survives the denoise
+            val l = meanRgb(out.argb, lw, 730, 800, 746, 880); val lFar = meanRgb(out.argb, lw, 640, 800, 700, 880)
+            val r = meanRgb(out.argb, lw, 754, 800, 770, 880); val rFar = meanRgb(out.argb, lw, 800, 800, 860, 880)
+            println("  colour edge: left ${l.joinToString { "%.0f".format(it) }} (far ${lFar.joinToString { "%.0f".format(it) }}) | right ${r.joinToString { "%.0f".format(it) }} (far ${rFar.joinToString { "%.0f".format(it) }})")
+            for (k in 0 until 3) { assertEquals(lFar[k], l[k], 5f); assertEquals(rFar[k], r[k], 5f) }
         }
     }
 

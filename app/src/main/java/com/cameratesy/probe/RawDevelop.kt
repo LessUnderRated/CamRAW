@@ -2,6 +2,9 @@ package com.cameratesy.probe
 
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -13,9 +16,9 @@ import kotlin.math.pow
  * white balance As Shot (Adobe Camera Raw). Phone JPEGs are not that: they carry the vendor's tone curve and local tone
  * mapping, so the app could only apply the looks relative to Provia. A RAW_SENSOR frame can be developed exactly like
  * a linear profile does:
- *   black / white level -> lens shading gain map -> as-shot WB gains -> demosaic (Malvar-He-Cutler 2004)
- *   -> clip at the saturation point -> camera colour matrix (camera RGB -> linear sRGB, from the capture result)
- *   -> exposure gain -> sRGB encoding (no tone curve).
+ *   black / white level -> lens shading gain map -> as-shot WB gains -> highlight reconstruction (clipped channels
+ *   rebuilt from the unclipped ones) -> chroma denoise -> demosaic (Malvar-He-Cutler 2004) -> camera colour matrix
+ *   (camera RGB -> linear sRGB, from the capture result) -> exposure gain -> hue-preserving shoulder -> sRGB encoding.
  * The absolute LUT then supplies Fuji's tone curve and colour. Exposure: solved so the median brightness after the
  * Provia LUT matches the phone's own JPEG of the same frame (validated on Fujifilm X-T4 RAF + in-camera Provia JPEGs:
  * median-matched exposure lands within 0.05 EV of the best fit, ColorChecker mean dE ~3.5 vs 10.7 without the LUT;
@@ -36,7 +39,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val gains: FloatArray, val ccm: FloatArray, val shading: FloatArray? = null, val mapW: Int = 0, val mapH: Int = 0,
     )
 
-    class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long)
+    class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "")
 
     private val pool = Executors.newFixedThreadPool(threads)
     private val nThreads = threads
@@ -74,29 +77,368 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
 
     private fun gainOf(inp: Input, c: Int) = when (c) { 0 -> inp.gains[0]; 2 -> inp.gains[3]; else -> 0.5f * (inp.gains[1] + inp.gains[2]) }
 
+    /** WB gain x lens shading gain per colour (0 R, 1 G, 2 B) on a grid of 8x8-pixel blocks (the shading map is a smooth ~17x13 grid). */
+    private class Gains(val bw: Int, val bh: Int, val g: FloatArray)
+    private fun gainGrid(inp: Input): Gains {
+        val bw = (inp.w + 7) / 8; val bh = (inp.h + 7) / 8; val g = FloatArray(bw * bh * 3)
+        parallel(bh) { a, b -> for (by in a until b) for (bx in 0 until bw) for (c in 0 until 3) g[(by * bw + bx) * 3 + c] = shadingAt(inp, c, bx * 8 + 4, by * 8 + 4) * gainOf(inp, c) }
+        return Gains(bw, bh, g)
+    }
+
+    private fun scales(inp: Input) = FloatArray(4) { 1f / max(1f, inp.white - inp.black[it]) }
+
     /**
-     * Normalised, shading-corrected, white-balanced mosaic (each sample clipped at sensor saturation first).
-     * Shading is applied per 8x8 block centre (the map is a smooth ~17x13 grid).
+     * Normalised, shading-corrected, white-balanced mosaic. Values below the black level stay negative: clamping the
+     * noise at zero here leaves a positive offset that the WB gains and the matrix turn into a magenta/blue cast
+     * in the shadows. The clamp happens once, after the colour matrix.
      */
-    private fun mosaic(inp: Input): FloatArray {
-        val pat = pattern(inp.cfa); val m = FloatArray(inp.w * inp.h)
-        val scale = FloatArray(4) { 1f / max(1f, inp.white - inp.black[it]) }
-        val wb = FloatArray(3) { gainOf(inp, it) }
-        parallel((inp.h + 7) / 8) { a, b ->
+    private fun mosaic(inp: Input, gg: Gains): FloatArray {
+        val pat = pattern(inp.cfa); val m = FloatArray(inp.w * inp.h); val scale = scales(inp)
+        parallel(gg.bh) { a, b ->
             val blk = FloatArray(4)
-            for (by in a until b) for (bx in 0 until (inp.w + 7) / 8) {
-                for (p in 0 until 4) { val c = pat[p]; blk[p] = shadingAt(inp, c, bx * 8 + 4, by * 8 + 4) * wb[c] }
+            for (by in a until b) for (bx in 0 until gg.bw) {
+                for (p in 0 until 4) blk[p] = gg.g[(by * gg.bw + bx) * 3 + pat[p]]
                 for (y in by * 8 until min(inp.h, by * 8 + 8)) for (x in bx * 8 until min(inp.w, bx * 8 + 8)) {
                     val p = ((y and 1) shl 1) or (x and 1); val i = y * inp.w + x
-                    val v = ((inp.data[i].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
-                    m[i] = v.coerceIn(0f, 1f) * blk[p]
+                    m[i] = min(((inp.data[i].toInt() and 0xFFFF) - inp.black[p]) * scale[p], 1f) * blk[p]
                 }
             }
         }
         return m
     }
 
-    /** Saturation point after WB: the channel with the smallest gain clips first; clamp all three there (no pink highlights). */
+    /** bin (fractional) of the frame-wide colour statistics for log(u1 / u2) */
+    private fun gbin(t: Float) = ((t + 2f) * (GBINS / 4f)).coerceIn(0f, GBINS - 1f)
+
+    /** How clipped a sample is, from its share of the sensor range: 0 below [CLIP_LO], 1 from [CLIP_HI]. */
+    private fun clipW(f: Float): Float { val t = ((f - CLIP_LO) / (CLIP_HI - CLIP_LO)).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
+
+    /**
+     * Highlight reconstruction on the mosaic, per 2x2 quad.
+     *
+     * After white balance the three channels saturate at different levels (gain x shading), so a bright colour loses
+     * its channels one at a time. Clamping all three at the lowest of those levels keeps highlights neutral but
+     * throws away every channel that had not clipped yet: a lamp-lit red (R past the level, G and B far below) lost
+     * most of its red and came out pink. Here unclipped samples are kept as measured, and a clipped channel is rebuilt
+     * from the channels that did not clip:
+     *  - colour ratios: for each channel, the ratio to the other two among nearby pixels that were *about to clip in
+     *    that channel* (weighted by its sensor share ^8, per block of ~1/128 of the width, empty blocks filled from a
+     *    few coarser levels). With nothing near: the same statistic over the whole frame for pixels whose two known
+     *    channels have this pixel's ratio; with only one channel known: neutral.
+     *    Things that clip red are the colour of the things that nearly clip red (propagating the colour of the
+     *    unclipped surround into the clipped area, as in darktable's highlight reconstruction modes).
+     *  - never below the cube-root mean of the unclipped channels (darktable "inpaint opposed": no magenta when
+     *    green clips first), never below the measured value.
+     *  - this holds while one channel is at the top of the range. As a second one gets there the pixel rolls off to
+     *    neutral at its brightest level: a blown core is white, and the way there is smooth.
+     */
+    private fun highlights(inp: Input, m: FloatArray): Float {
+        val pat = pattern(inp.cfa); val scale = scales(inp); val w = inp.w
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val bq = (qw / 128).coerceIn(4, 32)
+        val gw = (qw + bq - 1) / bq; val gh = (qh + bq - 1) / bq
+        // per block, per channel c, per reference u (the other two, ascending): weight, weighted log(c / u)
+        val fld = FloatArray(gw * gh * 12)
+        // whole frame, per channel c, per bin of log(u1 / u2): weight, weighted log(c / u1)
+        val glob = FloatArray(3 * GBINS * 2)
+        val clipped = java.util.concurrent.atomic.AtomicInteger(); val bright = java.util.concurrent.atomic.AtomicInteger()
+        // quad -> per colour: largest sensor share [f] and mean value [v]
+        fun load(qx: Int, qy: Int, f: FloatArray, v: FloatArray) {
+            f.fill(0f); v.fill(0f)
+            val i0 = qy * 2 * w + qx * 2
+            for (p in 0 until 4) {
+                val i = i0 + (p and 1) + (p shr 1) * w; val c = pat[p]
+                val fr = ((inp.data[i].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                if (fr > f[c]) f[c] = fr
+                v[c] += if (c == 1) 0.5f * m[i] else m[i]
+            }
+        }
+        parallel(gh) { a, b ->
+            val f = FloatArray(3); val v = FloatArray(3); val l = FloatArray(3); var n = 0; var nb = 0; val gl = FloatArray(3 * GBINS * 2)
+            for (gy in a until b) for (qy in gy * bq until min(qh, gy * bq + bq)) for (qx in 0 until qw) {
+                load(qx, qy, f, v)
+                val fm = max(f[0], max(f[1], f[2]))
+                if (fm >= CLIP_LO) n++
+                if (fm >= FADE_FIRST) nb++
+                for (c in 0 until 3) l[c] = if (f[c] < CLIP_LO && v[c] > 1e-4f) ln(v[c]) else Float.NaN
+                val o = (gy * gw + qx / bq) * 12
+                for (c in 0 until 3) {
+                    if (l[c].isNaN()) continue
+                    val t = f[c] / CLIP_LO; val t2 = t * t; val t4 = t2 * t2; val wt = t4 * t4
+                    if (wt < 1e-7f) continue
+                    // a pair counts when both of its channels are unclipped: a white surface about to clip red has
+                    // already clipped green, and still says what red / blue is there
+                    val u1 = if (c == 0) 1 else 0; val u2 = if (c == 2) 1 else 2
+                    if (!l[u1].isNaN()) { fld[o + c * 4] += wt; fld[o + c * 4 + 1] += wt * (l[c] - l[u1]) }
+                    if (!l[u2].isNaN()) { fld[o + c * 4 + 2] += wt; fld[o + c * 4 + 3] += wt * (l[c] - l[u2]) }
+                    if (!l[u1].isNaN() && !l[u2].isNaN()) {
+                        val k = (c * GBINS + gbin(l[u1] - l[u2]).toInt()) * 2
+                        gl[k] += wt; gl[k + 1] += wt * (l[c] - l[u1])
+                    }
+                }
+            }
+            clipped.addAndGet(n); bright.addAndGet(nb)
+            synchronized(glob) { for (k in gl.indices) glob[k] += gl[k] }
+        }
+        if (bright.get() == 0) return 0f
+        // push: pooled sums per coarser level, [FILL_LEVELS] of them: colour is carried over a short distance only,
+        // so a blown white surface does not take the colour of a red one across the frame.
+        val lv = ArrayList<FloatArray>(); val lw = ArrayList<Int>(); val lh = ArrayList<Int>()
+        lv += fld; lw += gw; lh += gh
+        while (lv.size <= FILL_LEVELS && (lw.last() > 1 || lh.last() > 1)) {
+            val cw = lw.last(); val ch = lh.last(); val pw = (cw + 1) / 2; val ph = (ch + 1) / 2
+            val src = lv.last(); val dst = FloatArray(pw * ph * 12)
+            for (y in 0 until ch) for (x in 0 until cw) { val so = (y * cw + x) * 12; val d = ((y / 2) * pw + x / 2) * 12; for (k in 0 until 12) dst[d + k] += src[so + k] }
+            lv += dst; lw += pw; lh += ph
+        }
+        // per cell and ratio: weight and weight x log ratio, after the pull (a parent's say drops 4x per level)
+        var ew = FloatArray(lw.last() * lh.last() * 6); var es = FloatArray(ew.size)
+        run { val t = lv.last(); for (i in ew.indices) { ew[i] = t[i * 2]; es[i] = t[i * 2 + 1] } }
+        for (lev in lv.size - 2 downTo 0) {
+            val cw = lw[lev]; val ch = lh[lev]; val pw = lw[lev + 1]; val ph = lh[lev + 1]; val src = lv[lev]
+            val nw = FloatArray(cw * ch * 6); val ns = FloatArray(cw * ch * 6)
+            for (y in 0 until ch) for (x in 0 until cw) {
+                val px = ((x + 0.5f) / 2f - 0.5f).coerceIn(0f, pw - 1f); val py = ((y + 0.5f) / 2f - 0.5f).coerceIn(0f, ph - 1f)
+                val x0 = px.toInt(); val y0 = py.toInt(); val x1 = min(pw - 1, x0 + 1); val y1 = min(ph - 1, y0 + 1); val fx = px - x0; val fy = py - y0
+                val so = (y * cw + x) * 12; val eo = (y * cw + x) * 6
+                for (k in 0 until 6) {
+                    fun bil(t: FloatArray) = (t[(y0 * pw + x0) * 6 + k] * (1 - fx) + t[(y0 * pw + x1) * 6 + k] * fx) * (1 - fy) +
+                        (t[(y1 * pw + x0) * 6 + k] * (1 - fx) + t[(y1 * pw + x1) * 6 + k] * fx) * fy
+                    nw[eo + k] = src[so + k * 2] + 0.25f * bil(ew); ns[eo + k] = src[so + k * 2 + 1] + 0.25f * bil(es)
+                }
+            }
+            ew = nw; es = ns
+        }
+        val fw = ew; val fs = es
+        fun share(i: Int, p: Int) = ((inp.data[i].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+        parallel(qh) { a, b ->
+            val ws = FloatArray(4); val vs = FloatArray(4); val nv = FloatArray(4)          // per sample: clippedness, value, new value
+            val v = FloatArray(3); val rs = FloatArray(3); val kc = FloatArray(3); val sh = FloatArray(3); val est = FloatArray(3); val rho = FloatArray(6)
+            for (qy in a until b) for (qx in 0 until qw) {
+                val i0 = qy * 2 * w + qx * 2
+                var any = false
+                for (p in 0 until 4) { val f = share(i0 + (p and 1) + (p shr 1) * w, p); ws[p] = clipW(f); if (f >= FADE_FIRST) any = true }
+                if (!any) continue
+                // each colour as a reference: its samples weighted by how unclipped they are; kc = its best sample's clippedness
+                v.fill(0f); rs.fill(0f); kc.fill(1f)
+                for (p in 0 until 4) {
+                    val c = pat[p]; vs[p] = m[i0 + (p and 1) + (p shr 1) * w]; val r = 1f - ws[p] + 1e-3f
+                    v[c] += r * vs[p]; rs[c] += r; kc[c] = min(kc[c], ws[p])
+                }
+                for (c in 0 until 3) v[c] /= rs[c]
+                val gx = ((qx + 0.5f) / bq - 0.5f).coerceIn(0f, gw - 1f); val gy = ((qy + 0.5f) / bq - 0.5f).coerceIn(0f, gh - 1f)
+                val x0 = gx.toInt(); val y0 = gy.toInt()
+                val x1 = min(gw - 1, x0 + 1); val y1 = min(gh - 1, y0 + 1); val fx = gx - x0; val fy = gy - y0
+                for (c in 0 until 3) {
+                    est[c] = 0f
+                    val u1 = if (c == 0) 1 else 0; val u2 = if (c == 2) 1 else 2
+                    val r1 = 1f - kc[u1] + 1e-3f; val r2 = 1f - kc[u2] + 1e-3f
+                    val a1 = max(v[u1], 1e-5f); val a2 = max(v[u2], 1e-5f)
+                    // Nothing near to go by: what the frame's pixels of this colour (same u1 / u2) look like just
+                    // before they clip.
+                    var p1 = 0f; var p2 = 0f; var pc = 0f
+                    if (kc[u1] < 1f && kc[u2] < 1f) {
+                        val t = ln(a1 / a2); val gb = gbin(t) - 0.5f
+                        val b0 = gb.toInt().coerceIn(0, GBINS - 1); val b1 = min(GBINS - 1, b0 + 1); val bf = (gb - b0).coerceIn(0f, 1f)
+                        val wg = glob[(c * GBINS + b0) * 2] * (1 - bf) + glob[(c * GBINS + b1) * 2] * bf
+                        val sg = glob[(c * GBINS + b0) * 2 + 1] * (1 - bf) + glob[(c * GBINS + b1) * 2 + 1] * bf
+                        if (wg > 0f) { p1 = sg / wg; p2 = p1 + t; pc = (1f - kc[u1]) * (1f - kc[u2]) * wg / (wg + GLOBAL_MIN) }
+                    }
+                    for (j in 0 until 2) {
+                        val k = c * 2 + j
+                        fun bil(t: FloatArray) = (t[(y0 * gw + x0) * 6 + k] * (1 - fx) + t[(y0 * gw + x1) * 6 + k] * fx) * (1 - fy) +
+                            (t[(y1 * gw + x0) * 6 + k] * (1 - fx) + t[(y1 * gw + x1) * 6 + k] * fx) * fy
+                        rho[k] = (bil(fs) + FILL * pc * (if (j == 0) p1 else p2)) / (bil(fw) + FILL)
+                    }
+                    val fromRatio = exp((r1 * (ln(a1) + rho[c * 2]) + r2 * (ln(a2) + rho[c * 2 + 1])) / (r1 + r2))
+                    val cr = (r1 * Math.cbrt(a1.toDouble()).toFloat() + r2 * Math.cbrt(a2.toDouble()).toFloat()) / (r1 + r2)
+                    est[c] = max(fromRatio, cr * cr * cr)
+                }
+                var top = 0f
+                for (p in 0 until 4) { nv[p] = vs[p] + ws[p] * max(0f, est[pat[p]] - vs[p]); top = max(top, nv[p]) }
+                // One channel at the top of the sensor range and the others far from it: a saturated colour, kept. With
+                // two channels up there the colour cannot be told once they clip (two estimates from one channel
+                // disagree and band), so it rolls off to neutral at the brightest level, the way a highlight blows
+                // out - starting below the clip level, or a sky would turn white along a hard line.
+                // (shares averaged over the 3x3 quads around: per quad, sensor noise would dither the roll-off)
+                sh.fill(0f)
+                for (dy in -1..1) for (dx in -1..1) {
+                    val j0 = (qy + dy).coerceIn(0, qh - 1) * 2 * w + (qx + dx).coerceIn(0, qw - 1) * 2
+                    for (p in 0 until 4) sh[pat[p]] += min(share(j0 + (p and 1) + (p shr 1) * w, p), 1f) * (if (pat[p] == 1) 0.5f / 9f else 1f / 9f)
+                }
+                val first = max(sh[0], max(sh[1], sh[2])); val second = sh[0] + sh[1] + sh[2] - first - min(sh[0], min(sh[1], sh[2]))
+                val t1 = ((first - FADE_FIRST) / (CLIP_HI - FADE_FIRST)).coerceIn(0f, 1f); val t2 = ((second - FADE_SECOND) / (CLIP_HI - FADE_SECOND)).coerceIn(0f, 1f)
+                val fade = t1 * t1 * (3f - 2f * t1) * t2 * t2 * (3f - 2f * t2)
+                for (p in 0 until 4) {
+                    val o = nv[p] + fade * (top - nv[p])
+                    if (o != vs[p]) m[i0 + (p and 1) + (p shr 1) * w] = o
+                }
+            }
+        }
+        // Rim of a blown area: a clipped sample whose quad-mates lie outside it had nothing to be rebuilt from and is
+        // still at its own clip level (different per channel = a coloured outline). It belongs to the blown area: lift
+        // it to the clipped same-colour neighbours.
+        val fixes = java.util.Collections.synchronizedList(ArrayList<Pair<IntArray, FloatArray>>())
+        parallel(qh) { a, b ->
+            var idx = IntArray(256); var value = FloatArray(256); var n = 0
+            for (qy in max(1, a) until min(qh - 1, b)) for (qx in 1 until qw - 1) for (p in 0 until 4) {
+                val i = qy * 2 * w + qx * 2 + (p and 1) + (p shr 1) * w
+                if (share(i, p) < CLIP_HI) continue
+                var mx = 0f
+                for (dy in -2..2 step 2) for (dx in -2..2 step 2) { val j = i + dy * w + dx; if (j != i && share(j, p) >= CLIP_HI && m[j] > mx) mx = m[j] }
+                if (mx * 0.8f > m[i]) { if (n == idx.size) { idx = idx.copyOf(n * 2); value = value.copyOf(n * 2) }; idx[n] = i; value[n++] = mx }
+            }
+            if (n > 0) fixes += idx.copyOf(n) to value.copyOf(n)
+        }
+        for ((idx, value) in fixes) for (k in idx.indices) m[idx[k]] = value[k]
+        return clipped.get().toFloat() / (qw * qh)
+    }
+
+    /**
+     * Sensor noise from the frame itself: the two greens of a quad see the same light, so their difference is noise.
+     * Robust spread (median) per brightness bin, then variance = a * level + b (shot + read noise) in sensor-range units.
+     */
+    fun noiseModel(inp: Input): FloatArray {
+        val pat = pattern(inp.cfa); val scale = scales(inp)
+        val p1 = pat.indexOf(1); val p2 = pat.lastIndexOf(1)
+        val bins = Array(NOISE_BINS) { FloatArray(4096) }; val cnt = IntArray(NOISE_BINS); val sum = DoubleArray(NOISE_BINS)
+        val qw = inp.w / 2; val qh = inp.h / 2; val step = max(1, kotlin.math.sqrt(qw * qh / 400_000.0).toInt())
+        var qy = step / 2
+        while (qy < qh) {
+            var qx = (qy / step * 7) % step
+            while (qx < qw) {
+                val i0 = qy * 2 * inp.w + qx * 2
+                val a = ((inp.data[i0 + (p1 and 1) + (p1 shr 1) * inp.w].toInt() and 0xFFFF) - inp.black[p1]) * scale[p1]
+                val b = ((inp.data[i0 + (p2 and 1) + (p2 shr 1) * inp.w].toInt() and 0xFFFF) - inp.black[p2]) * scale[p2]
+                if (a < CLIP_LO && b < CLIP_LO) {
+                    val x = 0.5f * (a + b); val k = (kotlin.math.sqrt(max(x, 0f)) * NOISE_BINS).toInt().coerceIn(0, NOISE_BINS - 1)
+                    if (cnt[k] == bins[k].size) bins[k] = bins[k].copyOf(cnt[k] * 2)
+                    bins[k][cnt[k]++] = abs(a - b); sum[k] += x
+                }
+                qx += step
+            }
+            qy += step
+        }
+        var sw = 0.0; var sx = 0.0; var sy = 0.0; var sxx = 0.0; var sxy = 0.0
+        for (k in 0 until NOISE_BINS) {
+            if (cnt[k] < 300) continue
+            val d = bins[k].copyOf(cnt[k]); d.sort()
+            val sd = 1.4826f * d[cnt[k] / 2] / 1.41421f; val v = (sd * sd).toDouble(); val x = sum[k] / cnt[k]
+            val wt = cnt[k].toDouble() / max(v * v, 1e-16)            // relative error
+            sw += wt; sx += wt * x; sy += wt * v; sxx += wt * x * x; sxy += wt * x * v
+        }
+        val floor = (0.3f * scale[p1]).let { it * it }                 // quantisation
+        if (sw <= 0.0) return floatArrayOf(0f, floor)
+        val den = sw * sxx - sx * sx
+        var a = if (den > 1e-30) ((sw * sxy - sx * sy) / den) else 0.0
+        var b = (sy - a * sx) / sw
+        if (a < 0) { a = 0.0; b = sy / sw }
+        if (b < 0) { b = 0.0; a = if (sxx > 0) sxy / sxx else 0.0 }
+        return floatArrayOf(a.toFloat(), max(b.toFloat(), floor))
+    }
+
+    /**
+     * Demosaic, part 1, with chroma denoise. Green is interpolated at the red and blue sites (edge-directed) and [m]
+     * becomes the full-resolution green plane. Returned: the colour differences R-G and B-G, one per quad, at the
+     * red / blue sample positions; part 2 interpolates those.
+     *
+     * Under warm light the blue gain (~3x) and the colour matrix (blue row ~2.5 / -1.3) multiply the sensor noise several
+     * times in colour, far more than in brightness: blotchy colour noise the phone's own JPEG does not have. The
+     * colour differences are smoothed with an edge-avoiding a-trous filter (Dammertz et al. 2010, [LEVELS] levels of a
+     * 3x3 B-spline): neighbours count only if their green and both colour differences agree within the measured
+     * noise ([noiseModel]), so real colour edges stay. Green - and with it brightness detail and grain - is left alone;
+     * all of this happens before any clamp at black.
+     */
+    private fun chroma(inp: Input, m: FloatArray, gg: Gains, noise: FloatArray, strength: Float): Array<FloatArray> {
+        val pat = pattern(inp.cfa); val w = inp.w; val h = inp.h; val qw = w / 2; val qh = h / 2; val n = qw * qh
+        val pr = pat.indexOf(0); val pb = pat.indexOf(2); val p1 = pat.indexOf(1); val p2 = pat.lastIndexOf(1)
+        fun off(p: Int) = (p and 1) + (p shr 1) * w
+        val g = FloatArray(n); var cr = FloatArray(n); var cb = FloatArray(n)
+        fun at(x: Int, y: Int): Float {      // mirror at the borders keeping the CFA phase
+            var xx = x; var yy = y
+            if (xx < 0) xx = -xx; if (yy < 0) yy = -yy
+            if (xx >= w) xx = 2 * (w - 1) - xx; if (yy >= h) yy = 2 * (h - 1) - yy
+            return m[yy * w + xx]
+        }
+        val na = noise[0]; val nb = noise[1]
+        // Green at a red / blue site, edge-directed (Hamilton & Adams 1997): along the row and along the column, each
+        // the two neighbours' mean plus the site's own second difference; the direction with the smaller gradient
+        // wins, softly, and within the noise both count the same (no maze pattern in flat noisy areas).
+        fun greenAt(x: Int, y: Int, gn: Float): Float {
+            val c0 = m[y * w + x]
+            val a = at(x - 1, y); val b = at(x + 1, y); val c = at(x, y - 1); val d = at(x, y + 1)
+            val lh = 2f * c0 - at(x - 2, y) - at(x + 2, y); val lv = 2f * c0 - at(x, y - 2) - at(x, y + 2)
+            val dh = abs(a - b) + abs(lh); val dv = abs(c - d) + abs(lv)
+            val eps = 16f * gn * gn * (na * max(0.25f * (a + b + c + d) / gn, 0f) + nb) + 1e-12f
+            val wh = 1f / (dh * dh + eps); val wv = 1f / (dv * dv + eps)
+            var v = (wh * (0.5f * (a + b) + 0.25f * lh) + wv * (0.5f * (c + d) + 0.25f * lv)) / (wh + wv)
+            // next to a (rebuilt) highlight the second difference overshoots by whole stops: stay between the neighbours there
+            if (c0 > HL || a + b + c + d > 4f * HL) v = v.coerceIn(min(min(a, b), min(c, d)), max(max(a, b), max(c, d)))
+            return v
+        }
+        parallel(qh) { a, b ->
+            for (qy in a until b) for (qx in 0 until qw) {
+                val i0 = qy * 2 * w + qx * 2; val q = qy * qw + qx
+                val gn = gg.g[(min(gg.bh - 1, qy / 4) * gg.bw + min(gg.bw - 1, qx / 4)) * 3 + 1]
+                g[q] = 0.5f * (m[i0 + off(p1)] + m[i0 + off(p2)])
+                cr[q] = m[i0 + off(pr)] - greenAt(qx * 2 + (pr and 1), qy * 2 + (pr shr 1), gn)
+                cb[q] = m[i0 + off(pb)] - greenAt(qx * 2 + (pb and 1), qy * 2 + (pb shr 1), gn)
+            }
+        }
+        parallel(qh) { a, b ->
+            for (qy in a until b) for (qx in 0 until qw) { val i0 = qy * 2 * w + qx * 2; val q = qy * qw + qx; m[i0 + off(pr)] -= cr[q]; m[i0 + off(pb)] -= cb[q] }
+        }
+        if (strength <= 0f) return arrayOf(cr, cb)
+        var cr2 = FloatArray(n); var cb2 = FloatArray(n)
+        val ky = 1f / (KY * KY); val kc0 = 1f / (KC * KC * strength * strength)
+        for (level in 0 until LEVELS) {
+            val s = 1 shl level; val kc = kc0 * (1 shl level)      // the colour tolerance tightens as the noise goes
+            val src1 = cr; val src2 = cb; val dst1 = cr2; val dst2 = cb2
+            parallel(qh) { a, b ->
+                val tg = FloatArray(9); val t1 = FloatArray(9); val t2 = FloatArray(9)
+                for (qy in a until b) {
+                    val gRow = min(gg.bh - 1, qy / 4) * gg.bw
+                    for (qx in 0 until qw) {
+                        val q = qy * qw + qx; val g0 = g[q]; val c0 = src1[q]; val d0 = src2[q]
+                        var k = 0; var m1 = 0f; var m2 = 0f
+                        for (dy in -1..1) {
+                            val yy = (qy + dy * s).coerceIn(0, qh - 1) * qw
+                            for (dx in -1..1) {
+                                val j = yy + (qx + dx * s).coerceIn(0, qw - 1)
+                                tg[k] = g[j]; t1[k] = src1[j]; t2[k] = src2[j]
+                                val kw = KERNEL[k]; m1 += kw * t1[k]; m2 += kw * t2[k]; k++
+                            }
+                        }
+                        val go = (gRow + min(gg.bw - 1, qx / 4)) * 3
+                        val gr = gg.g[go]; val gn = gg.g[go + 1]; val gb = gg.g[go + 2]
+                        // noise of one green sample, and of the differences (0.34: what the interpolated green adds).
+                        // The red / blue level comes from the neighbourhood mean: taken from the pixel itself, pixels
+                        // that noise made brighter would get a wider tolerance than the darker ones, and the mean drifts.
+                        val vg = gn * gn * (na * max(g0 / gn, 0f) + nb)
+                        val vr = 0.53f * gr * gr * (na * max((g0 + m1) / gr, 0f) + nb) + 0.34f * vg
+                        val vb = 0.53f * gb * gb * (na * max((g0 + m2) / gb, 0f) + nb) + 0.34f * vg
+                        val ig = ky / (0.5f * vg); val ir = kc / vr; val ib = kc / vb
+                        var sw = 0f; var s1 = 0f; var s2 = 0f
+                        for (j in 0 until 9) {
+                            val dg = tg[j] - g0; val xg = dg * dg * ig
+                            val tgo = 1f - 0.25f * xg
+                            if (tgo <= 0f) continue
+                            val d1 = t1[j] - c0; val d2 = t2[j] - d0
+                            val t = tgo - 0.25f * (d1 * d1 * ir + d2 * d2 * ib)
+                            if (t <= 0f) continue
+                            val b2 = t * t; val wt = b2 * b2 * KERNEL[j]
+                            sw += wt; s1 += wt * t1[j]; s2 += wt * t2[j]
+                        }
+                        dst1[q] = s1 / sw; dst2[q] = s2 / sw
+                    }
+                }
+            }
+            cr = dst1; cb = dst2; cr2 = src1; cb2 = src2
+        }
+        return arrayOf(cr, cb)
+    }
+
+    /** Saturation point after WB (for the exposure statistics only): the channel with the smallest gain clips first. */
     private fun clipLevel(inp: Input) = minOf(gainOf(inp, 0), gainOf(inp, 1), gainOf(inp, 2))
 
     /**
@@ -150,25 +492,33 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /**
-     * Full develop. [half]: 2x2 superpixels (for very large sensors), else full-resolution Malvar-He-Cutler demosaic.
+     * Full develop. [half]: 2x2 superpixels (for very large sensors), else full resolution: Malvar-He-Cutler green, red
+     * and blue from interpolated (and denoised, strength [denoise]) colour differences.
      * Output ARGB, linear light encoded with the sRGB transfer function (no tone curve).
      */
-    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000): Output {
+    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f): Output {
         val t0 = System.currentTimeMillis()
-        val pat = pattern(inp.cfa); val clip = clipLevel(inp); val g = 2f.pow(ev); val cc = inp.ccm
+        val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
         fun pack(r: Float, gg: Float, b: Float): Int {
-            val rr = min(r, clip); val g2 = min(gg, clip); val bb = min(b, clip)
-            var R = (cc[0] * rr + cc[1] * g2 + cc[2] * bb) * g; var G = (cc[3] * rr + cc[4] * g2 + cc[5] * bb) * g; var B = (cc[6] * rr + cc[7] * g2 + cc[8] * bb) * g
-            // Clipping each channel at 1 on its own turned bright saturated colours (lamp-lit red) pink/white: where the
-            // brightest channel passes 1, scale all three together instead (hue kept, Lottes "max3"). The rest is unchanged.
+            var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * g; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * g; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * g
+            // Brighter than the output range: compress the brightest channel with a smooth shoulder and scale the other
+            // two with it, so the colour keeps its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its
+            // own turns bright saturated colours (lamp-lit red) pink, then white.
             val mx = max(R, max(G, B))
-            if (mx > 1f) { R /= mx; G /= mx; B /= mx }
+            if (mx > KNEE) { val k = (KNEE + (1f - KNEE) * (1f - exp(-(mx - KNEE) / (1f - KNEE)))) / mx; R *= k; G *= k; B *= k }
             fun q(v: Float) = encT[(v.coerceIn(0f, 1f) * ENC_N).toInt()]
             return (0xFF shl 24) or (q(R) shl 16) or (q(G) shl 8) or q(B)
         }
-        val m = mosaic(inp)
+        val gains = gainGrid(inp)
+        val m = mosaic(inp, gains)
+        val t1 = System.currentTimeMillis()
+        val clippedShare = highlights(inp, m)
+        val t2 = System.currentTimeMillis()
+        val noise = noiseModel(inp)
+        fun info(dn: String) = String.format(java.util.Locale.US, "clipped quads %.2f%% (rebuilt in %d ms) · noise var %.2e*x + %.2e · chroma denoise %s",
+            clippedShare * 100, t2 - t1, noise[0], noise[1], dn)
         if (half) {
             val ow = w / 2; val oh = h / 2; val out = IntArray(ow * oh)
             parallel(oh) { a, b ->
@@ -179,48 +529,72 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                     out[qy * ow + qx] = pack(s[0] / max(1, n[0]), s[1] / max(1, n[1]), s[2] / max(1, n[2]))
                 }
             }
-            return Output(ow, oh, out, ev, System.currentTimeMillis() - t0)
+            return Output(ow, oh, out, ev, System.currentTimeMillis() - t0, info("off (superpixels)"))
         }
+        val ch = chroma(inp, m, gains, noise, denoise)      // m is the green plane from here on
+        val t3 = System.currentTimeMillis()
+        val cr = ch[0]; val cb = ch[1]; val qw = w / 2; val qh = h / 2
+        val pr = pat.indexOf(0); val pb = pat.indexOf(2)
+        val rx = pr and 1; val ry = pr shr 1; val bx = pb and 1; val by = pb shr 1
         val out = IntArray(w * h)
+        // part 2: colour = green + the colour difference, interpolated between the quads' red / blue sample positions.
+        // Bilinear, each tap also weighted by how close the green at its position is to this pixel's green (joint
+        // bilateral upsampling, Kopf et al. 2007): colour does not bleed across an edge that green can see.
+        val na = noise[0]; val nb = noise[1]
         parallel(h) { a, b ->
-            for (y in a until b) for (x in 0 until w) {
-                fun v(dx: Int, dy: Int): Float {
-                    var xx = x + dx; var yy = y + dy
-                    // mirror at the borders keeping the CFA phase
-                    if (xx < 0) xx = -xx; if (yy < 0) yy = -yy
-                    if (xx >= w) xx = 2 * (w - 1) - xx; if (yy >= h) yy = 2 * (h - 1) - yy
-                    return m[yy * w + xx]
+            for (y in a until b) {
+                val yr = y - ry; val r0 = (if (yr < 0) 0 else yr shr 1).coerceAtMost(qh - 1); val r1 = if (yr < 0 || yr and 1 == 0) r0 else min(qh - 1, r0 + 1)
+                val yb = y - by; val b0 = (if (yb < 0) 0 else yb shr 1).coerceAtMost(qh - 1); val b1 = if (yb < 0 || yb and 1 == 0) b0 else min(qh - 1, b0 + 1)
+                val gRow = min(gains.bh - 1, y shr 3) * gains.bw
+                for (x in 0 until w) {
+                    val xr = x - rx; val c0 = (if (xr < 0) 0 else xr shr 1).coerceAtMost(qw - 1); val c1 = if (xr < 0 || xr and 1 == 0) c0 else min(qw - 1, c0 + 1)
+                    val xb = x - bx; val d0 = (if (xb < 0) 0 else xb shr 1).coerceAtMost(qw - 1); val d1 = if (xb < 0 || xb and 1 == 0) d0 else min(qw - 1, d0 + 1)
+                    val gv = m[y * w + x]
+                    val gn = gains.g[(gRow + min(gains.bw - 1, x shr 3)) * 3 + 1]
+                    val inv = 1f / (16f * gn * gn * (na * max(gv / gn, 0f) + nb) + 1e-12f)
+                    var sw = 0f; var sr = 0f
+                    for (k in 0 until 4) {
+                        val qy = if (k < 2) r0 else r1; val qx = if (k and 1 == 0) c0 else c1
+                        val d = m[(qy * 2 + ry) * w + qx * 2 + rx] - gv; val wt = 1f / (1f + d * d * inv)
+                        sw += wt; sr += wt * cr[qy * qw + qx]
+                    }
+                    val r = gv + sr / sw
+                    sw = 0f; sr = 0f
+                    for (k in 0 until 4) {
+                        val qy = if (k < 2) b0 else b1; val qx = if (k and 1 == 0) d0 else d1
+                        val d = m[(qy * 2 + by) * w + qx * 2 + bx] - gv; val wt = 1f / (1f + d * d * inv)
+                        sw += wt; sr += wt * cb[qy * qw + qx]
+                    }
+                    out[y * w + x] = pack(r, gv, gv + sr / sw)
                 }
-                val p = ((y and 1) shl 1) or (x and 1); val c = pat[p]
-                val c0 = v(0, 0)
-                val cross = v(-1, 0) + v(1, 0) + v(0, -1) + v(0, 1)
-                val far = v(-2, 0) + v(2, 0) + v(0, -2) + v(0, 2)
-                var r: Float; var gg: Float; var bl: Float
-                if (c == 1) {
-                    // green site: which colour sits left/right?
-                    val horiz = pat[((y and 1) shl 1) or ((x + 1) and 1)]
-                    val hz = v(-1, 0) + v(1, 0); val vt = v(0, -1) + v(0, 1)
-                    val diag = v(-1, -1) + v(1, -1) + v(-1, 1) + v(1, 1)
-                    val hFar = v(-2, 0) + v(2, 0); val vFar = v(0, -2) + v(0, 2)
-                    // MHC: colour in the row  = (5c - 1*diag - 1*hFar + 0.5*vFar + 4*hz) / 8 ; in the column: transposed
-                    val inRow = (5f * c0 - diag - hFar + 0.5f * vFar + 4f * hz) / 8f
-                    val inCol = (5f * c0 - diag - vFar + 0.5f * hFar + 4f * vt) / 8f
-                    gg = c0
-                    if (horiz == 0) { r = inRow; bl = inCol } else { bl = inRow; r = inCol }
-                } else {
-                    gg = (4f * c0 + 2f * cross - far) / 8f
-                    val diag = v(-1, -1) + v(1, -1) + v(-1, 1) + v(1, 1)
-                    val other = (6f * c0 + 2f * diag - 1.5f * far) / 8f
-                    if (c == 0) { r = c0; bl = other } else { bl = c0; r = other }
-                }
-                out[y * w + x] = pack(max(0f, r), max(0f, gg), max(0f, bl))
             }
         }
-        return Output(w, h, out, ev, System.currentTimeMillis() - t0)
+        return Output(w, h, out, ev, System.currentTimeMillis() - t0, info(if (denoise > 0f) "${t3 - t2} ms" else "off"))
     }
 
     companion object {
         private const val ENC_N = 16384
+        /** share of the sensor range from which a sample counts as clipping / fully clipped (the top is not linear) */
+        private const val CLIP_LO = 0.92f
+        private const val CLIP_HI = 0.98f
+        /** roll-off to white: from these shares of the sensor range for the highest and for the second-highest channel */
+        private const val FADE_FIRST = 0.75f
+        private const val FADE_SECOND = 0.6f
+        /** colour-ratio field: the weight a block needs before it stops leaning on its parent, and how many coarser levels fill in */
+        private const val FILL = 0.5f
+        private const val FILL_LEVELS = 3
+        private const val GBINS = 32
+        private const val GLOBAL_MIN = 20f
+        private const val NOISE_BINS = 24
+        /** chroma denoise: levels, and the tolerance (in noise sd) on green and on the colour differences */
+        private const val LEVELS = 5
+        private val KERNEL = floatArrayOf(1f, 2f, 1f, 2f, 4f, 2f, 1f, 2f, 1f)
+        private const val KY = 3f
+        private const val KC = 3f
+        /** white-balanced level from which the demosaic stops extrapolating (around the first channel's clip level) */
+        private const val HL = 0.9f
+        /** output shoulder starts here (linear) */
+        private const val KNEE = 0.9f
         fun enc(l: Float): Float { val v = l.coerceIn(0f, 1f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
