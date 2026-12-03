@@ -60,7 +60,9 @@ void main() {
     if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
     vec3 lin = toLin(c) * exp2(uExposure);
-    float m = max(max(c.r, c.g), c.b);
+    // "Clipped" uses the mean of the top two channels: a blown light (white or warm) has both high, while a saturated
+    // colour (sunlit red fabric: R at 1, G/B low) has one - boosting that and clipping per channel turned red to white.
+    float m = 0.5 * (max(max(c.r, c.g), c.b) + max(min(c.r, c.g), min(max(c.r, c.g), c.b)));
     // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
     // glints keep their original value, so sharp areas never glow or sparkle.
     float defocus = smoothstep(1.5, 8.0, abs(coc));
@@ -68,14 +70,21 @@ void main() {
     // the old gate boosted every clipped area, which washed out bright scenes.
     float boost = uHighlights * defocus * pow(smoothstep(0.88, 1.0, m), 3.0);
     if (boost > 0.0) {
-        // surround probed at a fixed fraction of the frame (10 px at the 1440 px preview), so export matches preview
+        // A light is small: brighter than (nearly) every probe on two rings around it (10 and 24 px at the 1440 px preview,
+        // scaled so export matches). An average let the borders of big blown areas (sunlit fabric, walls) pass,
+        // which boosted a band along every edge and melted whole surfaces into white.
         vec2 rr = 10.0 * max(uRes.x, uRes.y) / 1440.0 / uRes;
-        float ring = 0.0;
-        for (int i = 0; i < 8; i++) {
-            float a = float(i) * 0.785398;
-            ring += dot(texture(uImage, uv + vec2(cos(a), sin(a)) * rr).rgb, vec3(0.2126, 0.7152, 0.0722));
+        // 3rd-brightest of 16 probes: up to two neighbouring lights (string lights) are allowed, while any edge or
+        // corner of a large bright area covers 4+ probes.
+        vec3 top = vec3(0.0);
+        for (int i = 0; i < 16; i++) {
+            float a = float(i / 2) * 0.785398 + 0.39;
+            vec2 d = vec2(cos(a), sin(a)) * rr * (i % 2 == 0 ? 1.0 : 2.4);
+            float v = dot(texture(uImage, uv + d).rgb, vec3(0.2126, 0.7152, 0.0722));
+            top = v > top.x ? vec3(v, top.xy) : v > top.y ? vec3(top.x, v, top.y) : vec3(top.xy, max(top.z, v));
         }
-        float isolated = smoothstep(0.12, 0.35, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring / 8.0);
+        float ring = top.z;
+        float isolated = smoothstep(0.06, 0.22, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring);
         lin *= 1.0 + 12.0 * boost * isolated;
     }
     o = vec4(lin, coc);
