@@ -441,7 +441,7 @@ class EditorActivity : Activity() {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
                 setPadding((4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt())
                 background = if (on) roundBg(Color.argb(70, 255, 255, 255), 14f) else null
-                setOnClickListener { selectLens(l) }
+                setOnClickListener { selectLens(l); getSharedPreferences("camraw", MODE_PRIVATE).edit().putString("lens", l.id).apply() }   // camera default
             }
             item.addView(ImageView(this).apply {
                 setImageBitmap(lensBitmap(l.id)); scaleType = ImageView.ScaleType.FIT_CENTER

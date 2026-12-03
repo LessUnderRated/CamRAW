@@ -37,6 +37,8 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     class Input(
         val w: Int, val h: Int, val data: ShortArray, val cfa: Int, val black: FloatArray, val white: Float,
         val gains: FloatArray, val ccm: FloatArray, val shading: FloatArray? = null, val mapW: Int = 0, val mapH: Int = 0,
+        /** A merged burst (RawMerge) is stored scaled up for precision; the DNG divides by this to the sensor's levels. */
+        val dngDiv: Int = 1,
     )
 
     class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "")

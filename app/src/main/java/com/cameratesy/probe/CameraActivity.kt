@@ -63,7 +63,9 @@ class CameraActivity : Activity() {
         const val BURST_MAX = 8
         /** RAW: share of the picture that may be saturated on the sensor before the frame is shot again darker */
         const val RAW_CLIP_OK = 0.003f
-        const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2 }
+        const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
+        /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
+        const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6 }
 
     private val ui = Handler(Looper.getMainLooper())
     private val camThread = HandlerThread("camera").apply { start() }
@@ -153,7 +155,9 @@ class CameraActivity : Activity() {
             mode = if (sp.contains("mode")) sp.getInt("mode", MODE_HDR) else if (sp.getBoolean("burst", true)) MODE_HDR else MODE_SINGLE
         }
         lenses = Lens.loadAll(this)
-        lens = lenses.firstOrNull { it.id == Shared.lensId } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
+        // the last lens picked (camera or editor), kept across app restarts
+        val lastLens = getSharedPreferences("camraw", MODE_PRIVATE).getString("lens", null) ?: Shared.lensId
+        lens = lenses.firstOrNull { it.id == lastLens } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
         lens?.let { params.applyLens(it) }
         Shared.params?.let { params.copyFrom(it) }
         buildUi()
@@ -291,9 +295,9 @@ class CameraActivity : Activity() {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((4 * dp).toInt(), Color.argb(160, 255, 255, 255)) }
             setOnClickListener { takePicture() }
         }
-        val probe = pill("HDR+", 13f) {
+        val probe = pill("HDR", 13f) {
             mode = (mode + 1) % 3; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr()
-            toast(listOf("HDR+ burst", "Single shot", "RAW · Fuji film curves on the linear sensor data")[mode])
+            toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data")[mode])
             camH.post { if (device != null) startSession() }
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -369,6 +373,7 @@ class CameraActivity : Activity() {
 
     private fun selectLens(l: Lens) {
         lens = l
+        getSharedPreferences("camraw", MODE_PRIVATE).edit().putString("lens", l.id).apply()
         val keepMapping = params.mapping; val keepRange = params.range; val keepScale = params.depthScale; val keepView = params.view
         params.applyLens(l)
         params.mapping = keepMapping; params.range = keepRange; params.depthScale = keepScale; params.view = keepView
@@ -459,6 +464,10 @@ class CameraActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // back from the editor: follow a lens picked there
+        getSharedPreferences("camraw", MODE_PRIVATE).getString("lens", null)?.let { id ->
+            if (id != lens?.id) lenses.firstOrNull { it.id == id }?.let { selectLens(it) }
+        }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.CAMERA), 1)
         else if (camSurface != null && device == null) openCamera()
@@ -483,7 +492,7 @@ class CameraActivity : Activity() {
             .maxByOrNull { it.width.toLong() * it.height }
         yuvReader = yuvSize?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.YUV_420_888, BURST_MAX + 2) }
         rawReader = if (chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true)
-            map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 2) }
+            map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) }
         else null
         manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
         mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
@@ -505,13 +514,13 @@ class CameraActivity : Activity() {
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
-        if (mode == MODE_RAW && rr != null) {
+        if ((mode == MODE_RAW || mode == MODE_HDR) && rr != null) {
             val rb = base + OutputConfiguration(rr.surface)
             val ok = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, rb, exec, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
-            if (ok) { base = rb; rawSession = true } else toast("RAW not supported here — single shot")
+            if (ok) { base = rb; rawSession = true } else if (mode == MODE_RAW) toast("RAW not supported here — single shot")
         } else if (mode == MODE_RAW) toast("No RAW on this camera — single shot")
-        if (burstOn && yr != null) {
+        if (burstOn && yr != null && !rawSession) {
             val yb = listOf(OutputConfiguration(surf), OutputConfiguration(yr.surface))
             val ok = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, yb, exec, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
@@ -619,7 +628,7 @@ class CameraActivity : Activity() {
 
     private fun takePicture() {
         if (burstSession) { takeBurst(); return }
-        if (rawSession) { takeRaw(); return }
+        if (rawSession) { takeRaw(mode == MODE_HDR); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
         AppLog.log(this, String.format(Locale.US, "SINGLE capture · zoom %.2f · preview AE %.2f ms ISO %d · live clip %.2f%%", zoom, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100))
         val eq = baseEq * zoom
@@ -762,7 +771,8 @@ class CameraActivity : Activity() {
      * has saturated areas inside the picture, the RAW is shot again 1-3 EV under it - lower ISO first (same light on
      * the sensor, more headroom), then a shorter time - and the develop brightens that frame back.
      */
-    private fun takeRaw() {
+    /** RAW capture; [hdr]: then a burst at the chosen exposure, merged on the RAW data (RawMerge) before the develop. */
+    private fun takeRaw(hdr: Boolean = false) {
         val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = rawReader ?: return
         if (burstBusy) return; burstBusy = true
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
@@ -772,7 +782,7 @@ class CameraActivity : Activity() {
         val crop = (z / native).coerceAtLeast(1f)
         val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
-        AppLog.log(this, String.format(Locale.US, "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
+        AppLog.log(this, String.format(Locale.US, (if (hdr) "HDR " else "") + "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
             z, crop, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100, manualSensor))
         var jpeg: ByteArray? = null; var rawImg: Image? = null; var rawRes: TotalCaptureResult? = null
         var shot = 0                                   // RAW frames requested so far
@@ -781,7 +791,14 @@ class CameraActivity : Activity() {
         val done = java.util.concurrent.atomic.AtomicBoolean(false)
         var onRaw: () -> Unit = {}
         var watchdog = Runnable {}
-        fun stopReaders() { camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null }
+        // HDR merge state: frames after the reference go straight to the merger (one worker, frames dropped once added)
+        var merger: RawMerge? = null; var mergeWant = 0; var mergeGot = 0; var mergeU = 1f; var mergeRes: TotalCaptureResult? = null
+        val mergeExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val mergeDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun stopReaders() {
+            camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null
+            try { while (true) (rr.acquireNextImage() ?: break).close() } catch (_: Throwable) {}     // nothing stale for the next shot
+        }
         fun openJpeg() {
             if (!done.compareAndSet(false, true)) return
             stopReaders()
@@ -860,6 +877,40 @@ class CameraActivity : Activity() {
                 } finally { ui.post { burstBusy = false } }
             }.start()
         }
+        /** HDR: the merged burst, developed like a single RAW frame (merge worker thread). */
+        fun mergedFinish() {
+            if (!mergeDone.compareAndSet(false, true)) return
+            val m = merger ?: return
+            val inp = try { m.result() } catch (t: Throwable) { CrashLog.record(this, t, "RAW merge failed"); null } finally { m.close() }
+            AppLog.log(this, String.format(Locale.US, "HDR merged %d RAW frames · average %.2f frames per pixel", m.frames, m.meanFrames()))
+            inp?.let { finish(it, mergeU, mergeRes) } ?: toast("HDR merge failed")
+            mergeExec.shutdown()
+        }
+        /** The exposure is settled on [inp]: RAW develops it; HDR first shoots more frames like it and merges them. */
+        fun settle(inp: RawDevelop.Input, u: Float, res: TotalCaptureResult?) {
+            val e = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME); val iso = res?.get(CaptureResult.SENSOR_SENSITIVITY)
+            if (!hdr || !manualSensor || res == null || e == null || iso == null || e <= 0 || iso <= 0) { finish(inp, u, res); return }
+            val n = if (e >= 33_000_000L || u >= 3.9f) RAW_HDR_MAX else RAW_HDR_N
+            merger = RawMerge(inp); mergeWant = n - 1; mergeU = u; mergeRes = res
+            AppLog.log(this, String.format(Locale.US, "HDR burst · %d more RAW frames at %.2f ms ISO %d", n - 1, e / 1e6, iso))
+            toast("HDR · $n RAW frames")
+            camH.removeCallbacks(watchdog); camH.postDelayed(watchdog, 4000L + n * 1500L)
+            try {
+                s.captureBurst(List(n - 1) {
+                    d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(rr.surface); common()
+                        set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, e); set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(e, 33_333_333L))
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                        lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
+                    }.build()
+                }, null, camH)
+            } catch (t: Throwable) {
+                AppLog.log(this, "HDR burst not started: ${t.message}"); merger?.close(); merger = null; finish(inp, u, res)
+            }
+        }
         /** RAW frame number shot + 1: the first with the JPEG on auto-exposure, later ones RAW only at [e] ns, ISO [iso]. */
         fun shoot(e: Long, iso: Int) {
             shot++; val n = shot; val first = n == 1
@@ -911,24 +962,25 @@ class CameraActivity : Activity() {
             if (prev != null && c[0] > 0.75f * bestClip) {
                 // much less exposure, about as much saturated: a light source, not a lit surface. Keep the cleaner frame.
                 AppLog.log(this, "RAW: under-exposing did not help (light source in frame), keeping the previous frame")
-                finish(prev, bestUnder, bestRes); return
+                settle(prev, bestUnder, bestRes); return
             }
             best = inp; bestClip = c[0]; bestUnder = under; bestRes = res
             val manual = manualSensor && expR > 0 && isoR > 0
-            if (!manual || shot >= 3 || under > 7.9f || c[0] < RAW_CLIP_OK) { finish(inp, under, res); return }
+            if (!manual || shot >= 3 || under > 7.9f || c[0] < RAW_CLIP_OK) { settle(inp, under, res); return }
             // far over (large areas, or two colours gone): 2 EV at once, else 1 EV; at most 3 EV in total
             val f = minOf(8f / under, if (c[0] > 0.02f || c[1] > RAW_CLIP_OK) 4f else 2f)
             val iso = Math.round(isoR / f).coerceIn(minOf(isoMin, isoR), isoR)
             val lo = minOf(range?.lower ?: 1L, expR)
             val e = (expR * (isoR.toDouble() / f / iso)).toLong().coerceIn(lo, expR)
             val got = (expR.toDouble() * isoR / (e.toDouble() * iso)).toFloat()
-            if (got < 1.3f) { AppLog.log(this, "RAW: sensor already at its minimum exposure"); finish(inp, under, res); return }
+            if (got < 1.3f) { AppLog.log(this, "RAW: sensor already at its minimum exposure"); settle(inp, under, res); return }
             under *= got
             toast(String.format(Locale.US, "Highlights clipped — RAW again %.0f EV darker", -kotlin.math.log2(under)))
             shoot(e, iso)
         }
         watchdog = Runnable {
             if (done.get()) return@Runnable
+            if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); mergeExec.execute { mergedFinish() }; return@Runnable }
             AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
             val b = best
             if (b != null && jpeg != null) finish(b, bestUnder, bestRes)
@@ -941,7 +993,20 @@ class CameraActivity : Activity() {
         }, camH)
         rr.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null }
-            if (img != null) { rawImg?.close(); rawImg = img; onRaw() }
+            if (img == null) return@setOnImageAvailableListener
+            val m = merger
+            if (m != null) {
+                if (mergeGot >= mergeWant || done.get()) { img.close(); return@setOnImageAvailableListener }
+                mergeGot++
+                val data = try { rawData(img) } catch (t: Throwable) { null } finally { img.close() }
+                val last = mergeGot == mergeWant
+                mergeExec.execute {
+                    if (data != null && !mergeDone.get()) try { AppLog.log(this, "HDR merge " + m.add(data)) } catch (t: Throwable) { AppLog.log(this, "HDR merge frame failed: ${t.message}") }
+                    if (last) mergedFinish()
+                }
+                return@setOnImageAvailableListener
+            }
+            rawImg?.close(); rawImg = img; onRaw()
         }, camH)
         shoot(0L, 0)
     }
@@ -956,7 +1021,9 @@ class CameraActivity : Activity() {
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
         val buf = java.nio.ByteBuffer.allocateDirect(inp.w * inp.h * 2).order(java.nio.ByteOrder.nativeOrder())
-        buf.asShortBuffer().put(inp.data); buf.rewind()
+        if (inp.dngDiv > 1) { val sb = buf.asShortBuffer(); val d = inp.dngDiv; for (v in inp.data) sb.put((((v.toInt() and 0xFFFF) + d / 2) / d).toShort()) }
+        else buf.asShortBuffer().put(inp.data)
+        buf.rewind()
         android.hardware.camera2.DngCreator(chars, res).use { dng ->
             dng.setOrientation(when (sensorOrientation) { 90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90; 180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
                 270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270; else -> android.media.ExifInterface.ORIENTATION_NORMAL })
@@ -966,11 +1033,18 @@ class CameraActivity : Activity() {
     }
 
     /** RAW_SENSOR image + its capture result -> RawDevelop input (black/white level, WB gains, colour matrix, shading map). */
-    private fun rawInput(img: Image, res: TotalCaptureResult): RawDevelop.Input {
+    /** The RAW_SENSOR image's samples, row by row. */
+    private fun rawData(img: Image): ShortArray {
         val w = img.width; val h = img.height; val pl = img.planes[0]
         val buf = pl.buffer.order(java.nio.ByteOrder.nativeOrder()); val rs = pl.rowStride
         val data = ShortArray(w * h)
         for (y in 0 until h) { buf.position(y * rs); buf.asShortBuffer().get(data, y * w, w) }
+        return data
+    }
+
+    private fun rawInput(img: Image, res: TotalCaptureResult): RawDevelop.Input {
+        val w = img.width; val h = img.height
+        val data = rawData(img)
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
         require(cfa in 0..3) { "unsupported CFA $cfa" }
         val black = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL)?.takeIf { it.size == 4 }
@@ -1040,7 +1114,7 @@ class CameraActivity : Activity() {
     }
 
     private fun styleHdr() {
-        hdrBtn.text = listOf("HDR+", "1×", "RAW")[mode]
+        hdrBtn.text = listOf("HDR", "1×", "RAW")[mode]
         (hdrBtn.background as? GradientDrawable)?.setColor(if (mode != MODE_SINGLE) accent else Color.argb(120, 0, 0, 0))
     }
 
