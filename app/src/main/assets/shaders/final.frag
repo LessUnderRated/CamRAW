@@ -54,29 +54,33 @@ float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 1
 // The bokeh pass reads colour from a mip level sized to its tap spacing; at large blur the level's texels show as faint
 // blotches about a tenth of the blur radius across (the photo's grain, averaged into a coarser pattern). Smooth them
 // over that scale, only with neighbours at the same blur, so in-focus edges next to the background stay put.
-vec3 smoothFetch(vec2 uv, float coc) {
-    vec3 c = texture(uBokeh, uv).rgb;
+// Returns rgb and (alpha) the share of the photo's grain variance left after the gather and this smoothing.
+vec4 smoothFetch(vec2 uv, float coc) {
+    vec4 c0 = texture(uBokeh, uv);
+    vec3 c = c0.rgb;
     float a = abs(coc);
-    if (a < 1.5) return c;
+    if (a < 1.5) return c0;
     float rad = clamp(0.1 * a, 1.0, 12.0);
-    vec3 acc = c; float wsum = 1.0;
+    vec3 acc = c; float wsum = 1.0, w2 = 1.0;
     for (int i = 0; i < 12; i++) {
         float t = (float(i) + 0.5) / 12.0;
         float ang = float(i) * 2.39996;
         vec2 q = uv + vec2(cos(ang), sin(ang)) * rad * sqrt(t) / uRes;
         float cn = texture(uSrc, q).a;
         float w = (1.0 - smoothstep(0.15, 0.35, abs(cn - coc) / a)) * step(0.0, cn * coc);
-        acc += w * texture(uBokeh, q).rgb; wsum += w;
+        acc += w * texture(uBokeh, q).rgb; wsum += w; w2 += w * w;
     }
-    return mix(c, acc / wsum, smoothstep(1.5, 6.0, a));
+    float t = smoothstep(1.5, 6.0, a);
+    // mix of the pixel and a weighted mean that contains it (weight 1): independent neighbours, same grain left
+    float k = c0.a * ((1.0 - t) * (1.0 - t) + t * t * w2 / (wsum * wsum) + 2.0 * t * (1.0 - t) / wsum);
+    return vec4(mix(c, acc / wsum, t), k);
 }
 
-vec3 addGrain(vec3 s, float coc) {
-    float r = abs(coc) * uSrcPx;                                   // blur radius in source pixels
-    if (uNoiseAmt <= 0.0 || r < 0.5) return s;
-    // share of the grain's variance the blur removed: averaging over pi r^2 keeps area/(pi r^2) of it
-    vec2 keep = clamp(uGrainArea / (3.14159 * r * r), 0.0, 1.0);
-    vec2 m = sqrt(1.0 - keep) * uNoiseAmt;
+// [keep]: share of the grain's variance the blur left (from the bokeh gather); the rest is put back, so the grain is
+// the same at every depth - also just off the focus plane, where a blur of a pixel or two already averages it away.
+vec3 addGrain(vec3 s, float keep) {
+    if (uNoiseAmt <= 0.0 || keep > 0.999) return s;
+    vec2 m = vec2(sqrt(max(1.0 - keep, 0.0)) * uNoiseAmt);
     vec3 g = (texture(uGrainTex, gl_FragCoord.xy * uGrainScale).rgb * 255.0 - 128.0) / 32.0;
     float x = clamp(dot(s, vec3(0.2126, 0.7152, 0.0722)) * 8.0 - 0.5, 0.0, 7.0);
     int i0 = int(floor(x)); int i1 = min(i0 + 1, 7);
@@ -128,7 +132,8 @@ void main() {
     float coc = texture(uSrc, uv).a;
     vec2 cpos = uv - 0.5;
     vec2 dr = cpos * uLateral * 0.006;
-    vec3 col = smoothFetch(uv, coc);
+    vec4 sf = smoothFetch(uv, coc);
+    vec3 col = sf.rgb; float keep = sf.a;
     if (abs(uLateral) > 1e-3) {
         col.r = smoothFetch(uv + dr, texture(uSrc, uv + dr).a).r;
         col.b = smoothFetch(uv - dr, texture(uSrc, uv - dr).a).b;
@@ -143,12 +148,12 @@ void main() {
     col *= mix(1.0, cos4, uVignette);
     vec3 s;
     if (uAbs > 0.5) {
-        s = addGrain(toSrgb(col), coc);                    // the film curve does the highlight roll-off
+        s = addGrain(toSrgb(col), keep);                    // the film curve does the highlight roll-off
         vec3 base = lutOf(uLutBase, s);
         s = uSimAmt > 0.001 ? mix(base, lut(s), uSimAmt) : base;
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
     } else {
-        s = addGrain(toSrgb(shoulder(col)), coc);
+        s = addGrain(toSrgb(shoulder(col)), keep);
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }

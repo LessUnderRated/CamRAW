@@ -240,7 +240,7 @@ class GlRenderer(private val ctx: Context) {
         pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
             "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp,
-            "uOnion" to p.onion, "uApod" to p.apod, "uSqueeze" to p.squeeze, "uAstig" to p.astig), rows)
+            "uOnion" to p.onion, "uApod" to p.apod, "uSqueeze" to p.squeeze, "uAstig" to p.astig, "uGrainA" to grainAreaPx(w)), rows)
 
         val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
@@ -262,6 +262,12 @@ class GlRenderer(private val ctx: Context) {
             "uGrain" to p.grain, "uSeed" to 3.1f) + noiseUniforms(w), rows)
 
         Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+    }
+
+    /** Correlation area of the photo's luma grain in render pixels (the bokeh pass's grain bookkeeping). */
+    private fun grainAreaPx(w: Int): Float {
+        val srcPx = if (srcWidth > 0) srcWidth.toFloat() / w else 1f
+        return maxOf(1f, 4f * Math.PI.toFloat() * noise.ySize * noise.ySize) / (srcPx * srcPx)
     }
 
     private fun noiseUniforms(w: Int): Map<String, Any> {

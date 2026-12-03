@@ -22,6 +22,9 @@ uniform float uOnion;        // 0..1 onion-ring texture inside bokeh (aspherical
 uniform float uApod;         // 0..1 apodization (soft, feathered disc edge)
 uniform float uSqueeze;      // anamorphic squeeze (1 = spherical, 1.33/2.0 = oval discs)
 uniform float uAstig;        // 0..1 off-axis astigmatism (tangential stretch toward the edge)
+// Grain bookkeeping: alpha = share of the photo's grain variance this pixel still has after the gather (1 = all of it),
+// so the final pass puts back exactly what was averaged away. uGrainA: correlation area of the grain in render px^2.
+uniform float uGrainA;
 out vec4 o;
 
 const float GA = 2.39996323;
@@ -64,6 +67,8 @@ void main() {
     float cp = cen.a;
     float R = texture(uTileMax, uv).r;
     if (R < 0.6 && uDisp < 0.3) { o = vec4(cen.rgb, 1.0); return; }
+    float gA = max(uGrainA, 1.0);
+    float bgK = 0.0, fgK = 0.0;      // sum of w^2 * (variance kept by the mip level read), green channel
     R = max(R + abs(uDisp), 1.0);
 
     vec2 fieldScale = vec2(uRes.x / uRes.y, 1.0) / length(vec2(uRes.x / uRes.y, 1.0));
@@ -89,6 +94,7 @@ void main() {
         // read full detail; strongly defocused ones read the footprint-averaged colour.
         float tl = i == 0 ? 0.0 : clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
         vec4 s = vec4(textureLod(uSrc, suv, tl).rgb, c);
+        float kl = gA / (gA + exp2(2.0 * tl) - 1.0);        // a mip texel averages 4^tl pixels
         float d = length(off);
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
         vec2 q = (suv * 2.0 - 1.0) * fieldScale;
@@ -109,15 +115,21 @@ void main() {
         if (c < cp - 1.0) {
             fgC += s.rgb * w;
             fgW += w;
+            fgK += w.g * w.g * kl;
             fgA += w * tapArea;
         } else {
             float vis = (c > cp + 1.0) ? clamp(abs(cp) - d + 1.0, 0.0, 1.0) : 1.0;
             bgC += s.rgb * w * vis;
             bgW += w * vis;
+            bgK += w.g * w.g * vis * vis * kl;
         }
     }
     vec3 bg = mix(cen.rgb, bgC / max(bgW, vec3(1e-8)), step(vec3(1e-8), bgW));
     vec3 fg = fgC / max(fgW, vec3(1e-8));
     vec3 a = clamp(fgA, 0.0, 1.0);
-    o = vec4(mix(bg, fg, a), 1.0);
+    // variance of a weighted mean of independent samples: sum w^2 k / (sum w)^2; background and foreground mix by a
+    float kb = bgW.g > 1e-8 ? bgK / (bgW.g * bgW.g) : 1.0;
+    float kf = fgW.g > 1e-8 ? fgK / (fgW.g * fgW.g) : 1.0;
+    float keep = clamp((1.0 - a.g) * (1.0 - a.g) * kb + a.g * a.g * kf, 0.0, 1.0);
+    o = vec4(mix(bg, fg, a), keep);
 }
