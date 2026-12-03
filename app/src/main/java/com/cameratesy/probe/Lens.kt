@@ -69,6 +69,7 @@ data class LensParams(
     var streak: Float = 0f, var haze: Float = 0f, var warm: Float = 0f, var distort: Float = 0f, var field: Float = 0f,
     var astig: Float = 0f, var onion: Float = 0f, var apod: Float = 0f, var squeeze: Float = 1f,
     var sim: Int = 0, var simAmt: Float = 0f, var chrome: Float = 0f, var chromeBlue: Float = 0f,
+    var sensorGrain: Float = 1f,   // the photo's own measured grain put back where the blur removed it (0 = blurred areas go smooth)
     var colorMatch: Float = 1f,    // RAW: how much of the phone JPEG's colour the develop takes (0 camera matrix only, 1 matched)
 ) {
     fun applyLens(l: Lens) {
@@ -90,7 +91,7 @@ fun LensParams.copyFrom(s: LensParams) {
     disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
     flare = s.flare; ghosts = s.ghosts; halo = s.halo; coat = s.coat; stars = s.stars; streak = s.streak; haze = s.haze
     warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt; chrome = s.chrome; chromeBlue = s.chromeBlue
-    colorMatch = s.colorMatch
+    colorMatch = s.colorMatch; sensorGrain = s.sensorGrain
 }
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */

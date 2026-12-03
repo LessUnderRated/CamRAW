@@ -388,7 +388,7 @@ class EditorActivity : Activity() {
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
-        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FILM", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
+        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FILM", "COLOR", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
             tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
                 tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
@@ -469,6 +469,11 @@ class EditorActivity : Activity() {
     )
 
     private val pm5 = listOf("-1", "-0.5", "0", "+0.5", "+1")
+    // Two different grains: FILM GRAIN is added on top; SENSOR GRAIN is the photo's own noise put back where the blur
+    // smoothed it away (at 0 the blurred areas go clean, the sharp ones keep whatever noise the photo has).
+    private val filmGrain = Ctl("FILM GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }, labels = listOf("off", "", "weak", "", "strong"))
+    private val sensorGrain = Ctl("SENSOR GRAIN", get = { it.sensorGrain }, set = { p, v -> p.sensorGrain = v }, labels = listOf("off", "25", "50", "75", "100"),
+        fmt = { if (it < 0.01f) "off · blurred areas smooth" else String.format(Locale.US, "%.0f%% of the photo's grain in the blur", it * 100) })
 
     private fun controls(tab: String): List<Ctl> = when (tab) {
         "BLUR" -> listOf(
@@ -504,8 +509,10 @@ class EditorActivity : Activity() {
                 fmt = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }),
             Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
             Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
-            Ctl("GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }, labels = listOf("off", "", "weak", "", "strong")),
-            // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
+            filmGrain, sensorGrain,
+        )
+        // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
+        "COLOR" -> listOf(
             Ctl("COLOR MATCH", 0f, 2f, 1f, listOf("RAW", "50", "100", "150", "200"), { it.colorMatch }, { p, v -> p.colorMatch = v },
                 fmt = { if (!matchAvail) "RAW shots only" else String.format(Locale.US, "%.0f%% of the phone's colour", it * 100) }),
         )
@@ -531,7 +538,7 @@ class EditorActivity : Activity() {
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
             Ctl("BLOOM", get = { it.bloom }, set = { p, v -> p.bloom = v }),
             Ctl("VIGNETTE", get = { it.vignette }, set = { p, v -> p.vignette = v }),
-            Ctl("GRAIN", get = { it.grain }, set = { p, v -> p.grain = v }),
+            filmGrain, sensorGrain,
         )
         // Depth controls: each corresponds to a documented knob (Adobe Lens Blur, Depth Pro 2 README, joint bilateral upsampling).
         "DEPTH" -> listOf(
