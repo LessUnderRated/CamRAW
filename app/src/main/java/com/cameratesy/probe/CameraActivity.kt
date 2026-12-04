@@ -1095,7 +1095,6 @@ class CameraActivity : Activity() {
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}
-                    if (rres != null) try { AppLog.log(this, "RAW saved " + saveRawDng(inp, meta(rres), rch)) } catch (t: Throwable) { AppLog.log(this, "DNG save failed: ${t.message}") }
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
@@ -1170,7 +1169,7 @@ class CameraActivity : Activity() {
             val img = rawImg ?: return; val res = rawRes ?: return
             if (jpeg == null || done.get()) return
             rawImg = null; rawRes = null
-            val inp = try { rawInput(img, meta(res), rch) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed"); null } finally { img.close() }
+            val inp = try { rawInput(img, meta(res), rch).let { i -> if (phys != null) teleWb(i, res, rch) else i } } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed"); null } finally { img.close() }
             if (inp == null) {
                 best?.let { finish(it, bestUnder, bestRes) } ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg() }
                 return
@@ -1238,28 +1237,6 @@ class CameraActivity : Activity() {
         shoot(0L, 0)
     }
 
-    /** The RAW frame as a DNG (DngCreator: the camera's own colour matrices, WB, shading map) in Pictures/CamRaw. */
-    private fun saveRawDng(inp: RawDevelop.Input, res: CaptureResult, ch: CameraCharacteristics = chars): String {
-        val name = "CamRaw_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date()) + ".dng"
-        val values = android.content.ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
-        val buf = java.nio.ByteBuffer.allocateDirect(inp.w * inp.h * 2).order(java.nio.ByteOrder.nativeOrder())
-        if (inp.dngDiv > 1) { val sb = buf.asShortBuffer(); val d = inp.dngDiv; for (v in inp.data) sb.put((((v.toInt() and 0xFFFF) + d / 2) / d).toShort()) }
-        else buf.asShortBuffer().put(inp.data)
-        buf.rewind()
-        android.hardware.camera2.DngCreator(ch, res).use { dng ->
-            dng.setOrientation(when (sensorOrientation) { 90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90; 180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
-                270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270; else -> android.media.ExifInterface.ORIENTATION_NORMAL })
-            contentResolver.openOutputStream(uri)!!.use { dng.writeByteBuffer(it, android.util.Size(inp.w, inp.h), buf, 0) }
-        }
-        return "Pictures/CamRaw/$name"
-    }
-
-    /** RAW_SENSOR image + its capture result -> RawDevelop input (black/white level, WB gains, colour matrix, shading map). */
     /** The RAW_SENSOR image's samples, row by row. */
     private fun rawData(img: Image): ShortArray {
         val w = img.width; val h = img.height; val pl = img.planes[0]
@@ -1300,7 +1277,54 @@ class CameraActivity : Activity() {
     }
 
     /** Camera RGB (white balanced) -> linear sRGB from the DNG-style calibration in [c]; null without forward matrices. */
-    private fun ccmFromCalibration(c: CameraCharacteristics, gains: FloatArray): FloatArray? {
+    /** How warm the light is from a camera's white balance (0 daylight .. 1 tungsten: ~2x more blue than red gain). */
+    private fun warmWeight(gains: FloatArray) = (((gains[3] / maxOf(gains[0], 1e-3f)) - 1.1f) / 1.0f).coerceIn(0f, 1f)
+
+    private fun m3(t: android.hardware.camera2.params.ColorSpaceTransform?) = t?.let { x -> FloatArray(9) { x.getElement(it % 3, it / 3).toFloat() } }
+    private fun mul3(a: FloatArray, b: FloatArray) = FloatArray(9) { val r = it / 3; val k = it % 3; a[r * 3] * b[k] + a[r * 3 + 1] * b[3 + k] + a[r * 3 + 2] * b[6 + k] }
+    private fun mulv(a: FloatArray, v: FloatArray) = FloatArray(3) { a[it * 3] * v[0] + a[it * 3 + 1] * v[1] + a[it * 3 + 2] * v[2] }
+
+    /** XYZ -> camera RGB of [c] (DNG ColorMatrix times the unit's CalibrationMatrix), interpolated to warm weight [w]. */
+    private fun xyzToCam(c: CameraCharacteristics, w: Float): FloatArray? {
+        val il1 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 0
+        val il2 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 0
+        fun warmIll(i: Int) = i == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A || i == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN
+        fun pick(a: FloatArray?, b: FloatArray?): FloatArray? {
+            val warm = if (warmIll(il1)) a else if (warmIll(il2)) b else null
+            val cool = if (warm === a) b else a
+            return when { warm == null -> cool; cool == null -> warm; else -> FloatArray(9) { cool[it] + w * (warm[it] - cool[it]) } }
+        }
+        val cm = pick(m3(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM1)), m3(c.get(CameraCharacteristics.SENSOR_COLOR_TRANSFORM2))) ?: return null
+        val cc = pick(m3(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM1)), m3(c.get(CameraCharacteristics.SENSOR_CALIBRATION_TRANSFORM2)))
+        return if (cc != null) mul3(cc, cm) else cm
+    }
+
+    /**
+     * Samsung's tele sub-camera result carries a fixed placeholder white balance (always 1.90/1.79, log) and no colour
+     * matrix. Carry the active lens' auto white balance over instead, as DNG readers translate a neutral between
+     * cameras: its neutral (1/gains) -> the light's XYZ through that sensor's ColorMatrix -> the tele's camera RGB
+     * through the tele's. Then the colour matrix from the tele's calibration for those gains.
+     */
+    private fun teleWb(inp: RawDevelop.Input, logical: TotalCaptureResult, tele: CameraCharacteristics): RawDevelop.Input {
+        val g = logical.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: return inp
+        val src = floatArrayOf(g.red, g.greenEven, g.greenOdd, g.blue)
+        val activeId = logical.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)
+        val from = activeId?.let { try { mgr.getCameraCharacteristics(it) } catch (_: Throwable) { null } } ?: chars
+        val w = warmWeight(src)
+        val a = xyzToCam(from, w); val b = xyzToCam(tele, w)
+        if (a == null || b == null) { AppLog.log(this, "Tele WB: no colour calibration, keeping the result's gains"); return inp }
+        val gg = 0.5f * (src[1] + src[2])
+        val xyz = mulv(RawDevelop.inverse3(a), floatArrayOf(gg / src[0], 1f, gg / src[3]))
+        val nt = mulv(b, xyz)
+        if (nt.any { it <= 1e-4f }) { AppLog.log(this, "Tele WB: carried-over neutral out of range, keeping the result's gains"); return inp }
+        val gains = floatArrayOf(nt[1] / nt[0], 1f, 1f, nt[1] / nt[2])
+        val ccm = ccmFromCalibration(tele, gains, w) ?: inp.ccm
+        AppLog.log(this, String.format(Locale.US, "Tele WB from lens %s's AWB %.2f/%.2f via both calibrations: gains %.2f/%.2f (the tele result said %.2f/%.2f) · warm weight %.2f",
+            activeId ?: "main", src[0], src[3], gains[0], gains[3], inp.gains[0], inp.gains[3], w))
+        return RawDevelop.Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, gains, ccm, inp.shading, inp.mapW, inp.mapH, inp.dngDiv)
+    }
+
+    private fun ccmFromCalibration(c: CameraCharacteristics, gains: FloatArray, warm: Float? = null): FloatArray? {
         fun m(t: android.hardware.camera2.params.ColorSpaceTransform?) = t?.let { x -> FloatArray(9) { x.getElement(it % 3, it / 3).toFloat() } }
         val fm1 = m(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)); val fm2 = m(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
         if (fm1 == null && fm2 == null) return null
@@ -1310,7 +1334,7 @@ class CameraActivity : Activity() {
         val warmFm = if (warmIll(il1)) fm1 else if (warmIll(il2)) fm2 else null
         val coolFm = if (warmFm === fm1) fm2 else fm1
         // tungsten needs far more blue than red gain (here ~2 : 1); daylight about equal
-        val w = (((gains[3] / maxOf(gains[0], 1e-3f)) - 1.1f) / 1.0f).coerceIn(0f, 1f)
+        val w = warm ?: warmWeight(gains)
         val fm = when { warmFm == null -> coolFm!!; coolFm == null -> warmFm; else -> FloatArray(9) { coolFm[it] + w * (warmFm[it] - coolFm[it]) } }
         val toSrgb = floatArrayOf(3.1338561f, -1.6168667f, -0.4906146f, -0.9787684f, 1.9161415f, 0.0334540f, 0.0719453f, -0.2289914f, 1.4052427f)
         val out = FloatArray(9)
