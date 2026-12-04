@@ -124,7 +124,10 @@ class CameraActivity : Activity() {
     @Volatile private var confNoRaw = false              // the session left RAW out so the logical camera can zoom out
     private val UW_BELOW = 0.95f
     private lateinit var cover: ImageView                // last frame, held over a camera switch (no black frame)
-    @Volatile private var awaitFirst = false
+    @Volatile private var awaitFirst = false             // cover up: waiting for the new camera's first result
+    @Volatile private var camLive = false                // ... got it; now waiting for frames drawn on screen
+    private var drawnAfter = 0
+    private var afterCover: (() -> Unit)? = null         // e.g. the zoom-out that continues on the new camera
     private var rawSession = false
     private var burstSession = false           // the running session has the YUV output
     private var burstBusy = false
@@ -246,7 +249,7 @@ class CameraActivity : Activity() {
         root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         cover = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_XY; visibility = View.GONE
-            setRenderEffect(android.graphics.RenderEffect.createBlurEffect(18f, 18f, android.graphics.Shader.TileMode.CLAMP))
+            setRenderEffect(android.graphics.RenderEffect.createBlurEffect(36f, 36f, android.graphics.Shader.TileMode.CLAMP))
         }
         root.addView(cover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val box = FrameLayout(this)
@@ -257,7 +260,8 @@ class CameraActivity : Activity() {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { startLive(st, ww, hh) }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) { live?.resize(ww, hh) }
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { stopLive(); return true }
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            // the cover over a camera switch goes once the new camera's frames are really on screen
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) { if (camLive && ++drawnAfter >= 3) { camLive = false; ui.removeCallbacks(releaseCover); releaseCover.run() } }
         }
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
@@ -607,7 +611,7 @@ class CameraActivity : Activity() {
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
     private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-            if (awaitFirst) { awaitFirst = false; ui.post { ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 90) } }
+            if (awaitFirst) { awaitFirst = false; ui.post { drawnAfter = 0; camLive = true } }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             lastFocusDist = res.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -628,16 +632,31 @@ class CameraActivity : Activity() {
             .coerceIn(zoomRange.start, zoomRange.endInclusive)
 
     /** Smooth zoom glide (the logical camera hands over between lenses on its own). */
+    private fun glideZoom(target: Float, end: (() -> Unit)? = null) {
+        zoomAnim?.cancel()
+        zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, target).apply {
+            duration = 280; interpolator = android.view.animation.DecelerateInterpolator()
+            addUpdateListener { setZoom(it.animatedValue as Float) }
+            if (end != null) addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(a: android.animation.Animator) { end() }
+            })
+            start()
+        }
+    }
+
     private fun animateZoomTo(target: Float) {
         zoomAnim?.cancel()
-        if (targetFor(target).id != targetFor(zoom).id) {
+        val tTo = targetFor(target)
+        if (tTo.id != camId && rawModeOn()) {
             ui.removeCallbacks(reconfigure)
-            holdFrame(zoom, target)
-            zoom = target; highlightZoom(); pushLive()
-            val t = targetFor(target)
-            AppLog.log(this, "Switching to camera ${t.id} (${t.label}) for zoom ${"%.2f".format(target)}")
-            closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
-            applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+            if (tTo.native < curNative) {
+                // zoom out: the wider camera opens at the current view (it can crop in to it), then zooms out live
+                afterCover = { glideZoom(target) }
+                switchCamera(tTo)
+            } else {
+                // zoom in: the current camera zooms in (digital) to the target view, then the longer lens takes over there
+                glideZoom(target) { ui.removeCallbacks(reconfigure); if (targetFor(zoom).id != camId) switchCamera(targetFor(zoom)) }
+            }
             return
         }
         zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, target).apply {
@@ -669,33 +688,36 @@ class CameraActivity : Activity() {
     private val reconfigure = Runnable { configureFor(zoom) }
     private fun configureFor(z: Float) {
         val t = targetFor(z)
-        if (t.id != camId) {
-            AppLog.log(this, "Switching to camera ${t.id} (${t.label}) for zoom ${"%.2f".format(z)}")
-            holdFrame(z, z)
-            closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
-            applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
-        } else if (needNoRaw(z) != confNoRaw) { holdFrame(z, z); camH.post { if (device != null) startSession() } }
+        if (t.id != camId) switchCamera(t)
+        else if (needNoRaw(z) != confNoRaw) { holdFrame(); camH.post { if (device != null) startSession() } }
     }
 
     /**
-     * Cover a camera switch: the last frame, blurred, scaled from zoom [from] to [to] (it shows less of the new view when
-     * zooming out, more when zooming in) and faded out on the new camera's first frame, like the stock camera.
+     * Cover a camera switch with the last frame, blurred and full screen (never scaled down: that showed the old view and
+     * black around it). It fades once the new camera's frames are drawn; the zoom movement itself happens on a live
+     * camera (see [animateZoomTo]), as in the stock camera.
      */
-    private fun holdFrame(from: Float, to: Float) {
+    private fun holdFrame() {
         val bmp = try { preview.getBitmap(maxOf(1, preview.width / 3), maxOf(1, preview.height / 3)) } catch (_: Throwable) { null } ?: return
-        val r = viewRect()
         cover.animate().cancel()
-        cover.setImageBitmap(bmp); cover.alpha = 1f; cover.scaleX = 1f; cover.scaleY = 1f
-        cover.pivotX = r[0] + r[2] / 2f; cover.pivotY = r[1] + r[3] / 2f
+        cover.setImageBitmap(bmp); cover.alpha = 1f
         cover.visibility = View.VISIBLE
-        val k = to / from
-        if (abs(k - 1f) > 0.01f) cover.animate().scaleX(k).scaleY(k).setDuration(260).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
-        awaitFirst = true
-        ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 2000)        // never stuck if no frame comes
+        awaitFirst = true; camLive = false
+        ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 2500)        // never stuck if no frame comes
     }
+
+    /** Close the open camera and open [t] (the zoom stays as it is: the new camera shows the same view). */
+    private fun switchCamera(t: CamOpt) {
+        AppLog.log(this, "Switching to camera ${t.id} (${t.label}) at zoom ${"%.2f".format(zoom)}")
+        holdFrame()
+        closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
+        applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+    }
+
     private val releaseCover = Runnable {
-        awaitFirst = false
-        cover.animate().alpha(0f).setStartDelay(60).setDuration(220).withEndAction { cover.visibility = View.GONE; cover.setImageDrawable(null) }.start()
+        awaitFirst = false; camLive = false
+        cover.animate().alpha(0f).setStartDelay(0).setDuration(200).withEndAction { cover.visibility = View.GONE; cover.setImageDrawable(null) }.start()
+        afterCover?.let { afterCover = null; it() }
     }
 
     /** Per-camera settings that come from its characteristics (the zoom UI stays on the logical camera's scale). */
