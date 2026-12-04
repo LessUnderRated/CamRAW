@@ -113,12 +113,18 @@ class CameraActivity : Activity() {
     // the preview to the ultra-wide on this phone either. What RAW apps do instead (Open Camera on Samsung): switch to
     // the ultra-wide as a camera of its own when it is listed. Otherwise the session below 1x has no RAW stream, so the
     // logical camera can zoom out (HDR then merges processed frames, RAW is a single JPEG).
+    // The same holds for the telephoto: in the RAW modes the logical camera's RAW is the main sensor cropped, so at the
+    // tele's zoom the app switches to the tele as its own camera too (when listed).
     private val logicalId = "0"
-    private var uwDirectId: String? = null           // the ultra-wide as a listed, RAW-capable camera of its own
-    private var uwNative = 0.6f                      // its zoom relative to the logical camera's 1x
-    private var uwZoomRange = 1f..1f
-    @Volatile private var confUw = false             // the open camera / session was set up for below 1x
+    private class CamOpt(val id: String, val native: Float, val zr: ClosedFloatingPointRange<Float>, val label: String)
+    private val directs = mutableListOf<CamOpt>()        // listed, back-facing, RAW-capable lenses other than the main one
+    private val logicalOpt by lazy { CamOpt(logicalId, 1f, zoomRange, "main") }
+    @Volatile private var curNative = 1f                 // the open camera's 1x on the logical camera's zoom scale
+    private var curZr = 1f..10f
+    @Volatile private var confNoRaw = false              // the session left RAW out so the logical camera can zoom out
     private val UW_BELOW = 0.95f
+    private lateinit var cover: ImageView                // last frame, held over a camera switch (no black frame)
+    @Volatile private var awaitFirst = false
     private var rawSession = false
     private var burstSession = false           // the running session has the YUV output
     private var burstBusy = false
@@ -162,19 +168,18 @@ class CameraActivity : Activity() {
             physicalNames[pid] = (if (eq < 18f) "Ultra Wide" else if (eq < 40f) "Wide" else "Tele") + " ${Math.round(eq)}mm"
             if (baseEq > 0f && eq > 0f) nativeZooms += eq / baseEq
         } catch (_: Throwable) {}
-        // the ultra-wide as a camera of its own: listed (hidden physical IDs refuse to open on Samsung), back-facing, RAW
+        // other lenses as cameras of their own: listed (hidden physical IDs refuse to open on Samsung), back, RAW-capable
         val listedIds = try { mgr.cameraIdList.toList() } catch (_: Throwable) { emptyList() }
-        listedIds.filter { it != logicalId }.mapNotNull { id -> try { id to mgr.getCameraCharacteristics(id) } catch (_: Throwable) { null } }
-            .filter { (_, c) -> c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
-            .filter { (_, c) -> CameraProbe.equiv35(c).let { it > 0f && it < baseEq * 0.8f } }
-            .filter { (_, c) -> c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true }
-            .minByOrNull { (_, c) -> CameraProbe.equiv35(c) }
-            ?.let { (id, c) ->
-                uwDirectId = id; uwNative = CameraProbe.equiv35(c) / baseEq
-                c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { uwZoomRange = it.lower..it.upper }
-            }
-        AppLog.log(this, "Cameras listed ${listedIds.joinToString()} · logical $logicalId physical ${chars.physicalCameraIds.joinToString()} · ultra-wide as own camera: " +
-            (uwDirectId?.let { "$it (${"%.2f".format(uwNative)}x)" } ?: "none (below 1x the RAW modes drop the RAW stream)"))
+        for ((id, c) in listedIds.filter { it != logicalId }.mapNotNull { id -> try { id to mgr.getCameraCharacteristics(id) } catch (_: Throwable) { null } }) {
+            if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+            if (c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) != true) continue
+            val r = CameraProbe.equiv35(c) / baseEq
+            if (r <= 0f || (r > 0.8f && r < 1.5f)) continue
+            val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { it.lower..it.upper } ?: 1f..1f
+            directs += CamOpt(id, r, zr, if (r < 1f) "ultra-wide" else "tele")
+        }
+        AppLog.log(this, "Cameras listed ${listedIds.joinToString()} · logical $logicalId physical ${chars.physicalCameraIds.joinToString()} · lenses as own cameras (RAW modes): " +
+            directs.joinToString { "${it.label} ${it.id} (${"%.2f".format(it.native)}x)" }.ifEmpty { "none" })
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
             mode = if (sp.contains("mode")) sp.getInt("mode", MODE_HDR) else if (sp.getBoolean("burst", true)) MODE_HDR else MODE_SINGLE
         }
@@ -239,6 +244,11 @@ class CameraActivity : Activity() {
         // Full-screen live view: viewfinder inside the rect, its own blurred continuation outside it.
         preview = TextureView(this)
         root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        cover = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_XY; visibility = View.GONE
+            setRenderEffect(android.graphics.RenderEffect.createBlurEffect(18f, 18f, android.graphics.Shader.TileMode.CLAMP))
+        }
+        root.addView(cover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val box = FrameLayout(this)
         reticle = Reticle(this)
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -540,7 +550,8 @@ class CameraActivity : Activity() {
         val yr = yuvReader; val rr = rawReader
         val rawMode = mode == MODE_RAW || mode == MODE_HDR
         // below 1x on the logical camera (no listed ultra-wide): no RAW stream, or the logical camera can't zoom out
-        val noRawHere = rawMode && camId == logicalId && confUw
+        confNoRaw = camId == logicalId && needNoRaw(zoom)
+        val noRawHere = confNoRaw
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
         if (noRawHere) {
@@ -577,7 +588,7 @@ class CameraActivity : Activity() {
             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
             set(CaptureRequest.CONTROL_AF_REGIONS, regions); set(CaptureRequest.CONTROL_AE_REGIONS, regions)
         } else set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-        set(CaptureRequest.CONTROL_ZOOM_RATIO, if (camId == logicalId) zoom else (zoom / uwNative).coerceIn(uwZoomRange.start, uwZoomRange.endInclusive))
+        set(CaptureRequest.CONTROL_ZOOM_RATIO, if (camId == logicalId) zoom else (zoom / curNative).coerceIn(curZr.start, curZr.endInclusive))
     }
 
     private fun previewRequest() = device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -596,6 +607,7 @@ class CameraActivity : Activity() {
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
     private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            if (awaitFirst) { awaitFirst = false; ui.post { ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 90) } }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             lastFocusDist = res.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -618,6 +630,16 @@ class CameraActivity : Activity() {
     /** Smooth zoom glide (the logical camera hands over between lenses on its own). */
     private fun animateZoomTo(target: Float) {
         zoomAnim?.cancel()
+        if (targetFor(target).id != targetFor(zoom).id) {
+            ui.removeCallbacks(reconfigure)
+            holdFrame(zoom, target)
+            zoom = target; highlightZoom(); pushLive()
+            val t = targetFor(target)
+            AppLog.log(this, "Switching to camera ${t.id} (${t.label}) for zoom ${"%.2f".format(target)}")
+            closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
+            applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+            return
+        }
         zoomAnim = android.animation.ValueAnimator.ofFloat(zoom, target).apply {
             duration = 280; interpolator = android.view.animation.DecelerateInterpolator()
             addUpdateListener { setZoom(it.animatedValue as Float) }
@@ -629,22 +651,51 @@ class CameraActivity : Activity() {
         zoom = z; highlightZoom(); pushLive()
         // RAW modes: crossing below/above 1x needs another RAW stream (ultra-wide physical vs logical)
         camH.post { repeat() }
-        // RAW modes: crossing 1x needs another camera / session; done once the zoom has settled (not mid-animation)
+        // RAW modes: another lens needs another camera (or a session without RAW); done once the zoom has settled
         ui.removeCallbacks(reconfigure)
-        if ((mode == MODE_RAW || mode == MODE_HDR || confUw) && (z < UW_BELOW) != confUw) ui.postDelayed(reconfigure, 350)
+        if (targetFor(z).id != camId || needNoRaw(z) != confNoRaw) ui.postDelayed(reconfigure, 350)
     }
 
-    /** Set the camera up for the zoom's side of 1x: the listed ultra-wide camera, or the logical camera (with or without RAW). */
+    private fun rawModeOn() = mode == MODE_RAW || mode == MODE_HDR
+    /** The camera for zoom [z]: in the RAW modes the lens whose own 1x is the largest at or below [z]; else the logical. */
+    private fun targetFor(z: Float): CamOpt {
+        if (!rawModeOn()) return logicalOpt
+        val all = directs + logicalOpt
+        return all.filter { it.native <= z * 1.03f }.maxByOrNull { it.native } ?: all.minByOrNull { it.native }!!
+    }
+    /** RAW mode below 1x with no ultra-wide camera of its own: leave RAW out so the logical camera can zoom out. */
+    private fun needNoRaw(z: Float) = rawModeOn() && targetFor(z).id == logicalId && z < UW_BELOW
+
     private val reconfigure = Runnable { configureFor(zoom) }
     private fun configureFor(z: Float) {
-        val below = z < UW_BELOW
-        val rawMode = mode == MODE_RAW || mode == MODE_HDR
-        val wantId = if (below && rawMode) uwDirectId ?: logicalId else logicalId
-        confUw = below && rawMode
-        if (wantId != camId) {
-            AppLog.log(this, "Switching to camera $wantId for zoom ${"%.2f".format(z)}")
-            closeCamera(); camId = wantId; applyChars(mgr.getCameraCharacteristics(wantId)); openCamera()
-        } else camH.post { if (device != null) startSession() }
+        val t = targetFor(z)
+        if (t.id != camId) {
+            AppLog.log(this, "Switching to camera ${t.id} (${t.label}) for zoom ${"%.2f".format(z)}")
+            holdFrame(z, z)
+            closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
+            applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+        } else if (needNoRaw(z) != confNoRaw) { holdFrame(z, z); camH.post { if (device != null) startSession() } }
+    }
+
+    /**
+     * Cover a camera switch: the last frame, blurred, scaled from zoom [from] to [to] (it shows less of the new view when
+     * zooming out, more when zooming in) and faded out on the new camera's first frame, like the stock camera.
+     */
+    private fun holdFrame(from: Float, to: Float) {
+        val bmp = try { preview.getBitmap(maxOf(1, preview.width / 3), maxOf(1, preview.height / 3)) } catch (_: Throwable) { null } ?: return
+        val r = viewRect()
+        cover.animate().cancel()
+        cover.setImageBitmap(bmp); cover.alpha = 1f; cover.scaleX = 1f; cover.scaleY = 1f
+        cover.pivotX = r[0] + r[2] / 2f; cover.pivotY = r[1] + r[3] / 2f
+        cover.visibility = View.VISIBLE
+        val k = to / from
+        if (abs(k - 1f) > 0.01f) cover.animate().scaleX(k).scaleY(k).setDuration(260).setInterpolator(android.view.animation.DecelerateInterpolator()).start()
+        awaitFirst = true
+        ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 2000)        // never stuck if no frame comes
+    }
+    private val releaseCover = Runnable {
+        awaitFirst = false
+        cover.animate().alpha(0f).setStartDelay(60).setDuration(220).withEndAction { cover.visibility = View.GONE; cover.setImageDrawable(null) }.start()
     }
 
     /** Per-camera settings that come from its characteristics (the zoom UI stays on the logical camera's scale). */
@@ -840,7 +891,7 @@ class CameraActivity : Activity() {
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
         // RAW is the active sensor's full field; the picture is its centre 1/crop (the JPEG gets that from the ISP)
-        val native = (nativeZooms + 1f).filter { it <= z + 0.01f }.maxOrNull() ?: 1f
+        val native = if (camId != logicalId) curNative else 1f        // a logical RAW stream is always the main sensor
         val crop = (z / native).coerceAtLeast(1f)
         val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
