@@ -569,7 +569,8 @@ class CameraActivity : Activity() {
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
         if (noRawHere) {
-            toast(if (mode == MODE_HDR) "Ultra-wide: no RAW on this phone — HDR from processed frames" else "Ultra-wide: no RAW on this phone — single shot")
+            val lensName = if (zoom < 1f) "Ultra-wide" else "Telephoto"
+            toast(if (mode == MODE_HDR) "$lensName: no RAW on this phone — HDR from processed frames" else "$lensName: no RAW on this phone — single shot")
         } else if (rawMode && rr != null) {
             val rb = base + OutputConfiguration(rr.surface)
             if (supported(rb)) { base = rb; rawSession = true } else if (mode == MODE_RAW) toast("RAW not supported here — single shot")
@@ -692,8 +693,13 @@ class CameraActivity : Activity() {
         val all = directs + logicalOpt
         return all.filter { it.native <= z * 1.03f }.maxByOrNull { it.native } ?: all.minByOrNull { it.native }!!
     }
-    /** RAW mode below 1x with no ultra-wide camera of its own: leave RAW out so the logical camera can zoom out. */
-    private fun needNoRaw(z: Float) = rawModeOn() && targetFor(z).id == logicalId && z < UW_BELOW
+    /**
+     * RAW mode on a lens that has no RAW camera of its own: leave RAW out so the logical camera can switch to that lens
+     * (below 1x the ultra-wide; at the tele's zoom the optical tele, far better than a 3x crop of the main sensor).
+     */
+    private fun needNoRaw(z: Float) = rawModeOn() && targetFor(z).id == logicalId && (z < UW_BELOW || teleNative?.let { z >= it * 0.97f } == true)
+    /** The logical camera's tele lens (its own 1x on our zoom scale), when the tele has no RAW camera of its own. */
+    private val teleNative: Float? by lazy { if (directs.any { it.native > 1.5f }) null else nativeZooms.filter { it > 1.5f }.minOrNull() }
 
     private val reconfigure = Runnable { configureFor(zoom) }
     private fun configureFor(z: Float) {

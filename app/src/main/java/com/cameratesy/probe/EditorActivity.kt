@@ -170,7 +170,7 @@ class EditorActivity : Activity() {
             setPill(p.note)
             AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
         } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
-        finally { merging = false; ui.post { requestRender() } }
+        finally { merging = false; ui.post { requestRender(); overlay.invalidate() } }
     }
 
     /** Depth for [fo] (new photo or LOW LIGHT toggled) and renderer/crop state rebuilt from it. Work thread. */
@@ -697,13 +697,26 @@ class EditorActivity : Activity() {
             return Color.rgb(q(r), q(g), q(b))
         }
 
+        private val faint = Paint(p).apply { alpha = 80 }
+        private val run = Paint(p).apply { strokeWidth = 2.6f * dp; strokeCap = Paint.Cap.ROUND }
+        private val box = android.graphics.Path()
+
         override fun onDraw(c: Canvas) {
             val r = imageRect() ?: return
-            if (comparing || depth == null) return
-            if (params.view != 0) drawLegend(c, r)
+            if (comparing || (depth == null && !merging)) return
+            if (params.view != 0 && depth != null) drawLegend(c, r)
             val x = r.left + focusUv[0] * r.width(); val y = r.top + focusUv[1] * r.height()
             val s = 18 * dp
-            c.drawRect(x - s, y - s, x + s, y + s, p)
+            if (merging) {
+                // HDR merge / RAW develop still running: a bright segment runs round the focus box until it is swapped in
+                c.drawRect(x - s, y - s, x + s, y + s, faint)
+                val per = 8 * s; val len = per * 0.25f
+                val t = (android.os.SystemClock.uptimeMillis() % 1100L) / 1100f
+                box.reset(); box.moveTo(x - s, y - s); box.lineTo(x + s, y - s); box.lineTo(x + s, y + s); box.lineTo(x - s, y + s); box.close()
+                run.pathEffect = android.graphics.DashPathEffect(floatArrayOf(len, per - len), per - t * per)
+                c.drawPath(box, run)
+                postInvalidateOnAnimation()
+            } else c.drawRect(x - s, y - s, x + s, y + s, p)
             c.drawCircle(x, y, 2.4f * dp, dot)
         }
 
