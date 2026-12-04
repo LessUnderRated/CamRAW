@@ -666,9 +666,13 @@ class CameraActivity : Activity() {
         }
     }
 
-    /** Preset label (.6 / 1 / 3) -> the matching lens' real native zoom (e.g. 3 -> 2.9). */
+    /**
+     * Preset label (.6 / 1 / 3) -> zoom. Wide presets snap to the lens' own zoom (.6 -> 0.59, its full field); tele
+     * presets stay exact: at 2.90 (the tele's own zoom) Samsung still shows a crop of the main sensor and only hands
+     * over to the tele at 3.0 (log: "active lens 5" at 2.90), as the stock camera's 3x does.
+     */
     private fun nativeFor(preset: Float): Float =
-        (nativeZooms.minByOrNull { abs(it - preset) }?.takeIf { abs(it / preset - 1f) < 0.25f } ?: preset)
+        (if (preset > 1.5f) preset else nativeZooms.minByOrNull { abs(it - preset) }?.takeIf { abs(it / preset - 1f) < 0.25f } ?: preset)
             .coerceIn(zoomRange.start, zoomRange.endInclusive)
 
     /** Smooth zoom glide (the logical camera hands over between lenses on its own). */
@@ -1276,8 +1280,16 @@ class CameraActivity : Activity() {
         val white = (res.get(CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL) ?: chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
         val g = res.get(CaptureResult.COLOR_CORRECTION_GAINS) ?: error("no WB gains")
         val gains = floatArrayOf(g.red, g.greenEven, g.greenOdd, g.blue)
-        val t = res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) ?: error("no colour matrix")
-        val ccm = FloatArray(9) { t.getElement(it % 3, it / 3).toFloat() }
+        val t = res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM)
+        var ccm = t?.let { m -> FloatArray(9) { m.getElement(it % 3, it / 3).toFloat() } }
+        // A physical sub-camera's result can carry no real matrix (Samsung's tele: identity). Then build it from that
+        // sensor's own calibration, as a DNG reader would: forward matrix (white-balanced camera RGB -> XYZ D50),
+        // interpolated between its two reference illuminants by how warm the light is, then XYZ D50 -> linear sRGB.
+        if (ccm == null || ccm.indices.all { abs(ccm!![it] - (if (it % 4 == 0) 1f else 0f)) < 1e-3f }) {
+            val cal = ccmFromCalibration(chars, gains)
+            AppLog.log(this, "RAW colour matrix " + (if (cal != null) "from the sensor's calibration (the capture result had none)" else "missing, no calibration either: identity"))
+            ccm = cal ?: floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        }
         val sm = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
         var shading: FloatArray? = null; var mw = 0; var mh = 0
         if (sm != null && sm.columnCount >= 2 && sm.rowCount >= 2) {
@@ -1285,6 +1297,28 @@ class CameraActivity : Activity() {
             for (j in 0 until mh) for (i in 0 until mw) for (c in 0 until 4) shading[(j * mw + i) * 4 + c] = sm.getGainFactor(c, i, j)
         }
         return RawDevelop.Input(w, h, data, cfa, black, white, gains, ccm, shading, mw, mh)
+    }
+
+    /** Camera RGB (white balanced) -> linear sRGB from the DNG-style calibration in [c]; null without forward matrices. */
+    private fun ccmFromCalibration(c: CameraCharacteristics, gains: FloatArray): FloatArray? {
+        fun m(t: android.hardware.camera2.params.ColorSpaceTransform?) = t?.let { x -> FloatArray(9) { x.getElement(it % 3, it / 3).toFloat() } }
+        val fm1 = m(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)); val fm2 = m(c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2))
+        if (fm1 == null && fm2 == null) return null
+        val il1 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1) ?: 0
+        val il2 = c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2)?.toInt() ?: 0
+        fun warmIll(i: Int) = i == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_STANDARD_A || i == CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1_TUNGSTEN
+        val warmFm = if (warmIll(il1)) fm1 else if (warmIll(il2)) fm2 else null
+        val coolFm = if (warmFm === fm1) fm2 else fm1
+        // tungsten needs far more blue than red gain (here ~2 : 1); daylight about equal
+        val w = (((gains[3] / maxOf(gains[0], 1e-3f)) - 1.1f) / 1.0f).coerceIn(0f, 1f)
+        val fm = when { warmFm == null -> coolFm!!; coolFm == null -> warmFm; else -> FloatArray(9) { coolFm[it] + w * (warmFm[it] - coolFm[it]) } }
+        val toSrgb = floatArrayOf(3.1338561f, -1.6168667f, -0.4906146f, -0.9787684f, 1.9161415f, 0.0334540f, 0.0719453f, -0.2289914f, 1.4052427f)
+        val out = FloatArray(9)
+        for (r in 0..2) for (k in 0..2) out[r * 3 + k] = (0..2).sumOf { (toSrgb[r * 3 + it] * fm[it * 3 + k]).toDouble() }.toFloat()
+        // rows sum to 1 so white stays white after the gains
+        for (r in 0..2) { val sum = out[r * 3] + out[r * 3 + 1] + out[r * 3 + 2]; if (abs(sum) > 1e-3f) for (k in 0..2) out[r * 3 + k] /= sum }
+        AppLog.log(this, String.format(Locale.US, "Calibration matrix · illuminants %d/%d · warm weight %.2f · %s", il1, il2, w, out.joinToString(" ") { "%.3f".format(it) }))
+        return out
     }
 
     /**
