@@ -121,7 +121,16 @@ class CameraActivity : Activity() {
     private val logicalOpt by lazy { CamOpt(logicalId, 1f, zoomRange, "main") }
     @Volatile private var curNative = 1f                 // the open camera's 1x on the logical camera's zoom scale
     private var curZr = 1f..10f
-    @Volatile private var confNoRaw = false              // the session left RAW out so the logical camera can zoom out
+    // Session kind on the logical camera in the RAW modes: 0 RAW from the main sensor, 1 no RAW (so the logical camera
+    // can switch to a lens without RAW of its own), 2 RAW from the tele's physical stream (AOSP: RAW from a sub-camera
+    // the logical camera switches to needs a physical stream, not a logical RAW stream).
+    @Volatile private var confKind = 0
+    private var physTeleId: String? = null               // the tele as a physical sub-camera advertising RAW
+    private var physTeleChars: CameraCharacteristics? = null
+    private var physTeleNative = 3f
+    private var physRawReader: ImageReader? = null
+    @Volatile private var physRawBroken = false          // the HAL refused / never delivered it: optical tele without RAW
+    @Volatile private var rawPhys: String? = null        // the running session's RAW is that physical stream
     private val UW_BELOW = 0.95f
     private lateinit var cover: ImageView                // last frame, held over a camera switch (no black frame)
     @Volatile private var awaitFirst = false             // cover up: waiting for the new camera's first result
@@ -181,6 +190,14 @@ class CameraActivity : Activity() {
             val zr = c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.let { it.lower..it.upper } ?: 1f..1f
             directs += CamOpt(id, r, zr, if (r < 1f) "ultra-wide" else "tele")
         }
+        logCameraInventory(listedIds)
+        for (pid in chars.physicalCameraIds) try {
+            val c = mgr.getCameraCharacteristics(pid); val r = CameraProbe.equiv35(c) / baseEq
+            val raw = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true
+            val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            if (r > 1.5f && raw && !sizes.isNullOrEmpty() && (physTeleId == null || r < physTeleNative)) { physTeleId = pid; physTeleChars = c; physTeleNative = r }
+        } catch (_: Throwable) {}
+        AppLog.log(this, "Tele RAW: " + (if (directs.any { it.native > 1.5f }) "own camera" else physTeleId?.let { "physical stream from $it (${"%.2f".format(physTeleNative)}x)" } ?: "none advertised (optical tele without RAW)"))
         AppLog.log(this, "Cameras listed ${listedIds.joinToString()} · logical $logicalId physical ${chars.physicalCameraIds.joinToString()} · lenses as own cameras (RAW modes): " +
             directs.joinToString { "${it.label} ${it.id} (${"%.2f".format(it.native)}x)" }.ifEmpty { "none" })
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
@@ -542,6 +559,8 @@ class CameraActivity : Activity() {
         rawReader = if (chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true)
             map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) }
         else null
+        physRawReader = if (camId == logicalId) physTeleChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) } else null
         manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
         mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) { device = d; startSession() }
@@ -563,12 +582,21 @@ class CameraActivity : Activity() {
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
         val rawMode = mode == MODE_RAW || mode == MODE_HDR
-        // below 1x on the logical camera (no listed ultra-wide): no RAW stream, or the logical camera can't zoom out
-        confNoRaw = camId == logicalId && needNoRaw(zoom)
-        val noRawHere = confNoRaw
+        rawPhys = null
+        confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
-        if (noRawHere) {
+        if (confKind == 2) {
+            // tele: RAW from its physical stream; the logical camera (no logical RAW stream) switches to the tele itself
+            val pr = physRawReader; val pid = physTeleId
+            if (pr != null && pid != null) {
+                val rb = base + OutputConfiguration(pr.surface).apply { setPhysicalCameraId(pid) }
+                if (supported(rb)) { base = rb; rawSession = true; rawPhys = pid }
+            }
+            if (!rawSession) { AppLog.log(this, "Tele physical RAW stream not supported: optical tele without RAW"); physRawBroken = true; confKind = 1 }
+        }
+        if (confKind == 2) Unit
+        else if (confKind == 1) {
             val lensName = if (zoom < 1f) "Ultra-wide" else "Telephoto"
             toast(if (mode == MODE_HDR) "$lensName: no RAW on this phone — HDR from processed frames" else "$lensName: no RAW on this phone — single shot")
         } else if (rawMode && rr != null) {
@@ -584,11 +612,12 @@ class CameraActivity : Activity() {
         val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
             override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (rawPhys != null) { AppLog.log(this@CameraActivity, "Tele physical RAW session refused: optical tele without RAW"); physRawBroken = true; camH.post { startSession() }; return }
                 if (lb != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() } }
                 else toast("Camera session failed")
             }
         }
-        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> "RAW output" + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
+        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -683,7 +712,7 @@ class CameraActivity : Activity() {
         camH.post { repeat() }
         // RAW modes: another lens needs another camera (or a session without RAW); done once the zoom has settled
         ui.removeCallbacks(reconfigure)
-        if (targetFor(z).id != camId || needNoRaw(z) != confNoRaw) ui.postDelayed(reconfigure, 350)
+        if (targetFor(z).id != camId || (camId == logicalId && sessionKind(z) != confKind)) ui.postDelayed(reconfigure, 350)
     }
 
     private fun rawModeOn() = mode == MODE_RAW || mode == MODE_HDR
@@ -697,7 +726,12 @@ class CameraActivity : Activity() {
      * RAW mode on a lens that has no RAW camera of its own: leave RAW out so the logical camera can switch to that lens
      * (below 1x the ultra-wide; at the tele's zoom the optical tele, far better than a 3x crop of the main sensor).
      */
-    private fun needNoRaw(z: Float) = rawModeOn() && targetFor(z).id == logicalId && (z < UW_BELOW || teleNative?.let { z >= it * 0.97f } == true)
+    private fun sessionKind(z: Float): Int {
+        if (!rawModeOn() || targetFor(z).id != logicalId) return 0
+        if (z < UW_BELOW) return 1
+        if (teleNative?.let { z >= it * 0.97f } == true) return if (physTeleId != null && !physRawBroken) 2 else 1
+        return 0
+    }
     /** The logical camera's tele lens (its own 1x on our zoom scale), when the tele has no RAW camera of its own. */
     private val teleNative: Float? by lazy { if (directs.any { it.native > 1.5f }) null else nativeZooms.filter { it > 1.5f }.minOrNull() }
 
@@ -705,7 +739,7 @@ class CameraActivity : Activity() {
     private fun configureFor(z: Float) {
         val t = targetFor(z)
         if (t.id != camId) switchCamera(t)
-        else if (needNoRaw(z) != confNoRaw) { holdFrame(); camH.post { if (device != null) startSession() } }
+        else if (camId == logicalId && sessionKind(z) != confKind) { holdFrame(); camH.post { if (device != null) startSession() } }
     }
 
     /**
@@ -735,6 +769,25 @@ class CameraActivity : Activity() {
         awaitFirst = false; camLive = false
         cover.animate().alpha(0f).setStartDelay(0).setDuration(200).withEndAction { cover.visibility = View.GONE; cover.setImageDrawable(null) }.start()
         afterCover?.let { afterCover = null; it() }
+    }
+
+    /** Every camera ID the phone answers for (listed, physical sub-cameras, hidden): lens, RAW, sizes. For the log. */
+    private fun logCameraInventory(listed: List<String>) {
+        val phys = try { chars.physicalCameraIds } catch (_: Throwable) { emptySet() }
+        val ids = (listed + phys + (0..15).map { it.toString() }).distinct()
+        for (id in ids) {
+            val c = try { mgr.getCameraCharacteristics(id) } catch (_: Throwable) { continue }
+            val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toSet() ?: emptySet()
+            val raw = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }
+            val eq = CameraProbe.equiv35(c)
+            val facing = when (c.get(CameraCharacteristics.LENS_FACING)) { CameraCharacteristics.LENS_FACING_BACK -> "back"; CameraCharacteristics.LENS_FACING_FRONT -> "front"; else -> "ext" }
+            val kind = when { id in listed -> "listed"; id in phys -> "physical of $logicalId"; else -> "hidden" }
+            AppLog.log(this, String.format(Locale.US, "Camera %s · %s · %s · %.0fmm eq (%.2fx) · RAW cap %s · RAW size %s · manual %s · logical %s · physical [%s]",
+                id, kind, facing, eq, if (baseEq > 0) eq / baseEq else 0f,
+                if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps) "yes" else "no", raw?.let { "${it.width}x${it.height}" } ?: "none",
+                if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps) "yes" else "no",
+                if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA in caps) "yes" else "no", c.physicalCameraIds.joinToString()))
+        }
     }
 
     /** Per-camera settings that come from its characteristics (the zoom UI stays on the logical camera's scale). */
@@ -922,19 +975,21 @@ class CameraActivity : Activity() {
      */
     /** RAW capture; [hdr]: then a burst at the chosen exposure, merged on the RAW data (RawMerge) before the develop. */
     private fun takeRaw(hdr: Boolean = false) {
-        val phys = camId.takeIf { it != logicalId }
-        val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = rawReader ?: return
-        val rch = chars
-        fun meta(res: TotalCaptureResult): CaptureResult = res
+        val phys = rawPhys                                   // tele physical RAW stream (else the open camera's own RAW)
+        val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = (if (phys != null) physRawReader else rawReader) ?: return
+        val rch = if (phys != null) physTeleChars ?: chars else chars
+        /** The RAW frame's own metadata: for the physical stream, that sub-camera's part of the result. */
+        fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
         // RAW is the active sensor's full field; the picture is its centre 1/crop (the JPEG gets that from the ISP)
-        val native = if (camId != logicalId) curNative else 1f        // a logical RAW stream is always the main sensor
+        // a logical RAW stream is always the main sensor; a physical / own-camera RAW is that lens' full field
+        val native = if (phys != null) physTeleNative else if (camId != logicalId) curNative else 1f
         val crop = (z / native).coerceAtLeast(1f)
         val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
-        AppLog.log(this, String.format(Locale.US, (if (hdr) "HDR " else "") + (if (phys != null) "ultra-wide (camera $phys) " else "") + "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
+        AppLog.log(this, String.format(Locale.US, (if (hdr) "HDR " else "") + (if (phys != null) "tele (physical $phys) " else if (camId != logicalId) "camera $camId " else "") + "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
             z, crop, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100, manualSensor))
         var jpeg: ByteArray? = null; var rawImg: Image? = null; var rawRes: TotalCaptureResult? = null
         var shot = 0                                   // RAW frames requested so far
@@ -1123,6 +1178,7 @@ class CameraActivity : Activity() {
                 shot, inp.w, inp.h, inp.cfa, inp.black.joinToString("/") { "%.0f".format(it) }, inp.white, inp.gains.joinToString("/") { "%.2f".format(it) },
                 expR / 1e6, isoR, under, c[0] * 100, c[1] * 100, c[2] * 100, c[3] * 100, c[4] * 100, if (inp.shading != null) "${inp.mapW}x${inp.mapH}" else "none"))
             if (shot == 1) AppLog.log(this, "RAW colour matrix " + inp.ccm.joinToString(" ") { "%.3f".format(it) })
+            if (shot == 1 && phys != null) AppLog.log(this, "RAW from physical $phys · active lens ${res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} · physical result ${if (res.physicalCameraResults.containsKey(phys)) "yes" else "no"}")
             val prev = best
             if (prev != null && c[0] > 0.75f * bestClip) {
                 // much less exposure, about as much saturated: a light source, not a lit surface. Keep the cleaner frame.
@@ -1147,6 +1203,7 @@ class CameraActivity : Activity() {
             if (done.get()) return@Runnable
             if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); openEarly(); mergeExec.execute { mergedFinish() }; return@Runnable }
             AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
+            if (phys != null && best == null) { physRawBroken = true; AppLog.log(this, "Tele physical RAW never arrived: from now on the optical tele without RAW") }
             val b = best
             if (b != null && jpeg != null) finish(b, bestUnder, bestRes)
             else if (jpeg != null) { toast("RAW timed out — using JPEG"); openJpeg() }
@@ -1303,7 +1360,7 @@ class CameraActivity : Activity() {
 
     private fun closeCamera() {
         try { session?.close() } catch (_: Throwable) {}
-        session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null
+        session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null; physRawReader?.close(); physRawReader = null
         liveSurface?.release(); liveSurface = null
     }
 
