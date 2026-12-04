@@ -108,6 +108,16 @@ class CameraActivity : Activity() {
     private val burstOn get() = mode == MODE_HDR
     // ---- RAW mode: RAW_SENSOR + the phone's JPEG of the same frame -> RawDevelop (linear) -> absolute Fuji LUTs in the editor
     private var rawReader: ImageReader? = null
+    // Ultra-wide RAW: a logical RAW stream pins the logical camera to the main sensor (AOSP multi-camera: it "must not
+    // switch to physical sub-cameras with different sensor sizes"), so below 1x the RAW comes from the ultra-wide's own
+    // physical stream instead (with that sensor's metadata).
+    private var uwId: String? = null
+    private var uwChars: CameraCharacteristics? = null
+    private var uwRawReader: ImageReader? = null
+    @Volatile private var uwRawBroken = false        // the HAL refused the physical RAW stream: no RAW below 1x
+    @Volatile private var rawPhys: String? = null    // physical camera of the running session's RAW stream (null = logical)
+    @Volatile private var sessionUw = false          // the running session was set up for below 1x
+    private val UW_BELOW = 0.95f
     private var rawSession = false
     private var burstSession = false           // the running session has the YUV output
     private var burstBusy = false
@@ -151,6 +161,12 @@ class CameraActivity : Activity() {
             physicalNames[pid] = (if (eq < 18f) "Ultra Wide" else if (eq < 40f) "Wide" else "Tele") + " ${Math.round(eq)}mm"
             if (baseEq > 0f && eq > 0f) nativeZooms += eq / baseEq
         } catch (_: Throwable) {}
+        // the widest physical lens, if it can deliver RAW itself
+        chars.physicalCameraIds.mapNotNull { pid -> try { pid to mgr.getCameraCharacteristics(pid) } catch (_: Throwable) { null } }
+            .filter { (_, c) -> CameraProbe.equiv35(c).let { it > 0f && it < baseEq * 0.8f } }
+            .minByOrNull { (_, c) -> CameraProbe.equiv35(c) }
+            ?.takeIf { (_, c) -> c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true }
+            ?.let { (pid, c) -> uwId = pid; uwChars = c }
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
             mode = if (sp.contains("mode")) sp.getInt("mode", MODE_HDR) else if (sp.getBoolean("burst", true)) MODE_HDR else MODE_SINGLE
         }
@@ -494,6 +510,8 @@ class CameraActivity : Activity() {
         rawReader = if (chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) == true)
             map.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) }
         else null
+        uwRawReader = uwChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)
+            ?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) }
         manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
         mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
             override fun onOpened(d: CameraDevice) { device = d; startSession() }
@@ -512,13 +530,23 @@ class CameraActivity : Activity() {
             liveSurface ?: Surface(lt).also { liveSurface = it }
         } else null
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
-        burstSession = false; rawSession = false
+        burstSession = false; rawSession = false; rawPhys = null
         val yr = yuvReader; val rr = rawReader
-        if ((mode == MODE_RAW || mode == MODE_HDR) && rr != null) {
+        val rawMode = mode == MODE_RAW || mode == MODE_HDR
+        val below = zoom < UW_BELOW; sessionUw = below
+        fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
+            override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
+        if (rawMode && below) {
+            // ultra-wide: its own physical RAW stream, or no RAW at all (a logical RAW stream would keep the main sensor)
+            val ur = uwRawReader; val pid = uwId
+            if (ur != null && pid != null && !uwRawBroken) {
+                val rb = base + OutputConfiguration(ur.surface).apply { setPhysicalCameraId(pid) }
+                if (supported(rb)) { base = rb; rawSession = true; rawPhys = pid }
+            }
+            if (!rawSession) toast(if (mode == MODE_HDR) "Ultra-wide: no RAW here — HDR from processed frames" else "Ultra-wide: no RAW here — single shot")
+        } else if (rawMode && rr != null) {
             val rb = base + OutputConfiguration(rr.surface)
-            val ok = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, rb, exec, object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
-            if (ok) { base = rb; rawSession = true } else if (mode == MODE_RAW) toast("RAW not supported here — single shot")
+            if (supported(rb)) { base = rb; rawSession = true } else if (mode == MODE_RAW) toast("RAW not supported here — single shot")
         } else if (mode == MODE_RAW) toast("No RAW on this camera — single shot")
         if (burstOn && yr != null && !rawSession) {
             val yb = listOf(OutputConfiguration(surf), OutputConfiguration(yr.surface))
@@ -529,11 +557,12 @@ class CameraActivity : Activity() {
         val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
             override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (rawPhys != null) { AppLog.log(this@CameraActivity, "Ultra-wide physical RAW stream refused by the camera"); uwRawBroken = true; camH.post { startSession() }; return }
                 if (lb != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() } }
                 else toast("Camera session failed")
             }
         }
-        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · " + when { rawSession -> "RAW output" + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
+        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + when { rawSession -> (if (rawPhys != null) "RAW from physical camera $rawPhys" else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -596,7 +625,12 @@ class CameraActivity : Activity() {
         }
     }
 
-    private fun setZoom(z: Float) { zoom = z; highlightZoom(); pushLive(); camH.post { repeat() } }
+    private fun setZoom(z: Float) {
+        zoom = z; highlightZoom(); pushLive()
+        // RAW modes: crossing below/above 1x needs another RAW stream (ultra-wide physical vs logical)
+        if ((mode == MODE_RAW || mode == MODE_HDR) && (z < UW_BELOW) != sessionUw && device != null) { sessionUw = z < UW_BELOW; camH.post { startSession() } }
+        else camH.post { repeat() }
+    }
 
     private fun focusAt(nx: Float, ny: Float) {
         focusNorm = floatArrayOf(nx, ny); pushLive()
@@ -774,7 +808,11 @@ class CameraActivity : Activity() {
      */
     /** RAW capture; [hdr]: then a burst at the chosen exposure, merged on the RAW data (RawMerge) before the develop. */
     private fun takeRaw(hdr: Boolean = false) {
-        val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = rawReader ?: return
+        val phys = rawPhys
+        val d = device ?: return; val s = session ?: return; val jr = jpegReader ?: return; val rr = (if (phys != null) uwRawReader else rawReader) ?: return
+        val rch = if (phys != null) uwChars ?: chars else chars
+        /** The RAW frame's own metadata: the physical camera's part of the result when the RAW is a physical stream. */
+        fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
@@ -783,7 +821,7 @@ class CameraActivity : Activity() {
         val crop = (z / native).coerceAtLeast(1f)
         val range = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
         val isoMin = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)?.lower ?: 50
-        AppLog.log(this, String.format(Locale.US, (if (hdr) "HDR " else "") + "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
+        AppLog.log(this, String.format(Locale.US, (if (hdr) "HDR " else "") + (if (phys != null) "ultra-wide (physical $phys) " else "") + "RAW capture · zoom %.2f (crop %.2f) · preview AE %.2f ms ISO %d · live clip %.2f%% · manual %s",
             z, crop, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100, manualSensor))
         var jpeg: ByteArray? = null; var rawImg: Image? = null; var rawRes: TotalCaptureResult? = null
         var shot = 0                                   // RAW frames requested so far
@@ -885,7 +923,7 @@ class CameraActivity : Activity() {
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}
-                    if (rres != null) try { AppLog.log(this, "RAW saved " + saveRawDng(inp, rres)) } catch (t: Throwable) { AppLog.log(this, "DNG save failed: ${t.message}") }
+                    if (rres != null) try { AppLog.log(this, "RAW saved " + saveRawDng(inp, meta(rres), rch)) } catch (t: Throwable) { AppLog.log(this, "DNG save failed: ${t.message}") }
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
@@ -960,7 +998,7 @@ class CameraActivity : Activity() {
             val img = rawImg ?: return; val res = rawRes ?: return
             if (jpeg == null || done.get()) return
             rawImg = null; rawRes = null
-            val inp = try { rawInput(img, res) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed"); null } finally { img.close() }
+            val inp = try { rawInput(img, meta(res), rch) } catch (t: Throwable) { CrashLog.record(this, t, "RAW read failed"); null } finally { img.close() }
             if (inp == null) {
                 best?.let { finish(it, bestUnder, bestRes) } ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg() }
                 return
@@ -1027,7 +1065,7 @@ class CameraActivity : Activity() {
     }
 
     /** The RAW frame as a DNG (DngCreator: the camera's own colour matrices, WB, shading map) in Pictures/CamRaw. */
-    private fun saveRawDng(inp: RawDevelop.Input, res: TotalCaptureResult): String {
+    private fun saveRawDng(inp: RawDevelop.Input, res: CaptureResult, ch: CameraCharacteristics = chars): String {
         val name = "CamRaw_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date()) + ".dng"
         val values = android.content.ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
@@ -1039,7 +1077,7 @@ class CameraActivity : Activity() {
         if (inp.dngDiv > 1) { val sb = buf.asShortBuffer(); val d = inp.dngDiv; for (v in inp.data) sb.put((((v.toInt() and 0xFFFF) + d / 2) / d).toShort()) }
         else buf.asShortBuffer().put(inp.data)
         buf.rewind()
-        android.hardware.camera2.DngCreator(chars, res).use { dng ->
+        android.hardware.camera2.DngCreator(ch, res).use { dng ->
             dng.setOrientation(when (sensorOrientation) { 90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90; 180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
                 270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270; else -> android.media.ExifInterface.ORIENTATION_NORMAL })
             contentResolver.openOutputStream(uri)!!.use { dng.writeByteBuffer(it, android.util.Size(inp.w, inp.h), buf, 0) }
@@ -1057,7 +1095,7 @@ class CameraActivity : Activity() {
         return data
     }
 
-    private fun rawInput(img: Image, res: TotalCaptureResult): RawDevelop.Input {
+    private fun rawInput(img: Image, res: CaptureResult, chars: CameraCharacteristics = this.chars): RawDevelop.Input {
         val w = img.width; val h = img.height
         val data = rawData(img)
         val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0
@@ -1152,7 +1190,7 @@ class CameraActivity : Activity() {
 
     private fun closeCamera() {
         try { session?.close() } catch (_: Throwable) {}
-        session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null
+        session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null; uwRawReader?.close(); uwRawReader = null
         liveSurface?.release(); liveSurface = null
     }
 
