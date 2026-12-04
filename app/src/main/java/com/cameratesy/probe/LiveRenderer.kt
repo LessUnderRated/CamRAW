@@ -168,6 +168,9 @@ class LiveRenderer(
     private class DepthTex(val tex: Tex, val time: Long, val fOverW: Float, val map: DepthEngine.DepthMap)
     private val depths = ArrayDeque<DepthTex>()
     @Volatile private var depthBusy = false
+    /** Without an NPU (depth on the CPU: Exynos, Tensor...) the next depth waits as long as the last one took, so the
+     *  camera, the UI and the HDR merge keep half the CPU. */
+    @Volatile private var nextDepthNs = 0L
     private var latencyNs = 120e6; private var periodNs = 120e6; private var lastDepthDone = 0L
     private var frames = 0; private var lastStat = System.nanoTime()
 
@@ -321,7 +324,7 @@ class LiveRenderer(
         // 2) kick depth on the newest frame when the NPU is free
         val p = params; val l = lens
         val needDepth = enabled && l != null && (!l.isNative || p.view != 0)
-        if (needDepth && !depthBusy && DepthEngine.warmUp(ctx).isDone) requestDepth(slot, now)
+        if (needDepth && !depthBusy && now >= nextDepthNs && DepthEngine.warmUp(ctx).isDone) requestDepth(slot, now)
         // 3) draw the delayed, depth-interpolated frame
         draw(now, needDepth, p, l)
         frames++
@@ -343,8 +346,9 @@ class LiveRenderer(
             val d = try { DepthEngine.estimate(ctx, bmp, eq, ll) } catch (_: Throwable) { null }
             h.post {
                 depthBusy = false
-                if (d == null || released) return@post
                 val done = System.nanoTime()
+                nextDepthNs = if (DepthEngine.backend == "NPU" || d == null) 0L else done + d.ms * 1_000_000L
+                if (d == null || released) return@post
                 latencyNs = latencyNs * 0.8 + (done - t) * 0.2
                 if (lastDepthDone != 0L) periodNs = periodNs * 0.8 + (done - lastDepthDone) * 0.2
                 lastDepthDone = done

@@ -123,7 +123,8 @@ class CameraActivity : Activity() {
     // logical camera can zoom out (HDR then merges processed frames, RAW is a single JPEG).
     // The same holds for the telephoto: in the RAW modes the logical camera's RAW is the main sensor cropped, so at the
     // tele's zoom the app switches to the tele as its own camera too (when listed).
-    private val logicalId = "0"
+    /** The back camera that switches lenses itself (LOGICAL_MULTI_CAMERA, most lenses); "0" on Samsung so far. */
+    private var logicalId = "0"
     private class CamOpt(val id: String, val native: Float, val zr: ClosedFloatingPointRange<Float>, val label: String)
     private val directs = mutableListOf<CamOpt>()        // listed, back-facing, RAW-capable lenses other than the main one
     private val logicalOpt by lazy { CamOpt(logicalId, 1f, zoomRange, "main") }
@@ -145,6 +146,7 @@ class CameraActivity : Activity() {
     private var switching = false                        // a camera hand-over is running (LiveRenderer.beginSwitch)
     private var afterCover: (() -> Unit)? = null         // e.g. the zoom-out that continues on the new camera
     private var rawSession = false
+    private val rawRefused = mutableSetOf<String>()       // cameras whose RAW session was refused
     private var burstSession = false           // the running session has the YUV output
     private var burstBusy = false
     private var lastExp = 0L; private var lastIso = 0; private var lastFocusDist: Float? = null
@@ -180,6 +182,7 @@ class CameraActivity : Activity() {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
+        logicalId = pickLogical(); camId = logicalId
         chars = mgr.getCameraCharacteristics(camId)
         baseEq = CameraProbe.equiv35(chars).takeIf { it > 0 } ?: 23f
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -592,7 +595,7 @@ class CameraActivity : Activity() {
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
-        val rawMode = mode == MODE_RAW || mode == MODE_HDR
+        val rawMode = (mode == MODE_RAW || mode == MODE_HDR) && camId !in rawRefused
         rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
@@ -629,8 +632,10 @@ class CameraActivity : Activity() {
             override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
             override fun onConfigureFailed(s: CameraCaptureSession) {
                 if (rawPhys != null) { AppLog.log(this@CameraActivity, "Tele physical RAW session refused: optical tele without RAW"); physRawBroken = true; camH.post { startSession() }; return }
-                if (lb != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() } }
-                else toast("Camera session failed")
+                if (lb != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() }; return }
+                // some phones list RAW but refuse it next to the viewfinder + JPEG: carry on without RAW on this camera
+                if (rawSession && camId !in rawRefused) { AppLog.log(this@CameraActivity, "RAW session refused on camera $camId: JPEG / processed frames instead"); rawRefused += camId; camH.post { startSession() }; return }
+                toast("Camera session failed")
             }
         }
         AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
@@ -690,7 +695,9 @@ class CameraActivity : Activity() {
      * over to the tele at 3.0 (log: "active lens 5" at 2.90), as the stock camera's 3x does.
      */
     private fun nativeFor(preset: Float): Float =
-        (if (preset > 1.5f) preset else nativeZooms.minByOrNull { abs(it - preset) }?.takeIf { abs(it / preset - 1f) < 0.25f } ?: preset)
+        // tele presets: at least the tele's own 1x (S26: 2.90 -> 3.0 stays 3.0; a 3.1x tele -> 3.1, so the tele is used)
+        (if (preset > 1.5f) nativeZooms.filter { abs(it / preset - 1f) < 0.25f }.minByOrNull { abs(it - preset) }?.let { maxOf(preset, it) } ?: preset
+         else nativeZooms.minByOrNull { abs(it - preset) }?.takeIf { abs(it / preset - 1f) < 0.25f } ?: preset)
             .coerceIn(zoomRange.start, zoomRange.endInclusive)
 
     /** Smooth zoom glide (the logical camera hands over between lenses on its own). */
@@ -819,6 +826,15 @@ class CameraActivity : Activity() {
             AppLog.log(this, String.format(Locale.US, "Tele viewfinder stream: crop %s of %dx%d, zoom ratio %s -> shows %.2fx, app crops x%.2f for zoom %.2f",
                 crop?.let { "${it.width()}x${it.height()}" } ?: "none", active.width(), active.height(), zr?.let { "%.2f".format(it) } ?: "none", shown, c, zoom))
         }
+    }
+
+    /** The back camera to start on: a logical multi-camera with the most physical lenses, else the first back camera. */
+    private fun pickLogical(): String {
+        val ids = try { mgr.cameraIdList.toList() } catch (_: Throwable) { return "0" }
+        val back = ids.mapNotNull { id -> try { id to mgr.getCameraCharacteristics(id) } catch (_: Throwable) { null } }
+            .filter { it.second.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
+        val logical = back.filter { it.second.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true }
+        return (logical.maxByOrNull { it.second.physicalCameraIds.size } ?: back.firstOrNull())?.first ?: ids.firstOrNull() ?: "0"
     }
 
     /** Every camera ID the phone answers for (listed, physical sub-cameras, hidden): lens, RAW, sizes. For the log. */

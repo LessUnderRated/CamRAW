@@ -21,6 +21,7 @@ import kotlin.math.max
 /**
  * Depth Pro 2 (S, 480x640) on the Snapdragon NPU via ONNX Runtime + QNN, with the compiled NPU graph
  * cached on disk (first launch compiles ~40 s, later launches load in ~1 s). Falls back to the CPU.
+ * Other chips (Exynos, Tensor, MediaTek): the fastest correct of NNAPI / XNNPACK / CPU ([loadOther]).
  */
 object DepthEngine {
     private const val TAG = "DepthEngine"
@@ -58,7 +59,7 @@ object DepthEngine {
     @Synchronized fun warmUp(ctx: Context): Future<*> {
         ready?.let { return it }
         val app = ctx.applicationContext
-        return exec.submit { load(app) }.also { ready = it }
+        return exec.submit { load(app); try { AppLog.log(app, "$status · chip ${android.os.Build.SOC_MANUFACTURER} ${android.os.Build.SOC_MODEL}") } catch (_: Throwable) {} }.also { ready = it }
     }
 
     private fun modelFile(ctx: Context): File {
@@ -84,9 +85,16 @@ object DepthEngine {
         }
     }
 
+    /** Snapdragon (the QNN NPU path exists only there; on Exynos / Tensor / MediaTek its libraries can crash). */
+    fun isQualcomm(): Boolean {
+        val s = (android.os.Build.SOC_MANUFACTURER + " " + android.os.Build.SOC_MODEL + " " + android.os.Build.HARDWARE).lowercase()
+        return "qti" in s || "qualcomm" in s || "snapdragon" in s || Regex("\\bsm\\d{4}").containsMatchIn(s)
+    }
+
     private fun load(ctx: Context) {
         val t0 = System.currentTimeMillis()
         val model = modelFile(ctx)
+        if (!isQualcomm()) { loadOther(ctx, model, t0); return }
         // Cache key = model size + QNN HTP library size: app updates that don't change the model or the
         // QNN runtime reuse the compiled NPU graph (no 40 s recompile after every install).
         val htp = File(ctx.applicationInfo.nativeLibraryDir, "libQnnHtp.so").length()
@@ -112,6 +120,77 @@ object DepthEngine {
         } catch (t: Throwable) { Log.w(TAG, "QNN failed", t); cache.delete() }
         session = env.createSession(model.absolutePath, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
         backend = "CPU"; status = "Depth: CPU (NPU unavailable)"
+    }
+
+    private fun options(name: String): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
+        when (name) {
+            "NNAPI" -> addNnapi(java.util.EnumSet.of(ai.onnxruntime.providers.NNAPIFlags.USE_FP16))
+            "XNNPACK" -> { addXnnpack(mapOf("intra_op_num_threads" to "4")); setIntraOpNumThreads(1) }
+            else -> setIntraOpNumThreads(4)
+        }
+    }
+
+    private fun floats(ctx: Context, name: String): FloatArray? = try {
+        val b = ctx.assets.open(name).use { it.readBytes() }
+        val bb = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        FloatArray(bb.remaining() / 4).also { bb.asFloatBuffer().get(it) }
+    } catch (_: Throwable) { null }
+
+    private fun runOnce(s: OrtSession, chw: FloatArray): FloatArray =
+        OnnxTensor.createTensor(env, FloatBuffer.wrap(chw), longArrayOf(1, 3, MH.toLong(), MW.toLong())).use { t ->
+            s.run(mapOf("frame" to t)).use { r -> val fb = (r[0] as OnnxTensor).floatBuffer; FloatArray(fb.remaining()).also { fb.get(it) } }
+        }
+
+    /**
+     * Not a Snapdragon: try NNAPI (the vendor NPU / GPU driver, fp16), ONNX Runtime's XNNPACK and plain CPU, each checked
+     * against the reference output exported from PyTorch (mean relative error < 5%), and keep the fastest that is
+     * right. The pick is remembered; a backend that crashed the app while being tried is never tried again.
+     */
+    private fun loadOther(ctx: Context, model: File, t0: Long) {
+        val prefs = ctx.getSharedPreferences("camraw", Context.MODE_PRIVATE)
+        val key = "depth_backend_${model.length()}"
+        val trying = prefs.getString("depth_trying", null)
+        if (trying != null) prefs.edit().putBoolean("depth_bad_$trying", true).remove("depth_trying").commit()
+        val saved = prefs.getString(key, null)
+        val all = listOf("NNAPI", "XNNPACK", "CPU").filter { it == "CPU" || !prefs.getBoolean("depth_bad_$it", false) }
+        if (saved != null && saved in all) {
+            try {
+                status = "Depth: loading ($saved)…"
+                session = env.createSession(model.absolutePath, options(saved)); backend = saved
+                status = "Depth: $saved ready (${System.currentTimeMillis() - t0} ms)"; return
+            } catch (t: Throwable) { Log.w(TAG, "$saved failed", t); prefs.edit().remove(key).apply() }
+        }
+        val refIn = floats(ctx, "models/ref_input.bin"); val refOut = floats(ctx, "models/ref_output.bin")
+        var best: Pair<String, Long>? = null; var bestSession: OrtSession? = null
+        val notes = ArrayList<String>()
+        for (name in all) {
+            status = "Depth: testing $name (first launch only)…"
+            prefs.edit().putString("depth_trying", name).commit()
+            try {
+                val s = env.createSession(model.absolutePath, options(name))
+                var ok = true; var ms = Long.MAX_VALUE
+                if (refIn != null && refOut != null) {
+                    val out = runOnce(s, refIn)
+                    var num = 0.0; var den = 0.0
+                    for (i in out.indices) { num += kotlin.math.abs(out[i] - refOut[i]); den += kotlin.math.abs(refOut[i]) }
+                    val err = num / maxOf(den, 1e-12)
+                    ok = err < 0.05
+                    val tA = System.currentTimeMillis(); runOnce(s, refIn); ms = System.currentTimeMillis() - tA
+                    notes += String.format(java.util.Locale.US, "%s %d ms err %.2f%%", name, ms, err * 100)
+                }
+                if (ok && (best == null || ms < best.second)) { bestSession?.close(); best = name to ms; bestSession = s } else s.close()
+            } catch (t: Throwable) { notes += "$name failed (${t.javaClass.simpleName})"; Log.w(TAG, "$name failed", t) }
+            prefs.edit().remove("depth_trying").commit()
+        }
+        val b = best
+        if (b != null && bestSession != null) {
+            session = bestSession; backend = b.first
+            prefs.edit().putString(key, b.first).apply()
+            status = "Depth: ${b.first} (${notes.joinToString(" · ")})"
+        } else {
+            session = env.createSession(model.absolutePath, OrtSession.SessionOptions().apply { setIntraOpNumThreads(4) })
+            backend = "CPU"; status = "Depth: CPU (${notes.joinToString(" · ")})"
+        }
     }
 
     /**
