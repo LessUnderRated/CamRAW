@@ -23,7 +23,9 @@ data class Lens(
     val eq35 get() = if (isNative) 0f else focal * 36f / sensorW
     val isNative get() = focal <= 0f
     val format: String get() = when {
-        sensorW >= 40f -> "645"
+        sensorW >= 60f -> "6x7"
+        sensorW >= 50f -> "645"
+        sensorW >= 40f -> "GFX"
         sensorW >= 30f -> "FF"
         else -> "APS-C"
     }
