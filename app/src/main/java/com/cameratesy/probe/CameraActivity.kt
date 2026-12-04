@@ -254,6 +254,7 @@ class CameraActivity : Activity() {
         root.addView(cover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val box = FrameLayout(this)
         reticle = Reticle(this)
+        ui.post(loadingPoll)
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -437,6 +438,15 @@ class CameraActivity : Activity() {
     private fun viewRect(): FloatArray {
         val w = resources.displayMetrics.widthPixels.toFloat()
         return floatArrayOf(0f, 36 * dp, w, w * 4f / 3f)
+    }
+
+    /** Focus box shows the loading animation while the live lens view waits for its depth. */
+    private val loadingPoll = object : Runnable {
+        override fun run() {
+            val l = live
+            reticle.setLoading(liveOn && l != null && l.enabled && l.depthPending, focusNorm[0], focusNorm[1])
+            ui.postDelayed(this, 120)
+        }
     }
 
     private fun stopLive() { closeCamera(); live?.release(); live = null; camSurface = null }
@@ -710,6 +720,7 @@ class CameraActivity : Activity() {
     private fun switchCamera(t: CamOpt) {
         AppLog.log(this, "Switching to camera ${t.id} (${t.label}) at zoom ${"%.2f".format(zoom)}")
         holdFrame()
+        live?.resetDepth()          // the old camera's depth does not fit the new view
         closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
         applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
     }
@@ -1292,15 +1303,45 @@ class CameraActivity : Activity() {
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
-    override fun onDestroy() { stopLive(); camThread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() { ui.removeCallbacks(loadingPoll); stopLive(); camThread.quitSafely(); super.onDestroy() }
 
     /** Focus square that appears where you tap and fades out. */
     private class Reticle(ctx: Context) : View(ctx) {
-        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 110, 60); style = Paint.Style.STROKE; strokeWidth = 1.6f * ctx.resources.displayMetrics.density }
+        private val dpx = ctx.resources.displayMetrics.density
+        private val p = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 110, 60); style = Paint.Style.STROKE; strokeWidth = 1.6f * dpx }
+        private val faint = Paint(p).apply { alpha = 80 }
+        private val run = Paint(p).apply { strokeWidth = 2.6f * dpx; strokeCap = Paint.Cap.ROUND }
         private var x = -1f; private var y = -1f
         private val s = 30 * ctx.resources.displayMetrics.density
-        fun show(nx: Float, ny: Float) { x = nx; y = ny; alpha = 1f; invalidate(); animate().cancel(); animate().alpha(0.35f).setStartDelay(1200).setDuration(600).start() }
-        fun hide() { x = -1f; invalidate() }
-        override fun onDraw(c: Canvas) { if (x < 0) return; val cx = x * width; val cy = y * height; c.drawRect(cx - s, cy - s, cx + s, cy + s, p) }
+        private var loading = false
+        private var autoShown = false                 // shown only for the loading animation (no tap): hide after
+        private val path = android.graphics.Path()
+        fun show(nx: Float, ny: Float) { x = nx; y = ny; autoShown = false; alpha = 1f; invalidate(); animate().cancel(); if (!loading) animate().alpha(0.35f).setStartDelay(1200).setDuration(600).start() }
+        fun hide() { if (loading) return; x = -1f; invalidate() }
+        /** Loading (the live lens view is waiting for its depth): a bright segment runs around the focus box. */
+        fun setLoading(on: Boolean, nx: Float, ny: Float) {
+            if (on == loading) { if (on && autoShown) { x = nx; y = ny }; return }
+            loading = on
+            animate().cancel()
+            if (on) {
+                if (x < 0) { autoShown = true }
+                if (autoShown) { x = nx; y = ny }
+                alpha = 1f; postInvalidateOnAnimation()
+            } else if (autoShown) animate().alpha(0f).setStartDelay(150).setDuration(300).withEndAction { if (!loading) { x = -1f; autoShown = false; alpha = 1f; invalidate() } }.start()
+            else { invalidate(); animate().alpha(0.35f).setStartDelay(600).setDuration(600).start() }
+        }
+        override fun onDraw(c: Canvas) {
+            if (x < 0) return
+            val cx = x * width; val cy = y * height
+            if (!loading) { c.drawRect(cx - s, cy - s, cx + s, cy + s, p); return }
+            c.drawRect(cx - s, cy - s, cx + s, cy + s, faint)
+            // a segment a quarter of the perimeter long, once round in 1.1 s, clockwise from the top-left corner
+            val per = 8 * s; val len = per * 0.25f
+            val t = (android.os.SystemClock.uptimeMillis() % 1100L) / 1100f
+            path.reset(); path.moveTo(cx - s, cy - s); path.lineTo(cx + s, cy - s); path.lineTo(cx + s, cy + s); path.lineTo(cx - s, cy + s); path.close()
+            run.pathEffect = android.graphics.DashPathEffect(floatArrayOf(len, per - len), per - t * per)
+            c.drawPath(path, run)
+            postInvalidateOnAnimation()
+        }
     }
 }

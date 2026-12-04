@@ -48,6 +48,13 @@ class LiveRenderer(
     @Volatile var clipFrac = 0f
     @Volatile var aeSettled = true
     fun notifyLensSwitch() = smoother.notifySwitch()
+    /** Lens processing is on but no depth map has arrived yet (the viewfinder shows the plain camera image). */
+    @Volatile var depthPending = false; private set
+    /** Drop the depth maps (another camera: its view differs); the effect waits for this camera's first depth. */
+    fun resetDepth() = h.post {
+        for (d in depths) { glDeleteTextures(1, intArrayOf(d.tex.id), 0); if (d.tex.fbo != 0) glDeleteFramebuffers(1, intArrayOf(d.tex.fbo), 0) }
+        depths.clear(); latestDepth = null
+    }
     private val smoother = LensSwitchSmoother()
     private var frozen: Tex? = null
     private var frozenZoom = 1f
@@ -304,6 +311,7 @@ class LiveRenderer(
         }
         val frame = ring[best] ?: return
         val ft = ringTime[best]
+        depthPending = useDepth && l != null && depths.isEmpty()
         if (!useDepth || depths.isEmpty() || l == null) {
             val v = viewTarget()
             pass("copy", v.fbo, v.w, v.h, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uFlipY" to 0f))
