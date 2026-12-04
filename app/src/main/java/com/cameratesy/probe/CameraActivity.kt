@@ -132,7 +132,6 @@ class CameraActivity : Activity() {
     @Volatile private var physRawBroken = false          // the HAL refused / never delivered it: optical tele without RAW
     @Volatile private var rawPhys: String? = null        // the running session's RAW is that physical stream
     private val UW_BELOW = 0.95f
-    private lateinit var cover: ImageView                // last frame, held over a camera switch (no black frame)
     @Volatile private var awaitFirst = false             // cover up: waiting for the new camera's first result
     @Volatile private var camLive = false                // ... got it; now waiting for frames drawn on screen
     private var drawnAfter = 0
@@ -264,11 +263,6 @@ class CameraActivity : Activity() {
         // Full-screen live view: viewfinder inside the rect, its own blurred continuation outside it.
         preview = TextureView(this)
         root.addView(preview, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        cover = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_XY; visibility = View.GONE
-            setRenderEffect(android.graphics.RenderEffect.createBlurEffect(36f, 36f, android.graphics.Shader.TileMode.CLAMP))
-        }
-        root.addView(cover, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val box = FrameLayout(this)
         reticle = Reticle(this)
         ui.post(loadingPoll)
@@ -747,15 +741,13 @@ class CameraActivity : Activity() {
     }
 
     /**
-     * Cover a camera switch with the last frame, blurred and full screen (never scaled down: that showed the old view and
-     * black around it). It fades once the new camera's frames are drawn; the zoom movement itself happens on a live
-     * camera (see [animateZoomTo]), as in the stock camera.
+     * A camera switch: the old and new camera can't stream at once (the ultra-wide is also one of camera 0's own
+     * lenses, and Samsung opens one rear camera at a time). The live view keeps playing the old camera's buffered
+     * frames (it shows them with a delay anyway) through the gap, then cuts to the new camera and crossfades over its
+     * exposure warm-up (LiveRenderer.beginSwitch). [afterCover] runs once the new camera's frames are on screen.
      */
     private fun holdFrame() {
-        val bmp = try { preview.getBitmap(maxOf(1, preview.width / 3), maxOf(1, preview.height / 3)) } catch (_: Throwable) { null } ?: return
-        cover.animate().cancel()
-        cover.setImageBitmap(bmp); cover.alpha = 1f
-        cover.visibility = View.VISIBLE
+        live?.beginSwitch()
         awaitFirst = true; camLive = false
         ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 2500)        // never stuck if no frame comes
     }
@@ -771,7 +763,6 @@ class CameraActivity : Activity() {
 
     private val releaseCover = Runnable {
         awaitFirst = false; camLive = false
-        cover.animate().alpha(0f).setStartDelay(0).setDuration(200).withEndAction { cover.visibility = View.GONE; cover.setImageDrawable(null) }.start()
         afterCover?.let { afterCover = null; it() }
     }
 

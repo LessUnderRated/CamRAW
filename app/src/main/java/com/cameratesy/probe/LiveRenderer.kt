@@ -48,6 +48,30 @@ class LiveRenderer(
     @Volatile var clipFrac = 0f
     @Volatile var aeSettled = true
     fun notifyLensSwitch() = smoother.notifySwitch()
+
+    // Camera switch (the app reopens another camera: there is a gap with no frames). The view keeps playing the
+    // buffered old-camera frames at the current delay through the gap, cuts to the new camera's newest frame when it
+    // arrives (the smoother holds and crossfades over its exposure warm-up), and eases the delay back in afterwards.
+    @Volatile private var playingOut = false
+    private var playoutStart = 0L
+    private var effDelayNs = 0.0
+    private var lastDrawNs = 0L
+    fun beginSwitch() = h.post {
+        smoother.notifySwitch()
+        playingOut = true; playoutStart = System.nanoTime()
+        h.removeCallbacks(playout); h.post(playout)
+    }
+    private val playout = object : Runnable {
+        override fun run() {
+            if (!playingOut || released) return
+            val now = System.nanoTime()
+            if (now - playoutStart > 3_000_000_000L || count == 0) { playingOut = false; return }
+            val p = params; val l = lens
+            val needDepth = enabled && l != null && (!l.isNative || p.view != 0)
+            try { draw(now, needDepth, p, l) } catch (_: Throwable) { playingOut = false; return }
+            h.postDelayed(this, 16)
+        }
+    }
     /** Lens processing is on but no depth map has arrived yet (the viewfinder shows the plain camera image). */
     @Volatile var depthPending = false; private set
     /** Drop the depth maps (another camera: its view differs); the effect waits for this camera's first depth. */
@@ -182,6 +206,7 @@ class LiveRenderer(
     }
 
     private fun frame() {
+        if (playingOut) { playingOut = false; h.removeCallbacks(playout) }     // the new camera is here
         camST.updateTexImage(); camST.getTransformMatrix(texM)
         val now = System.nanoTime()
         // 0) tiny thumbnail of the raw frame -> photometric + spatial alignment state
@@ -302,7 +327,12 @@ class LiveRenderer(
     private fun draw(now: Long, useDepth: Boolean, p: LensParams, l: Lens?) {
         EGL14.eglMakeCurrent(dpy, winSurf, winSurf, eglCtx)
         // pick the ring frame closest to (now - delay)
-        val td = now - (if (useDepth) currentDelayNs().toLong() else 0L)
+        // effective delay: held through a camera switch's play-out; drops at once (a cut forward), grows back slowly
+        // (30% slower playback) so the picture never jumps back in time
+        val dtNs = if (lastDrawNs == 0L) 0.0 else (now - lastDrawNs).toDouble(); lastDrawNs = now
+        val target = when { playingOut -> effDelayNs; useDepth && depths.isNotEmpty() -> currentDelayNs(); else -> 0.0 }
+        effDelayNs = if (target <= effDelayNs) target else minOf(target, effDelayNs + dtNs * 0.3)
+        val td = now - effDelayNs.toLong()
         var best = (head - 1 + RING) % RING; var bestErr = Long.MAX_VALUE
         for (k in 0 until count) {
             val i = (head - 1 - k + RING) % RING
