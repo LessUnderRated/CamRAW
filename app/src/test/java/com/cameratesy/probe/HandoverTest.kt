@@ -66,4 +66,30 @@ class HandoverTest {
         repeat(30) { assertNull(h2.accept(0f, 1_000_000_000L)) }        // black stays out, even late
         assertEquals("accepted on timeout", h2.accept(0.2f, 1_900_000_000L))
     }
+
+    /** Logged on the S26 (0.54): camera switches 525-755 ms, session restarts 39-169 ms, interleaved. */
+    @Test fun estimatesFromTheLoggedGapsCoverTheNextCameraSwitch() {
+        val h = Handover()
+        val log = listOf(0 to 728.0, 0 to 525.0, 0 to 722.0, 0 to 528.0, 1 to 77.0, 0 to 734.0, 0 to 701.0, 1 to 83.0, 0 to 755.0, 1 to 169.0, 1 to 167.0)
+        for ((kind, gap) in log) {
+            val est = h.gapEstimate(kind) / 1e6
+            if (kind == 0) {
+                val (still, _) = simulate(gap, 0.0, est)
+                println("camera switch gap $gap ms, estimate %.0f ms: longest still picture %.0f ms".format(est, still))
+                assertTrue("gap $gap with estimate $est: still $still ms", still <= 50.0)
+            }
+            h.record(kind, gap * 1e6)
+        }
+        // restarts no longer drag the camera-switch estimate down
+        assertTrue(h.gapEstimate(0) / 1e6 >= 755.0)
+        assertTrue(h.gapEstimate(1) / 1e6 < 300.0)
+    }
+
+    /** Logged: a new camera that never came within the brightness band held 1.8 s; now steady frames go after 0.7 s. */
+    @Test fun aSteadyButDifferentExposureIsAcceptedSooner() {
+        val h = Handover(); h.startGap(0.45f)
+        var at = -1L
+        for (k in 0 until 40) { val t = k * 33_000_000L; if (h.accept(0.16f, t) != null) { at = t; break } }
+        assertTrue("accepted at ${at / 1e6} ms", at in 700_000_000L..800_000_000L)
+    }
 }

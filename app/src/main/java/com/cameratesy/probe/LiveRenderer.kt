@@ -47,6 +47,8 @@ class LiveRenderer(
     /** Share of the live frame at the clip point (any channel >= 250/255), for HDR+ exposure metering. */
     @Volatile var clipFrac = 0f
     @Volatile var aeSettled = true
+    /** Extra centre crop of the camera frame (a physical stream that does not apply the app's zoom itself). */
+    @Volatile var previewCrop = 1f
     fun notifyLensSwitch() { if (sw == Sw.IDLE) smoother.notifySwitch() }
 
     // ---- Camera switch hand-over (the app closes one camera and opens another: the two can't stream at once).
@@ -67,21 +69,21 @@ class LiveRenderer(
     private var shownIdx = -1
     private var lumaLast = 0f
     private var dropDepthBefore = 0L
-    private var gapEstNs = 500e6                      // measured gaps (EMA): close -> first accepted new frame
+    private var swKind = 0                            // 0 another camera, 1 a new session on the same camera
     private var effDelayNs = 0.0
     private var lastDrawNs = 0L
     /** UI thread: the hand-over is done (new camera on screen), with timings for the log. */
     @Volatile var onSwitchDone: ((String) -> Unit)? = null
 
     /** Start a hand-over; returns (on [cb], UI side) how long to keep the old camera running (the pre-roll), in ms. */
-    fun beginSwitch(cb: (Long) -> Unit) = h.post {
+    fun beginSwitch(kind: Int, cb: (Long) -> Unit) = h.post {
         val now = System.nanoTime()
         if (count == 0 || released) { cb(0L); return@post }
-        sw = Sw.PREROLL; swStart = now; lastTickNs = now
+        sw = Sw.PREROLL; swStart = now; lastTickNs = now; swKind = kind
         lastOldNs = ringTime[(head - 1 + RING) % RING]
         playT = now - effDelayNs.toLong()
         // bank needed at the gap: rate * gap; banked by then: current delay + (1 - rate) * preroll
-        val pre = ho.prerollNs(gapEstNs, effDelayNs)
+        val pre = ho.prerollNs(ho.gapEstimate(kind), effDelayNs)
         h.removeCallbacks(tick); h.post(tick)
         cb((pre / 1e6).toLong())
     }
@@ -111,7 +113,7 @@ class LiveRenderer(
         val prerollMs = ((if (gapStart > 0) gapStart else now) - swStart) / 1e6
         val gapMs = if (gapStart > 0) (now - gapStart) / 1e6 else 0.0
         val bankMs = (lastOldNs - playT).coerceAtLeast(0L) / 1e6
-        if (gapStart > 0 && why == "new frame") gapEstNs = gapEstNs * 0.6 + (now - gapStart) * 0.4
+        if (gapStart > 0) ho.record(swKind, (now - gapStart).toDouble())
         // crossfade from the frame on screen into the live camera
         if (shownIdx >= 0) ring[shownIdx]?.let { shown ->
             val fz = frozen ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { frozen = it }
@@ -122,8 +124,8 @@ class LiveRenderer(
         effDelayNs = 0.0
         dropDepthBefore = now
         h.removeCallbacks(tick)
-        val info = String.format(java.util.Locale.US, "Camera hand-over: pre-roll %.0f ms, gap %.0f ms (%s after %d new frames), bank left %.0f ms, next gap estimate %.0f ms",
-            prerollMs, gapMs, why, ho.newFrames, bankMs, gapEstNs / 1e6)
+        val info = String.format(java.util.Locale.US, "Camera hand-over (%s): pre-roll %.0f ms, gap %.0f ms (%s after %d new frames), bank left %.0f ms, next gap estimate %.0f ms",
+            if (swKind == 0) "camera" else "session", prerollMs, gapMs, why, ho.newFrames, bankMs, ho.gapEstimate(swKind) / 1e6)
         onSwitchDone?.invoke(info)
     }
 
@@ -262,6 +264,11 @@ class LiveRenderer(
 
     private fun frame() {
         camST.updateTexImage(); camST.getTransformMatrix(texM)
+        val pc = previewCrop
+        if (pc > 1.001f) {   // crop the frame about its centre before the camera's own transform
+            android.opengl.Matrix.translateM(texM, 0, 0.5f, 0.5f, 0f); android.opengl.Matrix.scaleM(texM, 0, 1f / pc, 1f / pc, 1f)
+            android.opengl.Matrix.translateM(texM, 0, -0.5f, -0.5f, 0f)
+        }
         val now = System.nanoTime()
         // 0) tiny thumbnail of the raw frame -> photometric + spatial alignment state
         val thumb = target("thumb", LensSwitchSmoother.TW, LensSwitchSmoother.TH, GL_RGBA8, GL_LINEAR)
@@ -280,11 +287,7 @@ class LiveRenderer(
         for (i in 0 until thumbBytes.size / 4) { val o = i * 4; lsum += (thumbBytes[o].toInt() and 255) * 54 + (thumbBytes[o + 1].toInt() and 255) * 183 + (thumbBytes[o + 2].toInt() and 255) * 19 }
         val luma = lsum / (thumbBytes.size / 4 * 256f * 255f)
         if (sw == Sw.GAP) {
-            // a new-camera frame: banked, never shown until accepted
-            val slot = ring[head] ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { ring[head] = it }
-            pass("copy_oes", slot.fbo, RW, RH, listOf("uOld" to thumb.id), mapOf("uTexM" to texM, "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()),
-                "uGain" to floatArrayOf(1f, 1f, 1f), "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f, "uOldScale" to 1f), oesTex)
-            ringTime[head] = now; head = (head + 1) % RING; count = minOf(count + 1, RING)
+            // a new-camera frame: only its brightness is checked (not stored: the ring still holds the old frames playing out)
             ho.accept(luma, now - gapStart)?.let { finishSwitch(now, it) }
             return
         }

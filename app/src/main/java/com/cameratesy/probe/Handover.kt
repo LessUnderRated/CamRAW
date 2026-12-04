@@ -11,7 +11,18 @@ import kotlin.math.abs
 class Handover(val rate: Double = 0.4) {
     /** Pre-roll (ns) for an expected gap [gapEstNs] when frames are already shown [delayNs] late. */
     fun prerollNs(gapEstNs: Double, delayNs: Double): Double =
-        ((rate * gapEstNs - delayNs) / (1 - rate)).coerceIn(0.0, 450e6)
+        ((rate * gapEstNs - delayNs) / (1 - rate)).coerceIn(0.0, 650e6)
+
+    /**
+     * Expected gap per kind of switch (0 = another camera: close + open + warm-up, logged 525-755 ms on the S26;
+     * 1 = a new session on the same camera, 40-170 ms). Sized from the longest of the recent gaps, not their mean:
+     * running out of banked frames costs a visible hold, a slightly long pre-roll only a little slow motion.
+     */
+    private val recent = arrayOf(ArrayDeque(listOf(650e6)), ArrayDeque(listOf(200e6)))
+    fun gapEstimate(kind: Int): Double = (recent[kind].maxOrNull() ?: 650e6) * 1.1
+    fun record(kind: Int, gapNs: Double) {
+        val q = recent[kind]; q.addLast(gapNs.coerceAtMost(1_000e6)); while (q.size > 4) q.removeFirst()
+    }
 
     /** Play-out clock: advances at [rate] of real time. */
     fun advance(playT: Long, dtNs: Long): Long = playT + (dtNs * rate).toLong()
@@ -35,9 +46,12 @@ class Handover(val rate: Double = 0.4) {
         val stable = prev >= 0f && abs(luma - prev) < 0.10f * maxOf(luma, 0.02f)
         prev = luma
         val close = oldLuma < 0.03f || (luma > 0.45f * oldLuma && luma < 2.2f * oldLuma)
+        // staged: close to the old brightness and steady; later, steady and clearly not black; at last anything lit
+        // (logged: two switches never landed inside the close band and held 1.8 s)
         return when {
             n >= 3 && close && stable -> "new frame"
-            sinceGapNs > 1_800_000_000L && luma > 0.01f -> "accepted on timeout"
+            n >= 3 && sinceGapNs > 700_000_000L && stable && luma > 0.25f * oldLuma -> "steady frame"
+            sinceGapNs > 1_200_000_000L && luma > 0.01f -> "accepted on timeout"
             else -> null
         }
     }

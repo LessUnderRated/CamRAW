@@ -131,6 +131,8 @@ class CameraActivity : Activity() {
     private var physRawReader: ImageReader? = null
     @Volatile private var physRawBroken = false          // the HAL refused / never delivered it: optical tele without RAW
     @Volatile private var rawPhys: String? = null        // the running session's RAW is that physical stream
+    @Volatile private var previewPhys: String? = null    // ... and the viewfinder too (Samsung keeps the main lens active)
+    private var previewCropLogged = false
     private val UW_BELOW = 0.95f
     private var switching = false                        // a camera hand-over is running (LiveRenderer.beginSwitch)
     private var afterCover: (() -> Unit)? = null         // e.g. the zoom-out that continues on the new camera
@@ -575,7 +577,7 @@ class CameraActivity : Activity() {
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
         val rawMode = mode == MODE_RAW || mode == MODE_HDR
-        rawPhys = null
+        rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
@@ -583,8 +585,13 @@ class CameraActivity : Activity() {
             // tele: RAW from its physical stream; the logical camera (no logical RAW stream) switches to the tele itself
             val pr = physRawReader; val pid = physTeleId
             if (pr != null && pid != null) {
-                val rb = base + OutputConfiguration(pr.surface).apply { setPhysicalCameraId(pid) }
-                if (supported(rb)) { base = rb; rawSession = true; rawPhys = pid }
+                // the viewfinder from the tele as well: Samsung keeps the main lens active for the logical preview
+                // even at 3-9x (log: "active lens 5"), so without this the screen shows a main-sensor crop
+                val rawOut = OutputConfiguration(pr.surface).apply { setPhysicalCameraId(pid) }
+                val withTelePreview = listOf(OutputConfiguration(surf).apply { setPhysicalCameraId(pid) }) + base.drop(1) + rawOut
+                val rb = base + rawOut
+                if (supported(withTelePreview)) { base = withTelePreview; rawSession = true; rawPhys = pid; previewPhys = pid }
+                else if (supported(rb)) { base = rb; rawSession = true; rawPhys = pid }
             }
             if (!rawSession) { AppLog.log(this, "Tele physical RAW stream not supported: optical tele without RAW"); physRawBroken = true; confKind = 1 }
         }
@@ -610,7 +617,7 @@ class CameraActivity : Activity() {
                 else toast("Camera session failed")
             }
         }
-        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
+        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -650,6 +657,7 @@ class CameraActivity : Activity() {
             val ae = res.get(CaptureResult.CONTROL_AE_STATE)
             live?.aeSettled = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
                 ae == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED || ae == CaptureResult.CONTROL_AE_STATE_LOCKED
+            previewPhys?.let { pp -> res.physicalCameraResults[pp]?.let { teleViewfinderCrop(it) } }
             val id = res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID) ?: return
             if (id != activePhysical) {
                 if (activePhysical != null) live?.notifyLensSwitch()      // lens hand-over: smooth it
@@ -735,7 +743,7 @@ class CameraActivity : Activity() {
     private fun configureFor(z: Float) {
         val t = targetFor(z)
         if (t.id != camId) switchCamera(t)
-        else if (camId == logicalId && sessionKind(z) != confKind && !switching) holdFrame { camH.post { if (device != null) startSession() } }
+        else if (camId == logicalId && sessionKind(z) != confKind && !switching) holdFrame(1) { camH.post { if (device != null) startSession() } }
     }
 
     /**
@@ -744,19 +752,19 @@ class CameraActivity : Activity() {
      * says how long to keep it running (pre-roll) so the banked frames cover the gap; then [action] closes / reopens.
      * The new camera only appears once its frames are good (LiveRenderer.onSwitchDone -> [handoverDone]).
      */
-    private fun holdFrame(action: () -> Unit) {
+    private fun holdFrame(kind: Int, action: () -> Unit) {
         val l = live
         if (l == null) { action(); return }
         switching = true
         ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 6000)        // never stuck
-        l.beginSwitch { preMs -> ui.postDelayed({ l.cameraClosing(); action() }, preMs) }
+        l.beginSwitch(kind) { preMs -> ui.postDelayed({ l.cameraClosing(); action() }, preMs) }
     }
 
     /** Close the open camera and open [t] (the zoom stays as it is: the new camera shows the same view). */
     private fun switchCamera(t: CamOpt) {
         if (switching) return                                  // one at a time; re-checked when it is done
         AppLog.log(this, "Switching to camera ${t.id} (${t.label}) at zoom ${"%.2f".format(zoom)}")
-        holdFrame {
+        holdFrame(0) {
             activePhysical = null                              // the new camera's lens is not a logical hand-over
             closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
             applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
@@ -773,6 +781,26 @@ class CameraActivity : Activity() {
         afterCover?.let { afterCover = null; it() }
         // the zoom may have moved on to another lens while this one was switching
         if (afterCover == null && zoomAnim?.isRunning != true) { ui.removeCallbacks(reconfigure); ui.postDelayed(reconfigure, 400) }
+    }
+
+    /**
+     * How much the tele's own stream is zoomed, from its physical result (crop region against its active array, and
+     * its zoom ratio), so the viewfinder can crop the rest digitally to the app's zoom.
+     */
+    private fun teleViewfinderCrop(pr: CaptureResult) {
+        val active = physTeleChars?.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val crop = pr.get(CaptureResult.SCALER_CROP_REGION)
+        val cropK = if (crop != null && crop.width() > 0) active.width().toFloat() / crop.width() else 1f
+        val zr = pr.get(CaptureResult.CONTROL_ZOOM_RATIO)
+        // a zoom ratio equal to the app's logical one is the logical value passed through; otherwise it is relative to the tele
+        val shown = when { zr == null -> physTeleNative * cropK; abs(zr - zoom) < 0.02f * zoom -> zr * cropK; else -> physTeleNative * zr * cropK }
+        val c = (zoom / shown).coerceIn(1f, 8f)
+        live?.previewCrop = c
+        if (!previewCropLogged) {
+            previewCropLogged = true
+            AppLog.log(this, String.format(Locale.US, "Tele viewfinder stream: crop %s of %dx%d, zoom ratio %s -> shows %.2fx, app crops x%.2f for zoom %.2f",
+                crop?.let { "${it.width()}x${it.height()}" } ?: "none", active.width(), active.height(), zr?.let { "%.2f".format(it) } ?: "none", shown, c, zoom))
+        }
     }
 
     /** Every camera ID the phone answers for (listed, physical sub-cameras, hidden): lens, RAW, sizes. For the log. */
