@@ -91,7 +91,7 @@ class RawMerge(private val ref: RawDevelop.Input, threads: Int = Runtime.getRunt
         par(ty) { y0, y1 ->
             for (t in y0 until y1) for (s in 0 until tx) {
                 val o = init(s, t)
-                var best = Float.MAX_VALUE; var bx = o[0]; var by = o[1]
+                var best = Float.MAX_VALUE; var bx = o[0]; var by = o[1]; var atInit = Float.MAX_VALUE
                 for (dy in -r..r) for (dx in -r..r) {
                     val ox = o[0] + dx; val oy = o[1] + dy
                     var e = 0f
@@ -102,8 +102,11 @@ class RawMerge(private val ref: RawDevelop.Input, threads: Int = Runtime.getRunt
                             e += if (l2) d * d else abs(d)
                         }
                     }
+                    if (dx == 0 && dy == 0) atInit = e
                     if (e < best) { best = e; bx = ox; by = oy }
                 }
+                // a featureless tile (plain wall) fits every offset about equally: keep the coarser level's estimate
+                if (best > 0.95f * atInit) { bx = o[0]; by = o[1] }
                 out[t * tx + s][0] = bx; out[t * tx + s][1] = by
             }
         }
@@ -113,7 +116,16 @@ class RawMerge(private val ref: RawDevelop.Input, threads: Int = Runtime.getRunt
     /** Add one frame (same size and exposure as the reference). Returns a log line. */
     fun add(data: ShortArray): String {
         require(data.size == ref.data.size)
-        val altG = grey(data); val ap = pyramid(altG)
+        val altG = grey(data)
+        // match brightness first (a frame at another exposure would align by brightness, not by content): median ratio
+        val k0 = run {
+            val ra = ArrayList<Float>(); val aa = ArrayList<Float>()
+            for (i in refG.p.indices step 7) { val r = refG.p[i]; if (r in 0.01f..0.8f) ra.add(r) }
+            for (i in altG.p.indices step 7) { val a = altG.p[i]; if (a in 0.01f..0.8f) aa.add(a) }
+            if (ra.size < 100 || aa.size < 100) 1f else { ra.sort(); aa.sort(); (ra[ra.size / 2] / aa[aa.size / 2]).coerceIn(0.125f, 8f) }
+        }
+        if (abs(k0 - 1f) > 0.01f) par(qh) { a, b -> for (i in a * qw until b * qw) altG.p[i] *= k0 }
+        val ap = pyramid(altG)
         // coarsest usable level: one global shift (exhaustive); then per tile, each level refining its parent's offset
         // (x factor) by +-4 where the levels are 4x apart, +-2 where 2x (the paper's search radii)
         val fac = intArrayOf(2, 4, 4)
@@ -145,10 +157,11 @@ class RawMerge(private val ref: RawDevelop.Input, threads: Int = Runtime.getRunt
             val r = refG.p[qy * qw + qx]; val a = altG.p[q]
             if (r in 0.05f..0.7f && a in 0.05f..0.7f) ratios.add(r / a)
         }
-        val k = if (ratios.size >= 100) { ratios.sort(); ratios[ratios.size / 2].coerceIn(0.5f, 2f) } else 1f
+        val kRel = if (ratios.size >= 100) { ratios.sort(); ratios[ratios.size / 2].coerceIn(0.5f, 2f) } else 1f
+        val k = k0 * kRel                                   // raw alt -> reference brightness
         // difference, 3x3 averaged
         val diff = FloatArray(qw * qh)
-        par(qh) { a, b -> for (qy in a until b) for (qx in 0 until qw) { val q = at(qx, qy); diff[qy * qw + qx] = if (q < 0) Float.NaN else k * altG.p[q] - refG.p[qy * qw + qx] } }
+        par(qh) { a, b -> for (qy in a until b) for (qx in 0 until qw) { val q = at(qx, qy); diff[qy * qw + qx] = if (q < 0) Float.NaN else kRel * altG.p[q] - refG.p[qy * qw + qx] } }
         val dd = FloatArray(qw * qh)
         par(qh) { a, b ->
             for (qy in a until b) for (qx in 0 until qw) {

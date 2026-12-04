@@ -1111,7 +1111,8 @@ class CameraActivity : Activity() {
         }
         /** The exposure is settled on [inp]: RAW develops it; HDR first shoots more frames like it and merges them. */
         fun settle(inp: RawDevelop.Input, u: Float, res: TotalCaptureResult?) {
-            val e = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME); val iso = res?.get(CaptureResult.SENSOR_SENSITIVITY)
+            val mr = res?.let { meta(it) }                 // the RAW lens' own exposure (tele: its physical result)
+            val e = mr?.get(CaptureResult.SENSOR_EXPOSURE_TIME); val iso = mr?.get(CaptureResult.SENSOR_SENSITIVITY)
             if (!hdr || !manualSensor || res == null || e == null || iso == null || e <= 0 || iso <= 0) { finish(inp, u, res); return }
             val n = if (e >= 33_000_000L || u >= 3.9f) RAW_HDR_MAX else RAW_HDR_N
             merger = RawMerge(inp); mergeWant = n - 1; mergeU = u; mergeRes = res
@@ -1174,7 +1175,7 @@ class CameraActivity : Activity() {
                 best?.let { finish(it, bestUnder, bestRes) } ?: run { AppLog.log(this, "RAW unavailable, using JPEG"); toast("RAW unavailable — using JPEG"); openJpeg() }
                 return
             }
-            val expR = res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L; val isoR = res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
+            val expR = meta(res).get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L; val isoR = meta(res).get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             // saturated quads inside the picture: any colour, two or more colours, red, green, blue
             val c = try { RawDevelop().use { it.clipped(inp, crop) } } catch (t: Throwable) { FloatArray(5) }
             AppLog.log(this, String.format(Locale.US, "RAW frame %d %dx%d cfa %d · black %s white %.0f · WB gains %s · exp %.2f ms ISO %d (planned x%.2f under) · clipped in picture %.2f%% (2+ colours %.2f%%, R %.2f%% G %.2f%% B %.2f%%) · shading map %s",

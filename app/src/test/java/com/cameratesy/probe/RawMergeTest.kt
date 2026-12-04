@@ -64,4 +64,26 @@ class RawMergeTest {
             assertEquals(black * s, out.black[0], 0.01f); assertEquals(white * s, out.white, 0.01f)
         }
     }
+
+    /** Burst frames at twice the reference's brightness (another exposure) must still align and merge cleanly. */
+    @Test fun mergeHandlesABrighterBurst() {
+        val rnd = Random(3); val noise = 4f
+        val ref = frame(rnd, 0, 0, -1000, noise)
+        val clean = frame(Random(1), 0, 0, -1000, 0f).let { c -> FloatArray(c.size) { c[it].toFloat() } }
+        fun brighter(d: ShortArray) = ShortArray(d.size) { (((d[it].toInt() and 0xFFFF) - black) * 2f + black).toInt().coerceIn(0, 1023).toShort() }
+        RawMerge(input(ref)).use { m ->
+            val lines = listOf(4 to 2, -2 to 6, 6 to -4).map { (dx, dy) -> m.add(brighter(frame(rnd, dx, dy, -1000, noise / 2))) }
+            lines.forEach(::println)
+            assertTrue(lines.toString(), lines.all { it.contains("brightness x0.5") })
+            val out = m.result(); val s = out.dngDiv
+            var e = 0.0; var e1 = 0.0; var n = 0
+            for (y in 40 until 440) for (x in 40 until 600) {
+                val i = y * w + x
+                val dm = (out.data[i].toInt() and 0xFFFF) / s.toFloat() - clean[i]; val d1 = ref[i] - clean[i]
+                e += dm * dm; e1 += d1 * d1; n++
+            }
+            println("brighter burst: rms single %.2f merged %.2f".format(sqrt(e1 / n), sqrt(e / n)))
+            assertTrue("merged ${sqrt(e / n)} vs single ${sqrt(e1 / n)}", sqrt(e / n) < 0.7 * sqrt(e1 / n))
+        }
+    }
 }
