@@ -47,31 +47,86 @@ class LiveRenderer(
     /** Share of the live frame at the clip point (any channel >= 250/255), for HDR+ exposure metering. */
     @Volatile var clipFrac = 0f
     @Volatile var aeSettled = true
-    fun notifyLensSwitch() = smoother.notifySwitch()
+    fun notifyLensSwitch() { if (sw == Sw.IDLE) smoother.notifySwitch() }
 
-    // Camera switch (the app reopens another camera: there is a gap with no frames). The view keeps playing the
-    // buffered old-camera frames at the current delay through the gap, cuts to the new camera's newest frame when it
-    // arrives (the smoother holds and crossfades over its exposure warm-up), and eases the delay back in afterwards.
-    @Volatile private var playingOut = false
-    private var playoutStart = 0L
+    // ---- Camera switch hand-over (the app closes one camera and opens another: the two can't stream at once).
+    // The screen never shows the gap or the new camera's warm-up frames:
+    //  1. from the tap, the picture plays at 40% speed (Handover.rate), banking old-camera frames in the ring (pre-roll, sized so the
+    //     bank covers the expected gap); then the old camera closes,
+    //  2. through the gap the banked frames keep playing at that speed (held on the last one if they run out),
+    //  3. a new-camera frame is only accepted once its brightness is close to the old camera's and steady over
+    //     consecutive frames (a camera's first frames after opening are black / far off), or after a timeout,
+    //  4. then the frame on screen crossfades into the live new camera. The old depth maps stay in use (the new camera
+    //     opens at the same view) until the first one computed on a new-camera frame replaces them.
+    private enum class Sw { IDLE, PREROLL, GAP }
+    @Volatile private var sw = Sw.IDLE
+    private val ho = Handover()
+    private val ringValid = BooleanArray(48)
+    private var playT = 0L; private var lastTickNs = 0L
+    private var swStart = 0L; private var gapStart = 0L; private var lastOldNs = 0L
+    private var shownIdx = -1
+    private var lumaLast = 0f
+    private var dropDepthBefore = 0L
+    private var gapEstNs = 500e6                      // measured gaps (EMA): close -> first accepted new frame
     private var effDelayNs = 0.0
     private var lastDrawNs = 0L
-    fun beginSwitch() = h.post {
-        smoother.notifySwitch()
-        playingOut = true; playoutStart = System.nanoTime()
-        h.removeCallbacks(playout); h.post(playout)
+    /** UI thread: the hand-over is done (new camera on screen), with timings for the log. */
+    @Volatile var onSwitchDone: ((String) -> Unit)? = null
+
+    /** Start a hand-over; returns (on [cb], UI side) how long to keep the old camera running (the pre-roll), in ms. */
+    fun beginSwitch(cb: (Long) -> Unit) = h.post {
+        val now = System.nanoTime()
+        if (count == 0 || released) { cb(0L); return@post }
+        sw = Sw.PREROLL; swStart = now; lastTickNs = now
+        lastOldNs = ringTime[(head - 1 + RING) % RING]
+        playT = now - effDelayNs.toLong()
+        // bank needed at the gap: rate * gap; banked by then: current delay + (1 - rate) * preroll
+        val pre = ho.prerollNs(gapEstNs, effDelayNs)
+        h.removeCallbacks(tick); h.post(tick)
+        cb((pre / 1e6).toLong())
     }
-    private val playout = object : Runnable {
+    /** The old camera is about to close: frames from now on are the new camera's. */
+    fun cameraClosing() = h.post {
+        if (sw != Sw.PREROLL) return@post
+        sw = Sw.GAP; gapStart = System.nanoTime(); ho.startGap(lumaLast)
+    }
+    private val tick = object : Runnable {
         override fun run() {
-            if (!playingOut || released) return
+            if (released || sw == Sw.IDLE) return
             val now = System.nanoTime()
-            if (now - playoutStart > 3_000_000_000L || count == 0) { playingOut = false; return }
-            val p = params; val l = lens
-            val needDepth = enabled && l != null && (!l.isNative || p.view != 0)
-            try { draw(now, needDepth, p, l) } catch (_: Throwable) { playingOut = false; return }
+            if (now - swStart > 5_000_000_000L) { finishSwitch(now, "timeout"); return }
+            playT = ho.advance(playT, now - lastTickNs); lastTickNs = now
+            // the old camera frame for playT (never a new-camera frame; past the bank, the newest old one)
+            for (i in 0 until RING) ringValid[i] = ring[i] != null
+            val best = ho.pick(ringTime, ringValid, playT, lastOldNs)
+            if (best >= 0) {
+                shownIdx = best
+                val p = params; val l = lens
+                try { render(best, enabled && l != null && (!l.isNative || p.view != 0), p, l) } catch (_: Throwable) {}
+            }
             h.postDelayed(this, 16)
         }
     }
+    private fun finishSwitch(now: Long, why: String) {
+        val prerollMs = ((if (gapStart > 0) gapStart else now) - swStart) / 1e6
+        val gapMs = if (gapStart > 0) (now - gapStart) / 1e6 else 0.0
+        val bankMs = (lastOldNs - playT).coerceAtLeast(0L) / 1e6
+        if (gapStart > 0 && why == "new frame") gapEstNs = gapEstNs * 0.6 + (now - gapStart) * 0.4
+        // crossfade from the frame on screen into the live camera
+        if (shownIdx >= 0) ring[shownIdx]?.let { shown ->
+            val fz = frozen ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { frozen = it }
+            pass("copy", fz.fbo, RW, RH, listOf("uSrc" to shown.id), mapOf("uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()), "uFlipY" to 0f))
+            frozenZoom = zoom; framesAfterSwitch = 0; fadeStartNs = now
+        }
+        sw = Sw.IDLE; gapStart = 0L; shownIdx = -1
+        effDelayNs = 0.0
+        dropDepthBefore = now
+        h.removeCallbacks(tick)
+        val info = String.format(java.util.Locale.US, "Camera hand-over: pre-roll %.0f ms, gap %.0f ms (%s after %d new frames), bank left %.0f ms, next gap estimate %.0f ms",
+            prerollMs, gapMs, why, ho.newFrames, bankMs, gapEstNs / 1e6)
+        onSwitchDone?.invoke(info)
+    }
+
     /** Lens processing is on but no depth map has arrived yet (the viewfinder shows the plain camera image). */
     @Volatile var depthPending = false; private set
     /** Drop the depth maps (another camera: its view differs); the effect waits for this camera's first depth. */
@@ -102,7 +157,7 @@ class LiveRenderer(
     private val targets = HashMap<String, Tex>()
 
     // ring buffer of upright camera frames
-    private val RW = 720; private val RH = 960; private val RING = 16
+    private val RW = 720; private val RH = 960; private val RING = 48
     private val ring = arrayOfNulls<Tex>(RING)
     private val ringTime = LongArray(RING)     // arrival time (ns, System.nanoTime)
     private var head = 0; private var count = 0
@@ -206,7 +261,6 @@ class LiveRenderer(
     }
 
     private fun frame() {
-        if (playingOut) { playingOut = false; h.removeCallbacks(playout) }     // the new camera is here
         camST.updateTexImage(); camST.getTransformMatrix(texM)
         val now = System.nanoTime()
         // 0) tiny thumbnail of the raw frame -> photometric + spatial alignment state
@@ -222,8 +276,20 @@ class LiveRenderer(
             val o = i * 4
             if ((thumbBytes[o].toInt() and 255) >= 250 || (thumbBytes[o + 1].toInt() and 255) >= 250 || (thumbBytes[o + 2].toInt() and 255) >= 250) clipped++
         }
-        clipFrac = clipped * 4f / thumbBytes.size
-        smoother.update(thumbBytes, now)
+        var lsum = 0L
+        for (i in 0 until thumbBytes.size / 4) { val o = i * 4; lsum += (thumbBytes[o].toInt() and 255) * 54 + (thumbBytes[o + 1].toInt() and 255) * 183 + (thumbBytes[o + 2].toInt() and 255) * 19 }
+        val luma = lsum / (thumbBytes.size / 4 * 256f * 255f)
+        if (sw == Sw.GAP) {
+            // a new-camera frame: banked, never shown until accepted
+            val slot = ring[head] ?: newTex(RW, RH, GL_RGBA8, GL_LINEAR).also { ring[head] = it }
+            pass("copy_oes", slot.fbo, RW, RH, listOf("uOld" to thumb.id), mapOf("uTexM" to texM, "uRes" to floatArrayOf(RW.toFloat(), RH.toFloat()),
+                "uGain" to floatArrayOf(1f, 1f, 1f), "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f, "uOldScale" to 1f), oesTex)
+            ringTime[head] = now; head = (head + 1) % RING; count = minOf(count + 1, RING)
+            ho.accept(luma, now - gapStart)?.let { finishSwitch(now, it) }
+            return
+        }
+        lumaLast = luma
+        if (sw == Sw.IDLE) smoother.update(thumbBytes, now)
         // 1) lens switch: freeze the last old-lens frame (it keeps following the zoom) and crossfade from it
         //    once the new lens' auto-exposure has settled (or after 8 frames), over 260 ms with smoothstep
         val prevIdx = (head - 1 + RING) % RING
@@ -248,6 +314,7 @@ class LiveRenderer(
         ringTime[head] = now
         val newest = head
         head = (head + 1) % RING; count = minOf(count + 1, RING)
+        if (sw == Sw.PREROLL) { lastOldNs = now; return }      // banked for the play-out; the tick draws
         // 2) kick depth on the newest frame when the NPU is free
         val p = params; val l = lens
         val needDepth = enabled && l != null && (!l.isNative || p.view != 0)
@@ -294,6 +361,11 @@ class LiveRenderer(
         glBindTexture(GL_TEXTURE_2D, tex.id)
         val fb = ByteBuffer.allocateDirect(raw.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(raw).also { it.rewind() }
         glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, d.w, d.h, 0, GL_RED, GL_FLOAT, fb)
+        if (dropDepthBefore > 0L && t >= dropDepthBefore) {
+            // first depth of the new camera: the old camera's maps (kept across the hand-over) go
+            while (depths.isNotEmpty() && depths.first().time < dropDepthBefore) depths.removeFirst().tex.let { glDeleteTextures(1, intArrayOf(it.id), 0); glDeleteFramebuffers(1, intArrayOf(it.fbo), 0) }
+            dropDepthBefore = 0L
+        }
         depths.addLast(DepthTex(tex, t, d.fOverW, d))
         latestDepth = d
     }
@@ -330,7 +402,7 @@ class LiveRenderer(
         // effective delay: held through a camera switch's play-out; drops at once (a cut forward), grows back slowly
         // (30% slower playback) so the picture never jumps back in time
         val dtNs = if (lastDrawNs == 0L) 0.0 else (now - lastDrawNs).toDouble(); lastDrawNs = now
-        val target = when { playingOut -> effDelayNs; useDepth && depths.isNotEmpty() -> currentDelayNs(); else -> 0.0 }
+        val target = if (useDepth && depths.isNotEmpty()) currentDelayNs() else 0.0
         effDelayNs = if (target <= effDelayNs) target else minOf(target, effDelayNs + dtNs * 0.3)
         val td = now - effDelayNs.toLong()
         var best = (head - 1 + RING) % RING; var bestErr = Long.MAX_VALUE
@@ -339,8 +411,14 @@ class LiveRenderer(
             val e = kotlin.math.abs(ringTime[i] - td)
             if (e < bestErr) { bestErr = e; best = i }
         }
-        val frame = ring[best] ?: return
-        val ft = ringTime[best]
+        render(best, useDepth, p, l)
+    }
+
+    /** The lens pipeline on ring frame [idx], presented. */
+    private fun render(idx: Int, useDepth: Boolean, p: LensParams, l: Lens?) {
+        EGL14.eglMakeCurrent(dpy, winSurf, winSurf, eglCtx)
+        val frame = ring[idx] ?: return
+        val ft = ringTime[idx]
         depthPending = useDepth && l != null && depths.isEmpty()
         if (!useDepth || depths.isEmpty() || l == null) {
             val v = viewTarget()

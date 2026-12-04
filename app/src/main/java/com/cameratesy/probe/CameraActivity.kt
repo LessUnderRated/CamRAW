@@ -132,9 +132,7 @@ class CameraActivity : Activity() {
     @Volatile private var physRawBroken = false          // the HAL refused / never delivered it: optical tele without RAW
     @Volatile private var rawPhys: String? = null        // the running session's RAW is that physical stream
     private val UW_BELOW = 0.95f
-    @Volatile private var awaitFirst = false             // cover up: waiting for the new camera's first result
-    @Volatile private var camLive = false                // ... got it; now waiting for frames drawn on screen
-    private var drawnAfter = 0
+    private var switching = false                        // a camera hand-over is running (LiveRenderer.beginSwitch)
     private var afterCover: (() -> Unit)? = null         // e.g. the zoom-out that continues on the new camera
     private var rawSession = false
     private var burstSession = false           // the running session has the YUV output
@@ -273,7 +271,7 @@ class CameraActivity : Activity() {
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) { live?.resize(ww, hh) }
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { stopLive(); return true }
             // the cover over a camera switch goes once the new camera's frames are really on screen
-            override fun onSurfaceTextureUpdated(st: SurfaceTexture) { if (camLive && ++drawnAfter >= 3) { camLive = false; ui.removeCallbacks(releaseCover); releaseCover.run() } }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }
         val scale = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
@@ -441,6 +439,7 @@ class CameraActivity : Activity() {
         live?.release()
         live = LiveRenderer(this, st, w, h, viewRect()) { surf -> ui.post { camSurface = surf; openCamera() } }.also { r ->
             r.errorListener = { t -> ui.post { liveOn = false; styleLive(); Toast.makeText(this, "Live preview error: ${t.message} (saved to crash log)", Toast.LENGTH_LONG).show() } }
+            r.onSwitchDone = { info -> ui.post { handoverDone(info) } }
         }
         pushLive()
     }
@@ -645,7 +644,6 @@ class CameraActivity : Activity() {
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
     private val activeCamCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-            if (awaitFirst) { awaitFirst = false; ui.post { drawnAfter = 0; camLive = true } }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             lastFocusDist = res.get(CaptureResult.LENS_FOCUS_DISTANCE)
@@ -737,33 +735,44 @@ class CameraActivity : Activity() {
     private fun configureFor(z: Float) {
         val t = targetFor(z)
         if (t.id != camId) switchCamera(t)
-        else if (camId == logicalId && sessionKind(z) != confKind) { holdFrame(); camH.post { if (device != null) startSession() } }
+        else if (camId == logicalId && sessionKind(z) != confKind && !switching) holdFrame { camH.post { if (device != null) startSession() } }
     }
 
     /**
-     * A camera switch: the old and new camera can't stream at once (the ultra-wide is also one of camera 0's own
-     * lenses, and Samsung opens one rear camera at a time). The live view keeps playing the old camera's buffered
-     * frames (it shows them with a delay anyway) through the gap, then cuts to the new camera and crossfades over its
-     * exposure warm-up (LiveRenderer.beginSwitch). [afterCover] runs once the new camera's frames are on screen.
+     * Camera hand-over: the old and new camera can't stream at once (the ultra-wide is also one of camera 0's lenses,
+     * and Samsung opens one rear camera at a time). LiveRenderer plays the old camera's frames slowed down from now on,
+     * says how long to keep it running (pre-roll) so the banked frames cover the gap; then [action] closes / reopens.
+     * The new camera only appears once its frames are good (LiveRenderer.onSwitchDone -> [handoverDone]).
      */
-    private fun holdFrame() {
-        live?.beginSwitch()
-        awaitFirst = true; camLive = false
-        ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 2500)        // never stuck if no frame comes
+    private fun holdFrame(action: () -> Unit) {
+        val l = live
+        if (l == null) { action(); return }
+        switching = true
+        ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 6000)        // never stuck
+        l.beginSwitch { preMs -> ui.postDelayed({ l.cameraClosing(); action() }, preMs) }
     }
 
     /** Close the open camera and open [t] (the zoom stays as it is: the new camera shows the same view). */
     private fun switchCamera(t: CamOpt) {
+        if (switching) return                                  // one at a time; re-checked when it is done
         AppLog.log(this, "Switching to camera ${t.id} (${t.label}) at zoom ${"%.2f".format(zoom)}")
-        holdFrame()
-        live?.resetDepth()          // the old camera's depth does not fit the new view
-        closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
-        applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+        holdFrame {
+            activePhysical = null                              // the new camera's lens is not a logical hand-over
+            closeCamera(); camId = t.id; curNative = t.native; curZr = t.zr
+            applyChars(mgr.getCameraCharacteristics(t.id)); openCamera()
+        }
+    }
+
+    private fun handoverDone(info: String) {
+        AppLog.log(this, info)
+        ui.removeCallbacks(releaseCover); releaseCover.run()
     }
 
     private val releaseCover = Runnable {
-        awaitFirst = false; camLive = false
+        switching = false
         afterCover?.let { afterCover = null; it() }
+        // the zoom may have moved on to another lens while this one was switching
+        if (afterCover == null && zoomAnim?.isRunning != true) { ui.removeCallbacks(reconfigure); ui.postDelayed(reconfigure, 400) }
     }
 
     /** Every camera ID the phone answers for (listed, physical sub-cameras, hidden): lens, RAW, sizes. For the log. */
