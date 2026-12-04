@@ -1,0 +1,198 @@
+package com.cameratesy.probe
+
+import android.content.Context
+import java.util.Locale
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/**
+ * One HDR burst from capture to merged frame. Frames come in as they arrive ([frame], camera thread, any order); the
+ * work runs on one thread of its own (it owns the GPU context):
+ *  - reference: of the first frames, the sharpest (image gradient energy), discounted by the gyroscope's turning
+ *    during its exposure (HDR+ picks the sharpest of the first frames; frame 0, whose JPEG the editor uses, wins ties)
+ *  - each other frame: brightness ratio, alignment ([BurstAlign], gyroscope shift as a candidate), robustness (GPU)
+ *  - [finish]: kernel-regression fusion of all of them ([GpuMerge]) into a RawDevelop input with real R, G, B at every
+ *    pixel. Without a usable GPU: the earlier CPU merge ([RawMerge]).
+ */
+class HdrBurst(
+    private val ctx: Context,
+    val n: Int, val w: Int, val h: Int, private val cfa: Int, private val black: FloatArray, private val white: Float,
+    private val gyro: Gyro?, private val geom: Geom?,
+    /** frame 0 (auto-exposed, with the JPEG) is this much brighter than the rest; its clipped samples are not merged */
+    private val aeBright: Float,
+    private val log: (String) -> Unit,
+) : AutoCloseable {
+    /** Camera geometry for the gyroscope: focal length in raw pixels, SENSOR_ORIENTATION, optical stabilisation on. */
+    class Geom(val fPx: Float, val orient: Int, val ois: Boolean)
+
+    private val exec = Executors.newSingleThreadExecutor()
+    private val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
+    private val pool = Executors.newFixedThreadPool(threads)
+    private val al = BurstAlign(pool, threads)
+    private val pat = when (cfa) { 1 -> intArrayOf(1, 0, 2, 1); 2 -> intArrayOf(1, 2, 0, 1); 3 -> intArrayOf(2, 1, 1, 0); else -> intArrayOf(0, 1, 1, 2) }
+    private var gpu: GpuMerge? = null
+    private var cpu: RawMerge? = null
+    private val datas = arrayOfNulls<ShortArray>(n)
+    private val greys = arrayOfNulls<BurstAlign.Plane>(n)
+    private val ts = LongArray(n); private val exps = LongArray(n)
+    private val have = BooleanArray(n); private val done = BooleanArray(n)
+    private val gains = FloatArray(n); private val clipSkip = BooleanArray(n)
+    private var ref = -1
+    private var refGrey: BurstAlign.Plane? = null
+    private var refPyr: BurstAlign.RefPyramid? = null
+    var info = ""; private set
+    /** camera noise profile (variance = a * x + b, x normalised; SENSOR_NOISE_PROFILE); null: measured from the reference */
+    @Volatile var noiseProfile: FloatArray? = null
+    private val t0 = System.currentTimeMillis()
+
+    init {
+        exec.execute {
+            try {
+                gpu = GpuMerge({ ctx.assets.open("shaders/$it").bufferedReader().readText() }, w, h, n, cfa, black, white)
+                log("HDR GPU merge on ${gpu!!.renderer}")
+            } catch (t: Throwable) { gpu = null; log("HDR GPU merge unavailable (${t.message}), CPU merge instead") }
+        }
+    }
+
+    /** Reference candidates: the first manual frames (frame 0 comes with the JPEG, often hundreds of ms later). */
+    private fun candidates() = (if (n > 1) (1 until n) else (0 until n)).take(3)
+
+    /** Frame [k] of the burst: raw samples, SENSOR_TIMESTAMP and exposure time (ns). */
+    fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long) = exec.execute {
+        try {
+            if (k !in 0 until n || have[k]) return@execute
+            have[k] = true; ts[k] = tsNs; exps[k] = expNs
+            gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
+            if (gpu != null) greys[k] = al.grey(data, w, h, black, white)
+            if (ref < 0) {
+                datas[k] = data
+                if (candidates().all { have[it] }) chooseRef()
+            } else process(k, data)
+        } catch (t: Throwable) { log("HDR frame $k failed: ${t.message}") }
+    }
+
+    private fun gpuFailed() { try { gpu?.close() } catch (_: Throwable) {}; gpu = null }
+
+    private fun mid(k: Int) = ts[k] + exps[k] / 2
+
+    private fun chooseRef() {
+        val cand = candidates().filter { have[it] }.ifEmpty { (0 until n).filter { have[it] } }
+        if (cand.isEmpty()) return
+        val scores = cand.associateWith { k ->
+            val sharp = greys[k]?.let { al.sharpness(it) } ?: 1.0
+            val blur = geom?.let { gm -> gyro?.speedDuring(ts[k], exps[k])?.let { it * gm.fPx * exps[k] * 1e-9f * (if (gm.ois) 0.3f else 1f) } } ?: 0f
+            sharp / (1.0 + (blur / 1.5) * (blur / 1.5)) to blur
+        }
+        ref = scores.maxByOrNull { it.value.first }!!.key
+        log("HDR reference frame $ref of " + scores.entries.joinToString(", ") { (k, v) -> String.format(Locale.US, "%d: sharp %.3g blur %.1f px", k, v.first, v.second) })
+        val rd = datas[ref]!!
+        gains[ref] = 1f
+        val noise = noiseProfile
+        val nm = noise ?: RawDevelop().use { it.noiseModel(RawDevelop.Input(w, h, rd, cfa, black, white, floatArrayOf(1f, 1f, 1f, 1f), floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))) }
+        val snr = BurstAlign.snr(rd, w, h, black, white, nm[0], nm[1])
+        val prm = BurstAlign.Companion.Params(snr)
+        val g = gpu
+        if (g != null) {
+            try {
+                val rg = greys[ref]!!; refGrey = rg
+                val cfg = al.config(rg, prm.tile)
+                refPyr = al.reference(rg, cfg)
+                val lut = BurstAlign.noiseLut(nm[0], nm[1])
+                val ub = BurstAlign.unblocker(rd, w, h, black, white, intArrayOf(pat.indexOf(1), pat.lastIndexOf(1)), nm[0], nm[1])
+                g.prepare(ref, lut, 10, prm, ub, w / 8, h / 8)
+                info = String.format(Locale.US, "noise %.2e*x+%.2e (%s) · SNR %.1f · tiles %s · kernel %.2f px x%.1f",
+                    nm[0], nm[1], if (noise != null) "camera profile" else "measured", snr, cfg.tiles.joinToString("/"), prm.sigmaDetail, prm.kDenoise)
+                log("HDR $info")
+            } catch (t: Throwable) { log("HDR GPU prepare failed: ${t.message}"); gpuFailed() }
+        }
+        if (gpu == null) cpu = RawMerge(RawDevelop.Input(w, h, rd, cfa, black, white, floatArrayOf(1f, 1f, 1f, 1f), floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)))
+        for (k in 0 until n) if (k != ref && have[k] && !done[k]) datas[k]?.let { process(k, it) }
+        for (k in 0 until n) if (k != ref) datas[k] = null
+        datas[ref] = null
+    }
+
+    private fun process(k: Int, data: ShortArray) {
+        if (done[k] || k == ref) return
+        done[k] = true
+        val c = cpu
+        if (c != null) { log("HDR merge (CPU) " + c.add(data)); gains[k] = 1f; return }
+        val g = gpu ?: return
+        val tA = System.currentTimeMillis()
+        val rg = refGrey!!; var mg = greys[k]!!
+        val gain = BurstAlign.gain(rg, mg)
+        if (kotlin.math.abs(gain - 1f) > 0.02f) mg = BurstAlign.Plane(mg.w, mg.h, FloatArray(mg.p.size) { (mg.p[it] * gain).coerceAtMost(1f) })
+        // gyroscope: how the picture moved between the reference and this frame, as a candidate start for the search
+        val rot = if (geom != null && gyro != null) gyro.rotation(mid(ref), mid(k)) else null
+        val prior: ((Float, Float) -> FloatArray)? = rot?.let { r -> { gx, gy -> Gyro.imageShift(r, 2 * gx, 2 * gy, w, h, geom!!.fPx, geom.orient).let { s -> floatArrayOf(s[0] / 2, s[1] / 2) } } }
+        val f = al.align(refPyr!!, mg, prior)
+        val fl = al.flowTexture(f, rg.w, rg.h)
+        try { g.robustness(k, fl, f.tx, f.ty, gain) } catch (t: Throwable) { log("HDR robustness $k failed: ${t.message}"); gpuFailed(); return }
+        gains[k] = gain; clipSkip[k] = gain < 0.95f
+        greys[k] = null
+        val cs = al.centreShift(f)
+        val pr = prior?.invoke(rg.w / 2f, rg.h / 2f)
+        log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px · gyro %s · brightness x%.3f · %d ms",
+            k, (ts[k] - ts[ref]) / 1e6, cs[0] * 2, cs[1] * 2,
+            if (pr != null) String.format(Locale.US, "%+.1f/%+.1f px (start used on %d tiles)", pr[0] * 2, pr[1] * 2, al.priorUsed) else "n/a",
+            gain, System.currentTimeMillis() - tA))
+    }
+
+    /** Merge what arrived; [meta] supplies WB gains, colour matrix and shading (frame 0's capture). */
+    fun finish(meta: RawDevelop.Input): CompletableFuture<RawDevelop.Input?> {
+        val out = CompletableFuture<RawDevelop.Input?>()
+        exec.execute {
+            try { out.complete(merge(meta)) } catch (t: Throwable) { log("HDR merge failed: ${t.message}"); out.complete(null) }
+            finally { try { gpu?.close() } catch (_: Throwable) {}; gpu = null }
+        }
+        return out
+    }
+
+    private fun merge(meta: RawDevelop.Input): RawDevelop.Input? {
+        if (ref < 0) chooseRef()
+        if (ref < 0) return null
+        for (k in 0 until n) if (k != ref && have[k] && !done[k]) datas[k]?.let { process(k, it) }
+        val used = (0 until n).count { have[it] }
+        cpu?.let { c ->
+            val r = c.result(); c.close()
+            log(String.format(Locale.US, "HDR merged %d frames on the CPU · %.2f frames per pixel · %d ms", c.frames, c.meanFrames(), System.currentTimeMillis() - t0))
+            return RawDevelop.Input(w, h, r.data, cfa, r.black, r.white, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, r.dngDiv)
+        }
+        val g = gpu ?: return null
+        val tF = System.currentTimeMillis()
+        val gl = FloatArray(n) { if (it == ref) 1f else if (done[it] && gains[it] > 0f) gains[it] else 0f }
+        val planes = Array(3) { ShortArray(w * h) }; val data = ShortArray(w * h)
+        var usedSum = 0.0
+        val nOther = (0 until n).count { it != ref && gl[it] > 0f }
+        g.fuse(n, ref, gl, clipSkip, frameT = min(4f, max(0.5f, 0.6f * nOther))) { y0, rows, buf ->
+            for (r in 0 until rows) {
+                val y = y0 + r; var rowUsed = 0.0
+                for (x in 0 until w) {
+                    val o = (r * w + x) * 4; val i = y * w + x
+                    for (c in 0 until 3) planes[c][i] = enc(buf.get(o + c))
+                    rowUsed += buf.get(o + 3)
+                    data[i] = planes[pat[(y and 1) * 2 + (x and 1)]][i]
+                }
+                usedSum += rowUsed
+            }
+        }
+        info += String.format(Locale.US, " · %d frames, %.2f used per pixel", used, usedSum / (w.toDouble() * h))
+        log(String.format(Locale.US, "HDR merged %d frames on the GPU (reference %d) · %.2f frames per pixel · fusion %d ms · total %d ms",
+            used, ref, usedSum / (w.toDouble() * h), System.currentTimeMillis() - tF, System.currentTimeMillis() - t0))
+        return RawDevelop.Input(w, h, data, cfa, FloatArray(4) { B0 }, B0 + RANGE, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, rgb = planes)
+    }
+
+    override fun close() {
+        exec.execute { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null }
+        exec.shutdown(); pool.shutdown()
+    }
+
+    companion object {
+        /** Merged output encoding: black at B0, the sensor's white at B0 + RANGE (16 bits, room below black and over white). */
+        const val B0 = 4096f
+        const val RANGE = 57344f
+        fun enc(v: Float): Short = (B0 + v * RANGE).roundToInt().coerceIn(0, 65535).toShort()
+    }
+}

@@ -39,6 +39,12 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val gains: FloatArray, val ccm: FloatArray, val shading: FloatArray? = null, val mapW: Int = 0, val mapH: Int = 0,
         /** A merged burst (RawMerge) is stored scaled up for precision; the DNG divides by this to the sensor's levels. */
         val dngDiv: Int = 1,
+        /**
+         * A burst merged by [GpuMerge] has all three colours measured at every pixel (R, G, B planes, same black /
+         * white as [data], which then holds each site's own colour). The develop takes green and the colour
+         * differences from these instead of interpolating them (except in clipped quads, rebuilt from the mosaic).
+         */
+        val rgb: Array<ShortArray>? = null,
     )
 
     class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "")
@@ -390,6 +396,31 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         parallel(qh) { a, b ->
             for (qy in a until b) for (qx in 0 until qw) { val i0 = qy * 2 * w + qx * 2; val q = qy * qw + qx; m[i0 + off(pr)] -= cr[q]; m[i0 + off(pb)] -= cb[q] }
         }
+        // merged burst: real green at every pixel and measured colour differences, where no sample of the quad clipped
+        inp.rgb?.let { pl ->
+            val scale = scales(inp); val lim = IntArray(4) { (inp.black[it] + CLIP_LO * (inp.white - inp.black[it])).toInt() }
+            val bk = FloatArray(3) { c -> inp.black[pat.indexOf(c)] }; val sc = FloatArray(3) { c -> scale[pat.indexOf(c)] }
+            parallel(qh) { a, b ->
+                for (qy in a until b) for (qx in 0 until qw) {
+                    val i0 = qy * 2 * w + qx * 2
+                    var clipped = false
+                    for (p in 0 until 4) if ((inp.data[i0 + off(p)].toInt() and 0xFFFF) >= lim[p]) clipped = true
+                    if (clipped) continue
+                    val go = (min(gg.bh - 1, qy / 4) * gg.bw + min(gg.bw - 1, qx / 4)) * 3
+                    val gR = gg.g[go]; val gG = gg.g[go + 1]; val gB = gg.g[go + 2]
+                    var sg = 0f; var sr = 0f; var sb = 0f
+                    for (p in 0 until 4) {
+                        val i = i0 + off(p)
+                        val gv = min(((pl[1][i].toInt() and 0xFFFF) - bk[1]) * sc[1], 1f) * gG
+                        val rv = min(((pl[0][i].toInt() and 0xFFFF) - bk[0]) * sc[0], 1f) * gR
+                        val bv = min(((pl[2][i].toInt() and 0xFFFF) - bk[2]) * sc[2], 1f) * gB
+                        m[i] = gv; sg += gv; sr += rv - gv; sb += bv - gv
+                    }
+                    val q = qy * qw + qx
+                    g[q] = 0.25f * sg; cr[q] = 0.25f * sr; cb[q] = 0.25f * sb
+                }
+            }
+        }
         if (strength <= 0f) return arrayOf(cr, cb)
         var cr2 = FloatArray(n); var cb2 = FloatArray(n)
         val ky = 1f / (KY * KY); val kc0 = 1f / (KC * KC * strength * strength)
@@ -551,7 +582,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     fun withMatrix(inp: Input, m: FloatArray): Input {
         val c = inp.ccm; val o = FloatArray(9)
         for (r in 0 until 3) for (k in 0 until 3) o[r * 3 + k] = m[r * 3] * c[k] + m[r * 3 + 1] * c[3 + k] + m[r * 3 + 2] * c[6 + k]
-        return Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, inp.gains, o, inp.shading, inp.mapW, inp.mapH)
+        return Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, inp.gains, o, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, inp.rgb)
     }
 
     class ColourMatch(val m: FloatArray, val info: String)

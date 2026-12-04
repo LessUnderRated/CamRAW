@@ -52,6 +52,7 @@ import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executor
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Capture screen with a LIVE lens preview (LiveRenderer: every camera frame through the lens pipeline,
@@ -65,7 +66,14 @@ class CameraActivity : Activity() {
         const val RAW_CLIP_OK = 0.003f
         const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
-        const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6 }
+        const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6
+        /** HDR burst at most this many frames (the GPU merge takes up to 8) */
+        const val RAW_HDR_LIMIT = 8
+        /** motion metering: smear allowed per frame (px), and in the steadiness wait at the preview exposure */
+        const val BLUR_PX = 1.2f
+        const val STEADY_PX = 2.5f
+        /** share of hand shake that optical stabilisation leaves in the picture (rough) */
+        const val OIS_LEFT = 0.3f }
 
     private val ui = Handler(Looper.getMainLooper())
     private val camThread = HandlerThread("camera").apply { start() }
@@ -140,6 +148,11 @@ class CameraActivity : Activity() {
     private var burstSession = false           // the running session has the YUV output
     private var burstBusy = false
     private var lastExp = 0L; private var lastIso = 0; private var lastFocusDist: Float? = null
+    /** the tele viewfinder's own exposure (physical stream), 0 when the viewfinder is not a physical stream */
+    private var lastPhysExp = 0L; private var lastPhysIso = 0
+    private val gyro by lazy { Gyro(this) }
+    private lateinit var shakeGlow: ShakeGlow
+    private var steadyWait = false
     private var manualSensor = false
     private lateinit var hdrBtn: TextView
     @Volatile private var zoom = 1f
@@ -356,6 +369,8 @@ class CameraActivity : Activity() {
         row.addView(probe, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((28 * dp).toInt(), 0, (36 * dp).toInt(), 0) })
         bottom.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (12 * dp).toInt() })
         root.addView(bottom, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (28 * dp).toInt() })
+        shakeGlow = ShakeGlow(this)
+        root.addView(shakeGlow, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
         highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr()
         refreshBackdrop()
@@ -524,6 +539,7 @@ class CameraActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        gyro.start()
         // back from the editor: follow a lens picked there
         getSharedPreferences("camraw", MODE_PRIVATE).getString("lens", null)?.let { id ->
             if (id != lens?.id) lenses.firstOrNull { it.id == id }?.let { selectLens(it) }
@@ -533,7 +549,7 @@ class CameraActivity : Activity() {
         else if (camSurface != null && device == null) openCamera()
     }
 
-    override fun onPause() { closeCamera(); super.onPause() }
+    override fun onPause() { gyro.stop(); ui.removeCallbacks(steadyTick); steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f); closeCamera(); super.onPause() }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
         if (g.firstOrNull() == PackageManager.PERMISSION_GRANTED) { if (camSurface != null) openCamera() }
@@ -653,6 +669,8 @@ class CameraActivity : Activity() {
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastExp = it }
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+            val ppr = previewPhys?.let { res.physicalCameraResults[it] }
+            lastPhysExp = ppr?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L; lastPhysIso = ppr?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0
             lastFocusDist = res.get(CaptureResult.LENS_FOCUS_DISTANCE)
             val ae = res.get(CaptureResult.CONTROL_AE_STATE)
             live?.aeSettled = ae == null || ae == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
@@ -862,7 +880,7 @@ class CameraActivity : Activity() {
 
     private fun takePicture() {
         if (burstSession) { takeBurst(); return }
-        if (rawSession) { takeRaw(mode == MODE_HDR); return }
+        if (rawSession) { if (mode == MODE_HDR) waitSteady { takeRaw(true) } else takeRaw(false); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
         AppLog.log(this, String.format(Locale.US, "SINGLE capture · zoom %.2f · preview AE %.2f ms ISO %d · live clip %.2f%%", zoom, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100))
         val eq = baseEq * zoom
@@ -1005,6 +1023,109 @@ class CameraActivity : Activity() {
      * has saturated areas inside the picture, the RAW is shot again 1-3 EV under it - lower ISO first (same light on
      * the sensor, more headroom), then a shorter time - and the develop brightens that frame back.
      */
+    // ---------------------------------------------------------------- HDR: steady hand, motion-metered burst
+
+    /** The RAW stream's camera: the tele's own characteristics for its physical stream. */
+    private fun rawChars() = if (rawPhys != null) physTeleChars ?: chars else chars
+
+    /** Focal length in raw pixels, orientation and OIS of [c] for the gyroscope (back cameras only). */
+    private fun geomOf(c: CameraCharacteristics, rawW: Int): HdrBurst.Geom? {
+        if (c.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) return null
+        val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
+        val pw = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: return null
+        val ois = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON) == true
+        return HdrBurst.Geom(f / pw * rawW, c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90, ois)
+    }
+
+    /** Gyroscope and camera timestamps on the same clock (needed to relate turning to frames). */
+    private fun gyroSync(c: CameraCharacteristics) = gyro.available &&
+        c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+
+    /** Turning speed (rad/s) above which one frame at the preview's exposure smears more than [STEADY_PX]. */
+    private fun steadyLimit(): Float {
+        val c = rawChars(); val g = geomOf(c, rawReader?.width ?: 4000) ?: return 0.1f
+        val e = (if (rawPhys != null && lastPhysExp > 0) lastPhysExp else lastExp).coerceAtLeast(4_000_000L) * 1e-9f
+        return (STEADY_PX / (g.fPx * e * (if (g.ois) OIS_LEFT else 1f))).coerceIn(0.03f, 0.35f)
+    }
+
+    private fun buzz() {
+        try {
+            val v = (getSystemService(VIBRATOR_MANAGER_SERVICE) as android.os.VibratorManager).defaultVibrator
+            v.vibrate(android.os.VibrationEffect.createWaveform(longArrayOf(0, 45, 70, 45), intArrayOf(0, 255, 0, 255), -1))
+        } catch (_: Throwable) {}
+    }
+
+    private var steadyTick: Runnable = Runnable {}
+
+    /**
+     * HDR waits for a steady hand: if the phone turns faster than [steadyLimit], a double buzz and a glow at the screen
+     * edges (towards where it turns) until it has been steady for 120 ms - then [action]. After 2 s it shoots anyway
+     * (the burst then uses shorter frames).
+     */
+    private fun waitSteady(action: () -> Unit) {
+        if (steadyWait || burstBusy) return
+        val lim = steadyLimit()
+        val r = gyro.recent(150_000_000L)
+        if (r == null || r[3] <= lim) { action(); return }
+        steadyWait = true; buzz()
+        AppLog.log(this, String.format(Locale.US, "HDR: too much motion (%.1f deg/s, limit %.1f) - waiting for a steady hand", Math.toDegrees(r[3].toDouble()), Math.toDegrees(lim.toDouble())))
+        val start = android.os.SystemClock.uptimeMillis(); var steadySince = -1L
+        steadyTick = object : Runnable {
+            override fun run() {
+                if (!steadyWait) return
+                val q = gyro.recent(150_000_000L); val sp = q?.get(3) ?: 0f
+                // camera turning direction on screen: about y -> left/right, about x -> up/down
+                shakeGlow.update(true, -(q?.get(1) ?: 0f), q?.get(0) ?: 0f, sp / lim)
+                val now = android.os.SystemClock.uptimeMillis()
+                if (sp <= lim) { if (steadySince < 0) steadySince = now } else steadySince = -1
+                val ok = steadySince >= 0 && now - steadySince >= 120
+                if (ok || now - start > 2000) {
+                    steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f)
+                    AppLog.log(this@CameraActivity, if (ok) "HDR: steady after ${now - start} ms" else "HDR: still moving after 2 s - shooting with short frames")
+                    action(); return
+                }
+                ui.postDelayed(this, 30)
+            }
+        }
+        ui.post(steadyTick)
+    }
+
+    private class BurstPlan(val e: Long, val iso: Int, val frames: Int, val u: Float, val frameDur: Long, val note: String)
+
+    /**
+     * The HDR burst from the preview's exposure (which the still frame matches): [u] under it for the highlights when
+     * the preview clips, then motion metering - each frame short enough that the measured turning smears at most
+     * [BLUR_PX] (ISO raised to keep the brightness), and more frames when they got shorter. Null: no preview exposure.
+     */
+    private fun planBurst(phys: String?, rch: CameraCharacteristics, rawW: Int, rawH: Int): BurstPlan? {
+        val pe = if (phys != null) lastPhysExp else lastExp; val pi = if (phys != null) lastPhysIso else lastIso
+        if (pe <= 0 || pi <= 0) return null
+        val isoR = rch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE); val expR = rch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoMin = isoR?.lower ?: 50; val isoMax = isoR?.upper ?: 3200
+        val clip = live?.clipFrac ?: 0f
+        val u = if (clip > 0.12f) 4f else if (clip > 0.015f) 2f else 1f
+        val product = pe.toDouble() * pi / u
+        // under-exposing: lower ISO first (same light, more headroom), then a shorter time
+        var iso = maxOf(isoMin.toDouble(), pi / u.toDouble()); var e = product / iso
+        val eBase = e
+        val geom = geomOf(rch, rawW)
+        val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
+        val rate = w * (geom?.fPx ?: 0f) * (if (geom?.ois == true) OIS_LEFT else 1f)          // px/s
+        if (rate > 1f) {
+            val eMax = maxOf(4e6, BLUR_PX / rate * 1e9)
+            if (e > eMax) { e = eMax; iso = product / e; if (iso > isoMax) { iso = isoMax.toDouble(); e = product / iso } }
+        }
+        e = e.coerceIn((expR?.lower ?: 100_000L).toDouble(), (expR?.upper ?: 1_000_000_000L).toDouble())
+        val nBase = if (pe >= 33_000_000L || u >= 3.9f) RAW_HDR_MAX else RAW_HDR_N
+        val frames = kotlin.math.ceil((nBase - 1) * eBase / e - 1e-6).toInt().coerceIn(nBase - 1, RAW_HDR_LIMIT - 1)
+        val minDur = try { rch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, Size(rawW, rawH)) } catch (_: Throwable) { null } ?: 33_333_333L
+        val dur = maxOf(e.toLong(), minDur)
+        val note = String.format(Locale.US, "HDR plan · preview %.2f ms ISO %d · live clip %.1f%% -> %.0f EV under · turning %.1f deg/s = %.0f px/s%s -> %d frames of %.2f ms ISO %d · every %.1f ms (RAW min %.1f ms)",
+            pe / 1e6, pi, clip * 100, kotlin.math.log2(u), Math.toDegrees(w.toDouble()), rate, if (geom?.ois == true) " after OIS" else "",
+            frames + 1, e / 1e6, iso.roundToInt(), dur / 1e6, minDur / 1e6)
+        return BurstPlan(e.toLong(), iso.roundToInt(), frames, u, dur, note)
+    }
+
     /** RAW capture; [hdr]: then a burst at the chosen exposure, merged on the RAW data (RawMerge) before the develop. */
     private fun takeRaw(hdr: Boolean = false) {
         val phys = rawPhys                                   // tele physical RAW stream (else the open camera's own RAW)
@@ -1037,6 +1158,12 @@ class CameraActivity : Activity() {
         // HDR: the editor opens on the phone's JPEG as soon as the burst is in (the camera may close then: the merge and
         // develop only need the copied frames), and the merged develop swaps in when ready
         var earlyPend: java.util.concurrent.CompletableFuture<Shared.Pending?>? = null
+        // HDR, fast path: the whole burst goes in one request with the auto-exposed frame (no gap while that frame is
+        // read and checked), at the preview's exposure split by motion metering; merged on the GPU (HdrBurst)
+        val plan = if (hdr && manualSensor) planBurst(phys, rch, rr.width, rr.height) else null
+        var hb: HdrBurst? = null; var hbGot = 0; var hbMeta: RawDevelop.Input? = null; var hbRes: TotalCaptureResult? = null
+        var imgIdx = 0; var aeTs = 0L
+        val hbDone = java.util.concurrent.atomic.AtomicBoolean(false)
         fun openEarly() {
             val jb = jpeg ?: return
             if (earlyPend != null) return
@@ -1051,6 +1178,7 @@ class CameraActivity : Activity() {
         fun openJpeg() {
             if (!done.compareAndSet(false, true)) return
             stopReaders()
+            hb?.close()
             val jb = jpeg ?: run { ui.post { burstBusy = false }; toast("Capture failed"); return }
             val f = File(cacheDir, "capture.jpg"); f.writeBytes(jb)
             ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true) }
@@ -1137,6 +1265,20 @@ class CameraActivity : Activity() {
             inp?.let { finish(it, mergeU, mergeRes, "HDR ${m.frames}× RAW") } ?: run { toast("HDR merge failed"); earlyPend?.complete(null) }
             mergeExec.shutdown()
         }
+        /** Fast HDR: all frames in (or [force]: timed out) and frame 0 read -> merge on the GPU, develop. */
+        fun hbFinish(force: Boolean = false) {
+            val b = hb ?: return; val meta = hbMeta ?: return; val p = plan ?: return
+            if (!force && hbGot < p.frames) return
+            if (!hbDone.compareAndSet(false, true)) return
+            camH.removeCallbacks(watchdog)
+            openEarly()
+            val nFr = hbGot + 1
+            b.finish(meta).whenComplete { inp, _ ->
+                b.close()
+                if (inp == null) AppLog.log(this, "HDR merge failed - developing the auto-exposed frame alone")
+                finish(inp ?: meta, if (inp != null) p.u else 1f, hbRes, if (inp != null) "HDR ${nFr}× RAW" else "RAW")
+            }
+        }
         /** The exposure is settled on [inp]: RAW develops it; HDR first shoots more frames like it and merges them. */
         fun settle(inp: RawDevelop.Input, u: Float, res: TotalCaptureResult?) {
             val mr = res?.let { meta(it) }                 // the RAW lens' own exposure (tele: its physical result)
@@ -1211,6 +1353,14 @@ class CameraActivity : Activity() {
                 expR / 1e6, isoR, under, c[0] * 100, c[1] * 100, c[2] * 100, c[3] * 100, c[4] * 100, if (inp.shading != null) "${inp.mapW}x${inp.mapH}" else "none"))
             if (shot == 1) AppLog.log(this, "RAW colour matrix " + inp.ccm.joinToString(" ") { "%.3f".format(it) })
             if (shot == 1 && phys != null) AppLog.log(this, "RAW from physical $phys · active lens ${res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} · physical result ${if (res.physicalCameraResults.containsKey(phys)) "yes" else "no"}")
+            hb?.let { b ->
+                hbMeta = inp; hbRes = res
+                b.noiseProfile = meta(res).get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() }?.let { np ->
+                    floatArrayOf(np.map { it.first }.average().toFloat(), np.map { it.second }.average().toFloat()) }
+                AppLog.log(this, "HDR noise profile " + (b.noiseProfile?.let { String.format(Locale.US, "%.2e*x + %.2e (camera)", it[0], it[1]) } ?: "not reported - measuring"))
+                b.frame(0, inp.data, aeTs, expR)
+                hbFinish(); return
+            }
             val prev = best
             if (prev != null && c[0] > 0.75f * bestClip) {
                 // much less exposure, about as much saturated: a light source, not a lit surface. Keep the cleaner frame.
@@ -1233,6 +1383,12 @@ class CameraActivity : Activity() {
         }
         watchdog = Runnable {
             if (done.get()) return@Runnable
+            if (hb != null) {
+                if (hbMeta != null) { AppLog.log(this, "HDR: burst timed out after $hbGot of ${plan?.frames} frames, merging what arrived"); hbFinish(true); return@Runnable }
+                AppLog.log(this, "HDR: the auto-exposed frame never arrived (jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null})")
+                if (jpeg != null) { toast("RAW timed out — using JPEG"); openJpeg() } else { done.set(true); hb?.close(); stopReaders(); burstBusy = false; toast("Capture timed out") }
+                return@Runnable
+            }
             if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); openEarly(); mergeExec.execute { mergedFinish() }; return@Runnable }
             AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
             if (phys != null && best == null) { physRawBroken = true; AppLog.log(this, "Tele physical RAW never arrived: from now on the optical tele without RAW") }
@@ -1248,6 +1404,19 @@ class CameraActivity : Activity() {
         rr.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null }
             if (img == null) return@setOnImageAvailableListener
+            val fb = hb
+            if (fb != null) {
+                val idx = imgIdx++
+                if (idx == 0) { aeTs = img.timestamp; rawImg?.close(); rawImg = img; onRaw(); return@setOnImageAvailableListener }
+                val p = plan!!
+                if (idx > p.frames || done.get() || hbDone.get()) { img.close(); return@setOnImageAvailableListener }
+                val tsI = img.timestamp
+                val data = try { rawData(img) } catch (t: Throwable) { null } finally { img.close() }
+                hbGot++
+                if (data != null) fb.frame(idx, data, tsI, p.e)
+                hbFinish()
+                return@setOnImageAvailableListener
+            }
             val m = merger
             if (m != null) {
                 if (mergeGot >= mergeWant || done.get()) { img.close(); return@setOnImageAvailableListener }
@@ -1263,7 +1432,46 @@ class CameraActivity : Activity() {
             }
             rawImg?.close(); rawImg = img; onRaw()
         }, camH)
-        shoot(0L, 0)
+        if (plan != null) {
+            val p = plan
+            val black = rch.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { bp -> FloatArray(4) { bp.getOffsetForIndex(it and 1, it shr 1).toFloat() } } ?: FloatArray(4) { 64f }
+            val white = (rch.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
+            val sync = gyroSync(rch)
+            hb = HdrBurst(this, p.frames + 1, rr.width, rr.height, rch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0, black, white,
+                if (sync) gyro else null, if (sync) geomOf(rch, rr.width) else null, p.u) { AppLog.log(this, it) }
+            AppLog.log(this, p.note + if (sync) "" else " · gyroscope not synchronised with the camera clock")
+            toast("HDR · ${p.frames + 1} RAW frames")
+            shot = 1
+            camH.removeCallbacks(watchdog); camH.postDelayed(watchdog, 5000L + p.frames * 1500L)
+            try {
+                val ae = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rr.surface); common()
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    addTarget(jr.surface)
+                    set(CaptureRequest.JPEG_QUALITY, 97.toByte()); set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+                }.build()
+                val reqs = listOf(ae) + List(p.frames) {
+                    d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                        addTarget(rr.surface); common()
+                        set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                        set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, p.e); set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, p.frameDur)
+                        set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                        lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
+                    }.build()
+                }
+                s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) { if (rq === ae) { rawRes = res; onRaw() } }
+                    override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
+                        if (rq === ae && !done.get()) { AppLog.log(this@CameraActivity, "HDR: auto-exposed frame failed (reason ${failure.reason})"); openJpeg() }
+                    }
+                }, camH)
+            } catch (t: Throwable) {
+                AppLog.log(this, "HDR burst not started (${t.message}) - the step-by-step capture instead")
+                hb?.close(); hb = null; shot = 0; shoot(0L, 0)
+            }
+        } else shoot(0L, 0)
     }
 
     /** The RAW_SENSOR image's samples, row by row. */

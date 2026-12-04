@@ -1,0 +1,93 @@
+<!doctype html><html><body><script>
+// Runs the burst-merge passes of GpuMerge.kt with the same shader files (app/src/main/assets/shaders/merge) in WebGL2,
+// on data written by BurstMergeExport (app/build/mergeharness). Mirrors GpuMerge call for call.
+let gl, M, progs = {}, T = {}, fbo;
+const S = '/app/src/main/assets/shaders/', D = '/app/build/mergeharness/';
+const txt = async p => (await fetch(p)).text(), bin = async p => (await fetch(p)).arrayBuffer();
+function shader(type, s, name) { const sh = gl.createShader(type); gl.shaderSource(sh, s); gl.compileShader(sh);
+  if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw name + ': ' + gl.getShaderInfoLog(sh); return sh; }
+function program(vs, fs, name) { const p = gl.createProgram(); gl.attachShader(p, shader(gl.VERTEX_SHADER, vs, name + '.vert'));
+  gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs, name)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw 'link ' + name + ': ' + gl.getProgramInfoLog(p); return p; }
+function tex(target, fmt, w, h, layers, filter) { const t = gl.createTexture(); gl.bindTexture(target, t);
+  if (target === gl.TEXTURE_2D_ARRAY) gl.texStorage3D(target, 1, fmt, w, h, layers); else gl.texStorage2D(target, 1, fmt, w, h);
+  gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE); return t; }
+const loc = (p, n) => gl.getUniformLocation(p, n);
+function bind(p, unit, target, t, name) { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(target, t); gl.uniform1i(loc(p, name), unit); }
+let pat, offs, w, h, qw, qh, flowN = [1, 1], noiseN = 10, ubScale;
+function common(p) {
+  gl.uniform4f(loc(p, 'uBlack'), ...M.black); gl.uniform1f(loc(p, 'uWhite'), M.white); gl.uniform4i(loc(p, 'uCh'), ...pat);
+  gl.uniform2i(loc(p, 'uOffR'), ...offs.R); gl.uniform2i(loc(p, 'uOffG1'), ...offs.G1); gl.uniform2i(loc(p, 'uOffG2'), ...offs.G2); gl.uniform2i(loc(p, 'uOffB'), ...offs.B);
+  gl.uniform2i(loc(p, 'uRawSize'), w, h); gl.uniform2i(loc(p, 'uQuadSize'), qw, qh);
+  bind(p, 0, gl.TEXTURE_2D_ARRAY, T.raw, 'uRaw');
+  bind(p, 1, gl.TEXTURE_2D, T.noise, 'uNoise'); gl.uniform1i(loc(p, 'uNoiseN'), noiseN);
+  bind(p, 2, gl.TEXTURE_2D_ARRAY, T.flow, 'uFlow'); gl.uniform2i(loc(p, 'uFlowN'), ...flowN);
+}
+function draw(name, target, tw, th, layer, setup) {
+  const p = progs[name]; gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  if (layer >= 0) gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, target, 0, layer);
+  else gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+  const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER); if (st !== gl.FRAMEBUFFER_COMPLETE) throw name + ' fbo 0x' + st.toString(16);
+  gl.viewport(0, 0, tw, th); gl.useProgram(p); common(p); setup(p); gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const e = gl.getError(); if (e) throw name + ' gl error ' + e;
+}
+async function run() {
+  const c = document.createElement('canvas'); gl = c.getContext('webgl2');
+  if (!gl.getExtension('EXT_color_buffer_float')) throw 'no EXT_color_buffer_float';
+  gl.getExtension('OES_texture_float_linear');
+  M = JSON.parse(await txt(D + 'meta.json')); w = M.w; h = M.h; qw = w / 2; qh = h / 2; pat = M.pat;
+  const off = p => [p & 1, p >> 1];
+  offs = { R: off(pat.indexOf(0)), B: off(pat.indexOf(2)), G1: off(pat.indexOf(1)), G2: off(pat.lastIndexOf(1)) };
+  const vs = await txt(S + 'fullscreen.vert'), common_ = await txt(S + 'merge/common.glsl');
+  for (const n of ['guide', 'blurstats', 'reject', 'min5', 'precision', 'fusion']) progs[n] = program(vs, '#version 300 es\n' + common_ + '\n' + await txt(S + 'merge/' + n + '.frag'), n);
+  fbo = gl.createFramebuffer();
+  const n = M.n, t0 = performance.now();
+  T.raw = tex(gl.TEXTURE_2D_ARRAY, gl.R16UI, w, h, n, gl.NEAREST);
+  T.statsRef = tex(gl.TEXTURE_2D, gl.RGBA16F, qw, qh, 1, gl.LINEAR); T.statsBlur = tex(gl.TEXTURE_2D, gl.RGBA16F, qw, qh, 1, gl.NEAREST);
+  T.statsMov = tex(gl.TEXTURE_2D, gl.RGBA16F, qw, qh, 1, gl.LINEAR); T.reject = tex(gl.TEXTURE_2D, gl.R16F, qw, qh, 1, gl.NEAREST);
+  T.robust = tex(gl.TEXTURE_2D_ARRAY, gl.R16F, qw, qh, n, gl.LINEAR); T.prec = tex(gl.TEXTURE_2D, gl.RGBA16F, qw, qh, 1, gl.LINEAR);
+  const frames = new Uint16Array(await bin(D + 'frames.u16'));
+  gl.bindTexture(gl.TEXTURE_2D_ARRAY, T.raw); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 2);
+  for (let k = 0; k < n; k++) gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, k, w, h, 1, gl.RED_INTEGER, gl.UNSIGNED_SHORT, frames.subarray(k * w * h, (k + 1) * w * h));
+  // prepare
+  T.noise = tex(gl.TEXTURE_2D, gl.RGBA32F, M.lutN, 2, 1, gl.NEAREST); noiseN = M.lutN;
+  gl.bindTexture(gl.TEXTURE_2D, T.noise); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, M.lutN, 2, gl.RGBA, gl.FLOAT, new Float32Array(await bin(D + 'lut.f32')));
+  T.unblock = tex(gl.TEXTURE_2D, gl.R16F, M.ubCols, M.ubRows, 1, gl.LINEAR); gl.bindTexture(gl.TEXTURE_2D, T.unblock);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, M.ubCols, M.ubRows, gl.RED, gl.FLOAT, new Float32Array(await bin(D + 'unblock.f32')));
+  ubScale = [w / (8 * M.ubCols), h / (8 * M.ubRows)];
+  flowN = [M.fw, M.fh]; T.flow = tex(gl.TEXTURE_2D_ARRAY, gl.RGBA32F, M.fw, M.fh, n, gl.NEAREST);
+  const flows = new Float32Array(await bin(D + 'flows.f32'));
+  const ref = M.ref;
+  draw('guide', T.statsRef, qw, qh, -1, p => { gl.uniform1i(loc(p, 'uLayer'), ref); gl.uniform1f(loc(p, 'uGain'), 1); gl.uniform1f(loc(p, 'uKGreen'), 2); });
+  draw('blurstats', T.statsBlur, qw, qh, -1, p => bind(p, 3, gl.TEXTURE_2D, T.statsRef, 'uStats'));
+  draw('precision', T.prec, qw, qh, -1, p => { gl.uniform1i(loc(p, 'uLayer'), ref);
+    gl.uniform4f(loc(p, 'uP1'), M.kShrink / M.sigmaDetail, 1 / (M.kStretch * M.sigmaDetail), M.dTh, 1 / M.sigmaDetail);
+    gl.uniform4f(loc(p, 'uP2'), 1 / (M.sigmaDetail * M.kDenoise), 1 / M.dTr, 0, 0); });
+  // per moving frame
+  const fsz = M.fw * M.fh * 4;
+  for (let k = 0; k < n; k++) { if (k === ref) continue;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, T.flow); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, k, M.fw, M.fh, 1, gl.RGBA, gl.FLOAT, flows.subarray(k * fsz, (k + 1) * fsz));
+    draw('guide', T.statsMov, qw, qh, -1, p => { gl.uniform1i(loc(p, 'uLayer'), k); gl.uniform1f(loc(p, 'uGain'), M.gains[k]); gl.uniform1f(loc(p, 'uKGreen'), 2); });
+    draw('reject', T.reject, qw, qh, -1, p => { bind(p, 3, gl.TEXTURE_2D, T.statsBlur, 'uRefStats'); bind(p, 4, gl.TEXTURE_2D, T.statsMov, 'uMovStats');
+      bind(p, 5, gl.TEXTURE_2D, T.unblock, 'uUnblock'); gl.uniform2f(loc(p, 'uUnblockScale'), ...ubScale); gl.uniform1i(loc(p, 'uLayer'), k);
+      gl.uniform4f(loc(p, 'uRej'), 1, 0, 1e-4, 5); gl.uniform1f(loc(p, 'uRBoost'), 6); gl.uniform1f(loc(p, 'uUbMotion'), 1e-4); });
+    draw('min5', T.robust, qw, qh, k, p => bind(p, 3, gl.TEXTURE_2D, T.reject, 'uSrc'));
+  }
+  // fusion in strips
+  const strip = 256, out = new Float32Array(w * h * 4), tOut = tex(gl.TEXTURE_2D, gl.RGBA32F, w, strip, 1, gl.NEAREST);
+  for (let y0 = 0; y0 < h; y0 += strip) { const rows = Math.min(strip, h - y0);
+    draw('fusion', tOut, w, rows, -1, p => { gl.uniform1i(loc(p, 'uN'), n); gl.uniform1i(loc(p, 'uRef'), ref);
+      gl.uniform1fv(loc(p, 'uGain'), new Float32Array(M.gains)); gl.uniform1fv(loc(p, 'uClipSkip'), new Float32Array(n));
+      bind(p, 3, gl.TEXTURE_2D_ARRAY, T.robust, 'uRobust'); bind(p, 4, gl.TEXTURE_2D, T.prec, 'uPrec');
+      gl.uniform1f(loc(p, 'uFrameT'), M.frameT); gl.uniform1f(loc(p, 'uFallbackBoost'), 2); gl.uniform1i(loc(p, 'uY0'), y0); });
+    gl.readPixels(0, 0, w, rows, gl.RGBA, gl.FLOAT, out.subarray(y0 * w * 4, (y0 + rows) * w * 4));
+  }
+  // robustness maps for inspection: read each layer via a copy pass is not needed; return output
+  const ms = performance.now() - t0;
+  const u8 = new Uint8Array(out.buffer); let s = ''; for (let i = 0; i < u8.length; i += 32768) s += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+  return { ms, b64: btoa(s), renderer: gl.getParameter(gl.RENDERER) };
+}
+</script></body></html>
