@@ -357,7 +357,12 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * noise ([noiseModel]), so real colour edges stay. Green - and with it brightness detail and grain - is left alone;
      * all of this happens before any clamp at black.
      */
-    private fun chroma(inp: Input, m: FloatArray, gg: Gains, noise: FloatArray, strength: Float): Array<FloatArray> {
+    /**
+     * [ce]: floor of the colour ratios. The colour differences are carried as ratios to green, (R - G) / (G + ce): a
+     * thin dark line next to a bright coloured area takes the area's hue at its own (low) brightness, where a plain
+     * difference would paint the area's full colour difference onto it (Ratio Corrected Demosaicing's point).
+     */
+    private fun chroma(inp: Input, m: FloatArray, gg: Gains, noise: FloatArray, strength: Float, ce: Float): Array<FloatArray> {
         val pat = pattern(inp.cfa); val w = inp.w; val h = inp.h; val qw = w / 2; val qh = h / 2; val n = qw * qh
         val pr = pat.indexOf(0); val pb = pat.indexOf(2); val p1 = pat.indexOf(1); val p2 = pat.lastIndexOf(1)
         fun off(p: Int) = (p and 1) + (p shr 1) * w
@@ -369,17 +374,43 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             return m[yy * w + xx]
         }
         val na = noise[0]; val nb = noise[1]
-        // Green at a red / blue site, edge-directed (Hamilton & Adams 1997): along the row and along the column, each
-        // the two neighbours' mean plus the site's own second difference; the direction with the smaller gradient
-        // wins, softly, and within the noise both count the same (no maze pattern in flat noisy areas).
+        // Green at a red / blue site, edge-directed (Hamilton & Adams 1997 estimates along the row and the column).
+        // Which direction: decided from the row / column variation here AND in the two neighbouring rows / columns,
+        // then the more decided of this site and its four diagonal neighbours wins (the neighbourhood refinement of
+        // RCD / PPG-style demosaics). A per-pixel decision flips along thin lines and leaves dashes and zippers.
+        // Within the noise both directions count the same (no maze pattern in flat noisy areas).
+        val dirR = FloatArray(n); val dirB = FloatArray(n)
+        fun stat(x: Int, y: Int, gn: Float): Float {
+            val c0 = at(x, y)
+            val v = abs(at(x, y - 1) - at(x, y + 1)) + abs(2f * c0 - at(x, y - 2) - at(x, y + 2)) +
+                0.5f * (abs(at(x - 1, y - 1) - at(x - 1, y + 1)) + abs(at(x + 1, y - 1) - at(x + 1, y + 1)))
+            val hh = abs(at(x - 1, y) - at(x + 1, y)) + abs(2f * c0 - at(x - 2, y) - at(x + 2, y)) +
+                0.5f * (abs(at(x - 1, y - 1) - at(x + 1, y - 1)) + abs(at(x - 1, y + 1) - at(x + 1, y + 1)))
+            val eps = 16f * gn * gn * (na * max(c0 / gn, 0f) + nb) + 1e-12f
+            return (v * v + eps) / (v * v + hh * hh + 2f * eps)      // share of vertical variation: 1 -> interpolate along the row
+        }
+        parallel(qh) { a, b ->
+            for (qy in a until b) for (qx in 0 until qw) {
+                val q = qy * qw + qx
+                val gn = gg.g[(min(gg.bh - 1, qy / 4) * gg.bw + min(gg.bw - 1, qx / 4)) * 3 + 1]
+                dirR[q] = stat(qx * 2 + (pr and 1), qy * 2 + (pr shr 1), gn)
+                dirB[q] = stat(qx * 2 + (pb and 1), qy * 2 + (pb shr 1), gn)
+            }
+        }
+        /** direction share at a red / blue site (x, y), kept inside the frame on the same CFA phase */
+        fun dirAt(x: Int, y: Int): Float {
+            val xx = if (x < 0) x + 2 else if (x >= w) x - 2 else x; val yy = if (y < 0) y + 2 else if (y >= h) y - 2 else y
+            val q = min(qh - 1, yy / 2) * qw + min(qw - 1, xx / 2)
+            return if (pat[(yy and 1) * 2 + (xx and 1)] == 0) dirR[q] else dirB[q]
+        }
         fun greenAt(x: Int, y: Int, gn: Float): Float {
             val c0 = m[y * w + x]
             val a = at(x - 1, y); val b = at(x + 1, y); val c = at(x, y - 1); val d = at(x, y + 1)
             val lh = 2f * c0 - at(x - 2, y) - at(x + 2, y); val lv = 2f * c0 - at(x, y - 2) - at(x, y + 2)
-            val dh = abs(a - b) + abs(lh); val dv = abs(c - d) + abs(lv)
-            val eps = 16f * gn * gn * (na * max(0.25f * (a + b + c + d) / gn, 0f) + nb) + 1e-12f
-            val wh = 1f / (dh * dh + eps); val wv = 1f / (dv * dv + eps)
-            var v = (wh * (0.5f * (a + b) + 0.25f * lh) + wv * (0.5f * (c + d) + 0.25f * lv)) / (wh + wv)
+            val dc = dirAt(x, y)
+            val dn = 0.25f * (dirAt(x - 1, y - 1) + dirAt(x + 1, y - 1) + dirAt(x - 1, y + 1) + dirAt(x + 1, y + 1))
+            val dd = if (abs(0.5f - dc) < abs(0.5f - dn)) dn else dc
+            var v = dd * (0.5f * (a + b) + 0.25f * lh) + (1f - dd) * (0.5f * (c + d) + 0.25f * lv)
             // next to a (rebuilt) highlight the second difference overshoots by whole stops: stay between the neighbours there
             if (c0 > HL || a + b + c + d > 4f * HL) v = v.coerceIn(min(min(a, b), min(c, d)), max(max(a, b), max(c, d)))
             return v
@@ -421,6 +452,17 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 }
             }
         }
+        // false colour: a lone pixel whose colour difference disagrees with all its neighbours (a demosaic error on a thin
+        // line, a hot pixel) is replaced by the 3x3 median of the colour differences (dcraw / darktable "color smoothing");
+        // the edge-preserving denoise below would keep it as an edge.
+        // differences -> ratios to the green at the same site (m holds green everywhere by now)
+        parallel(qh) { a, b ->
+            for (qy in a until b) for (qx in 0 until qw) {
+                val q = qy * qw + qx; val i0 = qy * 2 * w + qx * 2
+                cr[q] /= max(m[i0 + off(pr)], 0f) + ce; cb[q] /= max(m[i0 + off(pb)], 0f) + ce
+            }
+        }
+        cr = median3(cr, qw, qh); cb = median3(cb, qw, qh)
         if (strength <= 0f) return arrayOf(cr, cb)
         var cr2 = FloatArray(n); var cb2 = FloatArray(n)
         val ky = 1f / (KY * KY); val kc0 = 1f / (KC * KC * strength * strength)
@@ -450,7 +492,8 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                         val vg = gn * gn * (na * max(g0 / gn, 0f) + nb)
                         val vr = 0.53f * gr * gr * (na * max((g0 + m1) / gr, 0f) + nb) + 0.34f * vg
                         val vb = 0.53f * gb * gb * (na * max((g0 + m2) / gb, 0f) + nb) + 0.34f * vg
-                        val ig = ky / (0.5f * vg); val ir = kc / vr; val ib = kc / vb
+                        val gs = (max(g0, 0f) + ce) * (max(g0, 0f) + ce)      // ratios: variance / green^2
+                        val ig = ky / (0.5f * vg); val ir = kc * gs / vr; val ib = kc * gs / vb
                         var sw = 0f; var s1 = 0f; var s2 = 0f
                         for (j in 0 until 9) {
                             val dg = tg[j] - g0; val xg = dg * dg * ig
@@ -469,6 +512,20 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             cr = dst1; cb = dst2; cr2 = src1; cb2 = src2
         }
         return arrayOf(cr, cb)
+    }
+
+    /** 3x3 median per quad (edges repeated). */
+    private fun median3(src: FloatArray, qw: Int, qh: Int): FloatArray {
+        val out = FloatArray(src.size)
+        parallel(qh) { a, b ->
+            val t = FloatArray(9)
+            for (y in a until b) for (x in 0 until qw) {
+                var k = 0
+                for (j in -1..1) { val r = (y + j).coerceIn(0, qh - 1) * qw; for (i in -1..1) t[k++] = src[r + (x + i).coerceIn(0, qw - 1)] }
+                t.sort(); out[y * qw + x] = t[4]
+            }
+        }
+        return out
     }
 
     /**
@@ -869,7 +926,9 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             }
             return Output(ow, oh, out, ev, System.currentTimeMillis() - t0, info("off (superpixels)"))
         }
-        val ch = chroma(inp, m, gains, noise, denoise)      // m is the green plane from here on
+        // ratio floor: a few times the dark-level noise of green (white-balanced), so dark noise does not swing the ratios
+        val ce = 4f * kotlin.math.sqrt(max(noise[1], 1e-12f)) * gains.g.let { gg -> var sg = 0f; var k = 1; while (k < gg.size) { sg += gg[k]; k += 3 }; sg / (gg.size / 3) } + 1e-4f
+        val ch = chroma(inp, m, gains, noise, denoise, ce)      // m is the green plane from here on
         val t3 = System.currentTimeMillis()
         val cr = ch[0]; val cb = ch[1]
         val pr = pat.indexOf(0); val pb = pat.indexOf(2)
@@ -896,14 +955,14 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                         val d = m[(qy * 2 + ry) * w + qx * 2 + rx] - gv; val wt = 1f / (1f + d * d * inv)
                         sw += wt; sr += wt * cr[qy * qw + qx]
                     }
-                    val r = gv + sr / sw
+                    val r = gv + sr / sw * (max(gv, 0f) + ce)
                     sw = 0f; sr = 0f
                     for (k in 0 until 4) {
                         val qy = if (k < 2) b0 else b1; val qx = if (k and 1 == 0) d0 else d1
                         val d = m[(qy * 2 + by) * w + qx * 2 + bx] - gv; val wt = 1f / (1f + d * d * inv)
                         sw += wt; sr += wt * cb[qy * qw + qx]
                     }
-                    out[y * w + x] = pack(r, gv, gv + sr / sw, lgAt(x, y))
+                    out[y * w + x] = pack(r, gv, gv + sr / sw * (max(gv, 0f) + ce), lgAt(x, y))
                 }
             }
         }

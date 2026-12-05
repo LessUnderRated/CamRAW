@@ -27,11 +27,11 @@ class BurstMergeExport {
         // ground truth: the reference view without noise, all three colours per pixel
         val truth = FloatArray(w * h * 3); val c = FloatArray(3)
         for (y in 0 until h) for (x in 0 until w) {
-            for (j in 0 until 2) for (i in 0 until 2) {
-                val qx = x + 0.25f + 0.5f * i; val qy = y + 0.25f + 0.5f * j
+            for (j in 0 until 3) for (i in 0 until 3) {
+                val qx = x + 1f / 6f + i / 3f; val qy = y + 1f / 6f + j / 3f
                 SynthBurst.scene(qx, qy, c)
                 val ddx = qx - 700f; val ddy = qy - 450f; if (ddx * ddx + ddy * ddy < 70f * 70f) { c[0] = 0.1f; c[1] = 0.6f; c[2] = 0.7f }
-                for (k in 0 until 3) truth[(y * w + x) * 3 + k] += 0.25f * c[k]
+                for (k in 0 until 3) truth[(y * w + x) * 3 + k] += c[k] / 9f
             }
         }
         f32(File(dir, "truth.f32"), truth)

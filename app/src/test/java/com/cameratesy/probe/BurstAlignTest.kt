@@ -34,6 +34,14 @@ object SynthBurst {
         out[0] = base * (0.6f + 0.8f * hue); out[1] = base; out[2] = base * (1.3f - 0.7f * hue)
         val dx = x - 300f; val dy = y - 200f
         if (dx * dx + dy * dy < 60f * 60f) { out[0] = 0.7f; out[1] = 0.25f; out[2] = 0.1f }
+        // thin dark lines (0.9 px wide, every 7 px) at several angles: where stair-steps and zippers show
+        if (y in 480f..740f && x in 60f..630f) {
+            val band = ((x - 60f) / 95f).toInt()
+            val ang = floatArrayOf(3f, 12f, 30f, 45f, 70f, 86f)[band.coerceIn(0, 5)] * Math.PI.toFloat() / 180f
+            val t = x * kotlin.math.cos(ang) + y * kotlin.math.sin(ang)
+            val m = ((t % 7f) + 7f) % 7f
+            if (m < 0.9f) { out[0] *= 0.15f; out[1] *= 0.15f; out[2] *= 0.15f }
+        }
     }
 
     /**
@@ -50,11 +58,11 @@ object SynthBurst {
             val sx = cs * px - sn * py + cx + tx; val sy = sn * px + cs * py + cy + ty
             // 2x2 supersampled pixel aperture
             var v = 0f; val ch = pat[(y and 1) * 2 + (x and 1)]
-            for (j in 0 until 2) for (i in 0 until 2) {
-                val qx = sx - 0.25f + 0.5f * i; val qy = sy - 0.25f + 0.5f * j
+            for (j in 0 until 3) for (i in 0 until 3) {
+                val qx = sx - 1f / 3f + i / 3f; val qy = sy - 1f / 3f + j / 3f
                 scene(qx, qy, c)
                 if (mover != null) { val ddx = qx - mover[0] - mover[3]; val ddy = qy - mover[1] - mover[4]; if (ddx * ddx + ddy * ddy < mover[2] * mover[2]) { c[0] = 0.1f; c[1] = 0.6f; c[2] = 0.7f } }
-                v += 0.25f * c[ch]
+                v += c[ch] / 9f
             }
             val n = v + sqrt(max(0f, a * v + b)) * r.nextGaussian().toFloat()
             out[y * w + x] = (black + n * (white - black)).coerceIn(0f, 4095f).toInt().toShort()
