@@ -58,6 +58,9 @@ object LightMeter {
         var spread: Float = 0f,              // calibration bracket spread, EV
         var measured: Boolean = false,
         var version: Int = 1,
+        /** where Y_target comes from: "default" (0.127), "estimate" (derived for this phone model from logs), "self"
+         *  (the sensor's photon noise, measured on this phone), "reference" (a handheld meter / known light) */
+        var source: String = "default",
     ) {
         /** EV the reported [iso] reads too high (interpolated in log ISO between calibrated points). */
         fun isoCorr(iso: Int): Float {
@@ -68,13 +71,13 @@ object LightMeter {
             return lo.value + f * (hi.value - lo.value)
         }
         fun toJson(): JSONObject = JSONObject().put("yTarget", yTarget.toDouble()).put("noiseFloor", noiseFloor.toDouble())
-            .put("userTrim", userTrim.toDouble()).put("spread", spread.toDouble()).put("measured", measured).put("version", version)
+            .put("userTrim", userTrim.toDouble()).put("spread", spread.toDouble()).put("measured", measured).put("version", version).put("source", source)
             .put("isoCorrection", JSONObject().also { o -> isoCorrection.forEach { (k, v) -> o.put(k.toString(), v.toDouble()) } })
         companion object {
             fun fromJson(o: JSONObject) = Cal(o.optDouble("yTarget", Y_TARGET_DEFAULT.toDouble()).toFloat(),
                 java.util.TreeMap<Int, Float>().also { m -> o.optJSONObject("isoCorrection")?.let { ic -> ic.keys().forEach { k -> m[k.toInt()] = ic.getDouble(k).toFloat() } } },
                 o.optDouble("noiseFloor", 0.0).toFloat(), o.optDouble("userTrim", 0.0).toFloat(), o.optDouble("spread", 0.0).toFloat(),
-                o.optBoolean("measured", false), o.optInt("version", 1))
+                o.optBoolean("measured", false), o.optInt("version", 1), o.optString("source", if (o.optBoolean("measured", false)) "reference" else "default"))
         }
     }
 
@@ -404,7 +407,75 @@ object LightMeter {
     // ------------------------------------------------------------------------------------------- calibration
 
     /** One calibration frame: the gray card's Y, the frame's EV and whether it was clipped / in the noise. */
-    class CalSample(val y: Float, val evFrame: Float, val iso: Int, val ok: Boolean)
+    class CalSample(val y: Float, val evFrame: Float, val iso: Int, val ok: Boolean, val gMean: Float = 0f, val gVar: Float = 0f)
+
+    // ---- self-calibration: the sensor counts photons, so its shot noise is an absolute reference.
+    // A metered surface puts H = q K / S lux s on the sensor (ISO 2720, q = 0.65 for the lens); a green pixel of area A
+    // collects H A eta electrons; full scale holds 1 / k electrons, where k is the shot-noise slope of the normalised
+    // signal (variance = k x) at that ISO. So Y_target = q K A eta k / S, with no external light meter.
+    const val Q_LENS = 0.65f
+    /** Electrons per lux-second per um^2 in the green channel: integrated for a BSI green pixel (peak QE ~0.75, ~100 nm
+     *  wide, IR-cut 0.95) under 3200-5500 K light: 2300-2900; +-20% with the QE assumed (no vendor publishes it). */
+    const val ETA_GREEN = 2600f
+
+    fun yTargetFromNoise(k: Float, iso: Int, pitchUm: Float): Float = Q_LENS * K * pitchUm * pitchUm * ETA_GREEN * k / iso
+
+    /** Green samples of a square patch: mean level and noise variance (0..1 units) from same-colour neighbours 2 and 4
+     *  px apart (half the mean squared difference: scene gradients and fixed offsets drop out). */
+    class Patch(val mean: Float, val varD2: Float, val varD4: Float, val pairs: Int, val clipped: Boolean)
+
+    fun greenPatch(f: Frame, u: Float, v: Float, halfPx: Int): Patch {
+        val col = cfaColours(f.cfa)
+        val p = col.indexOf(1); val ox = p and 1; val oy = p shr 1          // the green on the red row
+        val range = max(1f, f.white - f.black[p]); val clipLv = f.black[p] + CLIP * (f.white - f.black[p])
+        val x0 = (((u * f.w).toInt() - halfPx).coerceIn(0, f.w - 8) / 2) * 2 + ox; val x1 = min(f.w - 6, (u * f.w).toInt() + halfPx)
+        val y0 = (((v * f.h).toInt() - halfPx).coerceIn(0, f.h - 2) / 2) * 2 + oy; val y1 = min(f.h - 1, (v * f.h).toInt() + halfPx)
+        var s = 0.0; var s2 = 0.0; var s4 = 0.0; var n = 0; var clip = false
+        var y = y0
+        while (y < y1) {
+            var x = x0
+            while (x < x1) {
+                val a = f.px.at(x, y); val b = f.px.at(x + 2, y); val c = f.px.at(x + 4, y)
+                if (a >= clipLv || b >= clipLv || c >= clipLv) clip = true
+                val na = (a - f.black[p]) / range; val nb = (b - f.black[p]) / range; val nc = (c - f.black[p]) / range
+                s += na; s2 += (na - nb) * (na - nb); s4 += (na - nc) * (na - nc); n++
+                x += 6
+            }
+            y += 2
+        }
+        if (n == 0) return Patch(0f, 0f, 0f, 0, false)
+        return Patch((s / n).toFloat(), (s2 / n / 2).toFloat(), (s4 / n / 2).toFloat(), n, clip)
+    }
+
+    /**
+     * Shot-noise slope from one scene at several exposures: variance = a m + b m^2 + c (shot noise, the scene's own
+     * texture - which scales with the signal squared -, read noise), least squares on relative errors with b, c >= 0.
+     * Returns (a, b, c).
+     */
+    fun shotSlope(m: FloatArray, v: FloatArray): FloatArray {
+        require(m.size == v.size && m.size >= 3) { "needs 3 or more exposures" }
+        fun solve(useB: Boolean, useC: Boolean): Pair<DoubleArray, Double>? {
+            val basis = { x: Double -> listOfNotNull(x, if (useB) x * x else null, if (useC) 1.0 else null).toDoubleArray() }
+            val k = basis(1.0).size
+            val A = Array(k) { DoubleArray(k + 1) }
+            for (i in m.indices) { val w = 1.0 / (v[i].toDouble() * v[i]); val b = basis(m[i].toDouble())
+                for (r in 0 until k) { for (c in 0 until k) A[r][c] += w * b[r] * b[c]; A[r][k] += w * b[r] * v[i] } }
+            for (c in 0 until k) {                      // Gauss-Jordan
+                val piv = (c until k).maxByOrNull { kotlin.math.abs(A[it][c]) }!!; if (kotlin.math.abs(A[piv][c]) < 1e-300) return null
+                val t = A[c]; A[c] = A[piv]; A[piv] = t
+                for (r in 0 until k) if (r != c) { val f = A[r][c] / A[c][c]; for (j in c..k) A[r][j] -= f * A[c][j] }
+            }
+            val x = DoubleArray(k) { A[it][k] / A[it][it] }
+            if (x.any { it < 0 }) return null
+            val full = doubleArrayOf(x[0], if (useB) x[1] else 0.0, if (useC) x[k - 1] else 0.0)
+            var res = 0.0
+            for (i in m.indices) { val e = (full[0] * m[i] + full[1] * m[i] * m[i] + full[2] - v[i]) / v[i]; res += e * e }
+            return full to res
+        }
+        val best = listOf(true to true, true to false, false to true, false to false).mapNotNull { solve(it.first, it.second) }.minByOrNull { it.second }
+            ?: error("no noise fit")
+        return FloatArray(3) { best.first[it].toFloat() }
+    }
 
     /**
      * Y_target from a bracket of the card around the handheld reading [evRef]: Y = Y_target 2^(EV_ref - EV_frame),

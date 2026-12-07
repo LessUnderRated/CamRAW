@@ -51,7 +51,12 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     private val cals = HashMap<String, LightMeter.Cal>().also { m ->
         try { if (calFile.exists()) JSONObject(calFile.readText()).let { o -> o.keys().forEach { k -> m[k] = LightMeter.Cal.fromJson(o.getJSONObject(k)) } } } catch (_: Throwable) {}
     }
-    fun cal(key: String): LightMeter.Cal = synchronized(cals) { cals.getOrPut(key) { LightMeter.Cal() } }
+    fun cal(key: String): LightMeter.Cal = synchronized(cals) {
+        cals.getOrPut(key) { LightMeter.Cal() }.also { c ->
+            // nothing measured on this phone yet: the estimate for this phone model, if there is one
+            if (c.source == "default") ESTIMATES.entries.firstOrNull { android.os.Build.MODEL.startsWith(it.key) }?.value?.get(key)?.let { c.yTarget = it; c.source = "estimate" }
+        }
+    }
     fun saveCal() = synchronized(cals) {
         try { calFile.writeText(JSONObject().also { o -> cals.forEach { (k, v) -> o.put(k, v.toJson()) } }.toString(2)) } catch (t: Throwable) { log("meter calibration not saved: ${t.message}") }
     }
@@ -256,7 +261,7 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     }
 
     // ---- calibration bracket (design doc "Calibration"): gray card filling the centre, handheld spot reading EV_ref
-    class CalRun(val evRef: Float, val key: String, val plan: List<Pair<Long, Int>>, val done: (String) -> Unit) {
+    class CalRun(val evRef: Float, val key: String, val plan: List<Pair<Long, Int>>, val selfCal: Boolean, val pitchUm: Float, val done: (String) -> Unit) {
         val samples = ArrayList<LightMeter.CalSample>()
     }
     @Volatile var calRun: CalRun? = null
@@ -276,24 +281,38 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         val neutral = LightMeter.Cal(1f)
         val sp = LightMeter.spot(f, neutral, 0.5f, 0.5f, 0.12f * f.h)
         val y = 2f.pow(sp.ev - f.evFrame)
+        // photon noise of the same patch: green mean and variance (neighbour differences), for the self-calibration
+        val pt = LightMeter.greenPatch(f, 0.5f, 0.5f, (0.1f * f.h).toInt())
         synchronized(run) {
-            run.samples += LightMeter.CalSample(y, f.evFrame, f.iso, !sp.clipped && y > 0.004f && y < 0.95f)
-            log(String.format(Locale.US, "meter calibration frame %d/%d · ISO %d · %.2f ms · card Y %.4f%s", run.samples.size, run.plan.size, f.iso, f.expNs / 1e6, y,
-                if (sp.clipped) " (clipped)" else ""))
+            run.samples += LightMeter.CalSample(y, f.evFrame, f.iso, !sp.clipped && !pt.clipped && y > 0.004f && y < 0.95f, pt.mean, pt.varD2)
+            log(String.format(Locale.US, "meter calibration frame %d/%d · ISO %d · %.2f ms · card Y %.4f%s · green mean %.5f var %.3e (4 px apart %.3e, %d pairs)", run.samples.size, run.plan.size, f.iso, f.expNs / 1e6, y,
+                if (sp.clipped) " (clipped)" else "", pt.mean, pt.varD2, pt.varD4, pt.pairs))
             if (run.samples.size < run.plan.size) return
         }
         calRun = null
         val iso0 = run.plan.first().second
         val result = try {
-            val (yt, spread) = LightMeter.yTargetFrom(run.samples.filter { it.iso == iso0 }, run.evRef)
+            val base = run.samples.filter { it.iso == iso0 }
+            val (ytRef, spread) = LightMeter.yTargetFrom(base, run.evRef)
+            // the sensor's own photon count: shot-noise slope at base ISO from the bracket (texture and read noise fitted out)
+            val fit = base.filter { it.ok && it.gMean > 0f && it.gVar > 0f }
+            val noise = try { if (fit.size >= 4) LightMeter.shotSlope(fit.map { it.gMean }.toFloatArray(), fit.map { it.gVar }.toFloatArray()) else null } catch (_: Throwable) { null }
+            val ytSelf = noise?.takeIf { it[0] > 0f }?.let { LightMeter.yTargetFromNoise(it[0], iso0, run.pitchUm) }
+            val noiseInfo = if (noise != null && ytSelf != null) String.format(Locale.US, "photon noise: slope %.3e at ISO %d = %.0f e- at full scale (texture %.1e, read %.1e) -> Y_target %.4f",
+                noise[0], iso0, 1f / noise[0], noise[1], noise[2], ytSelf) else "photon noise: no fit (needs 4 unclipped frames of a plain surface)"
+            if (run.selfCal && ytSelf == null) error(noiseInfo)
+            val yt = if (run.selfCal) ytSelf!! else ytRef
             val c = cal(run.key)
-            c.yTarget = yt; c.spread = spread; c.measured = true; c.version++
+            c.yTarget = yt; c.spread = spread; c.measured = true; c.version++; c.source = if (run.selfCal) "self" else "reference"
             c.isoCorrection.clear(); c.isoCorrection[iso0] = 0f
-            run.samples.filter { it.iso != iso0 && it.ok }.forEach { s -> c.isoCorrection[s.iso] = LightMeter.isoCorrFrom(s, run.evRef, yt) }
+            // ISO steps relative to base ISO (the same light, so independent of the absolute level)
+            run.samples.filter { it.iso != iso0 && it.ok }.forEach { s -> c.isoCorrection[s.iso] = LightMeter.isoCorrFrom(s, run.evRef, ytRef) }
             saveCal()
-            String.format(Locale.US, "Y_target %.4f (default 0.127) · bracket spread %.2f EV%s · ISO corrections %s", yt, spread,
+            String.format(Locale.US, "Y_target %.4f (%s; default 0.127) · bracket spread %.2f EV%s · ISO corrections %s · %s%s", yt,
+                if (run.selfCal) "from the sensor's photon noise, about ±1/3 stop" else "from your reference", spread,
                 if (spread > 0.1f) " - over 0.1 EV: light not steady, or the sensor not linear" else "",
-                c.isoCorrection.entries.joinToString { "${it.key}: %+.2f".format(Locale.US, it.value) })
+                c.isoCorrection.entries.joinToString { "${it.key}: %+.2f".format(Locale.US, it.value) }, noiseInfo,
+                if (!run.selfCal && ytSelf != null) String.format(Locale.US, " (reference vs photon noise: %+.2f EV)", log2(ytRef / ytSelf)) else "")
         } catch (t: Throwable) { "calibration failed: ${t.message}" }
         log("meter calibration ${run.key}: $result")
         run.done(result)
@@ -316,6 +335,8 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
 
     /** The current lens has a measured calibration. */
     fun calibrated(): Boolean = state?.camKey?.let { cal(it).measured } ?: false
+    /** Short tag for the readout: nothing when measured, else what the level rests on. */
+    fun calLabel(): String = state?.camKey?.let { cal(it) }?.let { when (it.source) { "reference" -> ""; "self" -> " · self-cal"; "estimate" -> " · est."; else -> " · uncal." } } ?: ""
 
     /** The camera closed: drop held images and pending joins (their reader is gone). */
     fun reset() {
@@ -325,6 +346,15 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     fun shutdown() { worker.shutdownNow(); images.values.forEach { try { it.close() } catch (_: Throwable) {} }; images.clear() }
 
     companion object {
+        /**
+         * Y_target estimates per phone model and RAW source, used until something is measured on the phone itself.
+         * Galaxy S26 (SM-S942): from the sensor's photon noise in the owner's logs - main camera slope 1.6e-6 x ISO (the
+         * app's green-pair measurements at ISO 104 / 435 and the HAL's model agree within 7%; 26 ke- at full scale at
+         * ISO 25, 2.0 um binned pixels) -> 0.135; tele 1.23x the main (the same paper read 0.3 EV higher on it, and its
+         * measured noise slope 8.2e-6 x ISO on 1.0 um pixels gives 1.28x) -> 0.166. About +-1/3 stop (green QE assumed).
+         */
+        val ESTIMATES = mapOf("SM-S942" to mapOf("0" to 0.135f, "5" to 0.135f, "6" to 0.166f))
+
         /** EV the frame of [res] was exposed at (N, t, S of that frame). */
         fun evOf(res: CaptureResult, c: CameraCharacteristics): Float {
             val n = res.get(CaptureResult.LENS_APERTURE) ?: c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f

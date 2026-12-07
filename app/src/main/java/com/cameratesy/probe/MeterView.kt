@@ -237,7 +237,7 @@ class MeterView(ctx: Context, private val meter: Meter, private val actions: Act
             Triple(if (meter.rawFromMeter) "RAW EV: METER" else "RAW EV: PHONE", meter.rawFromMeter, { meter.rawFromMeter = !meter.rawFromMeter; invalidate() }),
             Triple("DNG", meter.saveDng, { meter.saveDng = !meter.saveDng; invalidate() }),
             Triple("EXT", meter.external, { meter.external = !meter.external; invalidate() }),
-            Triple(if (cal?.measured == true) "CAL ✓" else "CAL", cal?.measured == true, { actions.calibrate() }),
+            Triple(when (cal?.source) { "reference" -> "CAL ✓"; "self" -> "CAL self"; "estimate" -> "CAL est."; else -> "CAL" }, cal?.measured == true, { actions.calibrate() }),
             Triple("TRIM " + String.format(Locale.US, "%+.1f", cal?.userTrim ?: 0f), (cal?.userTrim ?: 0f) != 0f, {
                 cal?.let { it.userTrim = (Math.round((if (it.userTrim >= 0.95f) -1f else it.userTrim + 0.1f) * 10f) / 10f); meter.saveCal() }; actions.settingsChanged(); invalidate() }),
         ))

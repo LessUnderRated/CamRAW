@@ -752,7 +752,7 @@ class CameraActivity : Activity() {
             val sx = 0.5f + (u - 0.5f) * cr; val sy = 0.5f + (v - 0.5f) * cr
             return when (sensorOrientation) { 90 -> floatArrayOf(1f - sy, sx); 270 -> floatArrayOf(sy, 1f - sx); 180 -> floatArrayOf(1f - sx, 1f - sy); else -> floatArrayOf(sx, sy) }
         }
-        override fun lensLabel() = String.format(Locale.US, "%.1f×", zoom) + if (meter.calibrated()) "" else " · uncal."
+        override fun lensLabel() = String.format(Locale.US, "%.1f×", zoom) + meter.calLabel()
     }
 
     /** How much the viewfinder is zoomed into the RAW frame's field (as takeRaw's crop). */
@@ -776,31 +776,47 @@ class CameraActivity : Activity() {
     private fun calibrationDialog() {
         val rr = meterReader(); val src = rr?.let { meterSource(it) }
         if (rr == null || src == null || !manualSensor) { toast("Calibration needs RAW and manual exposure on this lens (RAW or HDR mode)"); return }
-        // pre-filled with the meter's own spot reading: without a handheld meter, Start measures linearity, ISO steps and
-        // lens agreement around the current level (the absolute level then comes from a sun calibration)
+        // three references, best first: a handheld meter's EV100 of a gray card; a screen of known brightness (full white,
+        // its cd/m2 from a measured review: EV100 = log2(8 L)); none - the sensor's own photon noise (self-calibration)
         val spotEv = meter.state?.let { st -> st.spot?.ev?.takeIf { !it.isNaN() } ?: st.evMetered }?.takeIf { !it.isNaN() }
-        val input = android.widget.EditText(this).apply { inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED; hint = "EV100, e.g. 9.7"
-            spotEv?.let { setText(String.format(Locale.US, "%.2f", it)) } }
+        val num = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED
+        val self = android.widget.CheckBox(this).apply { text = "No reference: self-calibrate from the sensor's photon noise (about ±1/3 stop)"; isChecked = true }
+        val evIn = android.widget.EditText(this).apply { inputType = num; hint = "Handheld meter: EV at ISO 100, e.g. 9.7" }
+        val nitsIn = android.widget.EditText(this).apply { inputType = num; hint = "or a full-white screen: its cd/m² (nits), e.g. 450" }
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding((20 * dp).toInt(), 0, (20 * dp).toInt(), 0); addView(self); addView(evIn); addView(nitsIn) }
+        val watcher = object : android.text.TextWatcher {
+            override fun afterTextChanged(e: android.text.Editable?) { self.isChecked = evIn.text.isBlank() && nitsIn.text.isBlank() }
+            override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}; override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+        }
+        evIn.addTextChangedListener(watcher); nitsIn.addTextChangedListener(watcher)
         android.app.AlertDialog.Builder(this).setTitle("Calibrate the meter · ${src.key}")
-            .setMessage("1. Light an 18% gray card evenly (overcast daylight or a high-CRI LED), no glare; phone on a tripod.\n" +
-                "2. Spot-meter the card with a handheld meter set to K = 12.5 and enter its reading as EV at ISO 100 - or, without one, keep the meter's own spot reading filled in below (relative calibration: linearity, ISO steps, lens agreement).\n" +
-                "3. Fill the middle of the frame with the card and press Start: ${meter.calPlan(0f, 1.8f, src.chars).size} RAW frames, about 10 s. Don't move.")
-            .setView(input)
+            .setMessage("Fill the middle of the frame with a plain, evenly lit surface (white paper, a gray card, or a full-white screen), spot on it, phone held still or on a tripod. " +
+                "Start takes ${meter.calPlan(0f, 1.8f, src.chars).size} RAW frames, about 10 s.\n\nWith a reference (a handheld meter's reading of that surface, or the screen's known brightness) enter it; with none, leave both empty.")
+            .setView(box)
             .setNegativeButton("Cancel", null)
-            .setNeutralButton("Reset") { _, _ -> meter.cal(src.key).let { it.yTarget = LightMeter.Y_TARGET_DEFAULT; it.isoCorrection.clear(); it.measured = false; it.spread = 0f }; meter.saveCal(); toast("Calibration reset to the default 0.127") }
-            .setPositiveButton("Start") { _, _ -> input.text.toString().replace(',', '.').toFloatOrNull()?.let { camH.post { runCalibration(it) } } ?: toast("Enter the handheld meter's EV100") }
+            .setNeutralButton("Reset") { _, _ -> meter.cal(src.key).let { it.yTarget = LightMeter.Y_TARGET_DEFAULT; it.isoCorrection.clear(); it.measured = false; it.spread = 0f; it.source = "default" }; meter.saveCal(); meterView.refresh(); toast("Calibration reset") }
+            .setPositiveButton("Start") { _, _ ->
+                val ev = evIn.text.toString().replace(',', '.').toFloatOrNull()
+                val nits = nitsIn.text.toString().replace(',', '.').toFloatOrNull()?.takeIf { it > 0f }
+                val ref = ev ?: nits?.let { kotlin.math.log2(it * 100f / LightMeter.K) }
+                when {
+                    ref != null -> camH.post { runCalibration(ref, false) }
+                    spotEv != null -> camH.post { runCalibration(spotEv, true) }
+                    else -> toast("No meter reading yet - wait for the EV readout")
+                }
+            }
             .show()
     }
 
-    private fun runCalibration(evRef: Float) {
+    private fun runCalibration(evRef: Float, selfCal: Boolean) {
         val s = session ?: return; val d = device ?: return; val rr = meterReader() ?: return
         val src = meterSource(rr); meter.source = src
         val n = src.chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
         val plan = meter.calPlan(evRef, n, src.chars)
-        meter.calRun = Meter.CalRun(evRef, src.key, plan) { msg -> ui.post {
+        meter.calRun = Meter.CalRun(evRef, src.key, plan, selfCal, src.pitchMm * 1000f) { msg -> ui.post {
             android.app.AlertDialog.Builder(this).setTitle("Meter calibration · ${src.key}").setMessage(msg).setPositiveButton("OK", null).show(); meterView.refresh() } }
         toast("Calibrating: hold still")
-        AppLog.log(this, String.format(Locale.US, "meter calibration %s · handheld EV100 %.2f · %d frames", src.key, evRef, plan.size))
+        AppLog.log(this, String.format(Locale.US, "meter calibration %s · %s EV100 %.2f · %d frames · pixel %.2f um", src.key, if (selfCal) "self (photon noise), bracket around" else "reference", evRef, plan.size, src.pitchMm * 1000f))
         installMeterListener(rr)
         try {
             for ((t, iso) in plan) s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {

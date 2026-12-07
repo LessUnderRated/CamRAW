@@ -162,5 +162,31 @@ class LightMeterTest {
         assertEquals(ext.second.pow(1.31), ext.third, 1e-6)
     }
 
+    /** Self-calibration: a sensor with a known electron count per level, paper texture and read noise on top. */
+    @Test fun photonNoiseGivesTheShotSlope() {
+        val kTrue = 1.6e-4f                       // 6250 e- at full scale
+        fun hash(x: Int, y: Int, s: Int): Double { var h = x * 374761393 + y * 668265263 + s * 982451653; h = (h xor (h ushr 13)) * 1274126177; return ((h xor (h ushr 16)) and 0xFFFFFF) / 16777216.0 + 1e-9 }
+        fun gauss(x: Int, y: Int, s: Int) = kotlin.math.sqrt(-2 * kotlin.math.ln(hash(x, y, s))) * kotlin.math.cos(2 * Math.PI * hash(x, y, s + 77))
+        val ms = ArrayList<Float>(); val vs = ArrayList<Float>()
+        for ((i, level) in listOf(0.02f, 0.04f, 0.08f, 0.16f, 0.32f, 0.6f).withIndex()) {
+            val px = LightMeter.Px { x, y ->
+                val tex = 1.0 + 0.02 * gauss(x, y, 999)                   // the paper: the same in every frame, 2% contrast
+                val n = level * tex
+                val noisy = n + kotlin.math.sqrt(kTrue * n + 2e-7) * gauss(x, y, i)
+                (black + noisy * (white - black)).coerceIn(0.0, white.toDouble()).toInt()
+            }
+            val f = LightMeter.Frame(w, h, px, 2, FloatArray(4) { black }, white, null, 0, 0, true, floatArrayOf(1f, 1f, 1f), yW, 8_000_000L, 100, 1.8f)
+            val pt = LightMeter.greenPatch(f, 0.5f, 0.5f, 180)
+            assertEquals(level, pt.mean, level * 0.01f)
+            assertTrue("white noise: d2 ${pt.varD2} d4 ${pt.varD4}", kotlin.math.abs(pt.varD2 / pt.varD4 - 1f) < 0.08f)
+            ms += pt.mean; vs += pt.varD2
+        }
+        val (a, b, _) = LightMeter.shotSlope(ms.toFloatArray(), vs.toFloatArray()).toList()
+        assertEquals(kTrue, a, kTrue * 0.06f)                          // the texture term must not leak into the slope
+        assertEquals(0.02f * 0.02f, b, 1.5e-4f)
+        // main camera of the S26: 2.0 um binned pixels, slope 1.6e-6 per ISO -> Y_target ~0.135
+        assertEquals(0.135f, LightMeter.yTargetFromNoise(1.6e-6f * 100, 100, 2.0f), 0.002f)
+    }
+
     data class Quad(val l: Float, val n: Float, val t: Double, val iso: Int)
 }
