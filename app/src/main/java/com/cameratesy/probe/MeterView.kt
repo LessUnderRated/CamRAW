@@ -23,8 +23,8 @@ import kotlin.math.min
 /**
  * What the light meter draws on the viewfinder - display only; its controls are the camera screen's own (the EV pill,
  * the arc dial, the corner buttons and a row of pills, see CameraActivity). Always: the overlays from the meter's
- * 128 x 96 EV grid (false colour, zebra on cells that will clip) and the spot with its angle, EV and zone. With the
- * meter open ([open]): a slim readout under the EV pill - RAW histogram, the equivalent settings, one status line.
+ * 128 x 96 EV grid (false colour, zebra on cells that will clip) and the spot (a ring; with its angle, EV and zone in
+ * SPOT mode). Nothing else sits on the picture: the readout is [MeterBar], below it.
  */
 @SuppressLint("ViewConstructor")
 class MeterView(ctx: Context, private val meter: Meter, private val host: Host) : View(ctx) {
@@ -52,7 +52,8 @@ class MeterView(ctx: Context, private val meter: Meter, private val host: Host) 
         for (y in 0 until 8) for (x in 0 until 8) s.setPixel(x, y, if ((x + y) % 8 < 3) Color.argb(200, 255, 255, 255) else Color.argb(90, 255, 0, 0))
         shader = BitmapShader(s, Shader.TileMode.REPEAT, Shader.TileMode.REPEAT).apply { setLocalMatrix(Matrix().apply { setScale(0.125f, 0.125f) }) }
     }
-    private var clipShare = 0f
+    /** share of the frame that clips at the current setting (for the readout) */
+    @Volatile var clipShare = 0f; private set
 
     fun refresh() = postInvalidateOnAnimation()
 
@@ -62,7 +63,6 @@ class MeterView(ctx: Context, private val meter: Meter, private val host: Host) 
         if (!meter.enabled) return
         val st = meter.state
         if (st?.grid != null) { drawOverlay(c, st); drawSpots(c, st) }
-        if (open) drawReadout(c, st)
     }
 
     private fun drawOverlay(c: Canvas, st: Meter.State) {
@@ -108,7 +108,7 @@ class MeterView(ctx: Context, private val meter: Meter, private val host: Host) 
             val r = max(6 * dp, st.spotCells * pxPerCell)
             ring.color = if (spotMode) accent else Color.argb(if (open) 200 else 90, 255, 255, 255)
             c.drawCircle(p[0], p[1], r, ring)
-            if (spotMode || open) {
+            if (spotMode) {
                 val ev = st.spot?.ev ?: g.at(meter.spotU, meter.spotV)
                 chip(c, p[0] + r + 6 * dp, p[1], String.format(Locale.US, "%.1f°  EV %s%s  %s", meter.spotDeg, LightMeter.fmtEv(ev), if (st.spot?.clipped == true) "+" else "", zoneName(LightMeter.zone(ev, st.evSet))))
             }
@@ -133,59 +133,122 @@ class MeterView(ctx: Context, private val meter: Meter, private val host: Host) 
         val whole = Math.round(z); val frac = z - whole
         return "Zone " + (if (whole in 0..10) roman[whole] else if (whole < 0) "<0" else ">X") + when { frac > 0.2f -> "+⅓"; frac < -0.2f -> "−⅓"; else -> "" }
     }
+}
 
-    /** Under the EV pill: histogram (top right), the equivalent settings in one bar, one status line. */
-    private fun drawReadout(c: Canvas, st: Meter.State?) {
-        val m = 10 * dp
-        st?.grid?.let { drawHist(c, RectF(width - m - 112 * dp, 8 * dp, width - m, 40 * dp), it) }
-        val bar = RectF(m, 48 * dp, width - m, 76 * dp)
-        c.drawRoundRect(bar, bar.height() / 2, bar.height() / 2, plate)
-        val ev = st?.evSet ?: Float.NaN
-        val items: List<Pair<String, Int>> = when {       // text, colour
-            ev.isNaN() -> listOf("waiting for a reading" to Color.argb(170, 255, 255, 255))
-            meter.external -> LightMeter.external(ev, meter.extIso, meter.extNd, meter.reciprocityP).filter { it.first in listOf(2f, 2.8f, 4f, 5.6f, 8f, 11f, 16f) }.takeLast(5)
-                .map { (n, t, tc) -> "f/${if (n % 1f == 0f) n.toInt().toString() else n.toString()}  ${LightMeter.fmtShutter(tc)}" to (if (tc > t * 1.01) Color.rgb(255, 90, 90) else Color.WHITE) }
-            else -> meter.source?.let { s ->
-                val strip = LightMeter.strip(ev, st?.grid?.fNumber ?: 1.8f, meter.limits(s.chars))
-                val chosen = st?.solved?.iso
-                // whole stops of ISO around the solver's choice
-                val ci = strip.indexOfFirst { it.first == chosen }.coerceAtLeast(0)
-                (-2..2).mapNotNull { k -> strip.getOrNull(ci + 3 * k) }.map { (iso, t) -> "$iso  ${LightMeter.fmtShutter(t)}" to (if (iso == chosen) accent else Color.WHITE) }
-            } ?: listOf("camera AE" to Color.argb(170, 255, 255, 255))
+/**
+ * The meter's readout, at the bottom of the viewfinder next to the controls. Closed: a small "EV 7.4" pill (tap opens
+ * the meter, long press locks the reading). Open: one card - EV and mode, the equivalent settings a stop either side of
+ * the solver's choice, the RAW histogram. Touches outside the pill / card go through to the viewfinder.
+ */
+@SuppressLint("ViewConstructor")
+class MeterBar(ctx: Context, private val meter: Meter, private val host: Host) : View(ctx) {
+    interface Host { fun tap(); fun longPress(); fun clipShare(): Float; fun driving(): Boolean }
+
+    var open = false; set(v) { field = v; invalidate() }
+    private val dp = ctx.resources.displayMetrics.density
+    private val accent = Color.rgb(255, 110, 60)
+    private val warn = Color.rgb(255, 96, 96)
+    private val plate = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val small = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 9.5f * dp; letterSpacing = 0.1f }
+    private val big = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 22f * dp; typeface = Typeface.DEFAULT_BOLD }
+    private val mid = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 14f * dp; typeface = Typeface.DEFAULT_BOLD; textAlign = Paint.Align.CENTER }
+    private val pillText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 12.5f * dp; typeface = Typeface.DEFAULT_BOLD }
+    private val rule = Paint().apply { color = Color.argb(45, 255, 255, 255) }
+    private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 1.2f * dp; strokeJoin = Paint.Join.ROUND }
+    private val active = RectF()
+
+    private fun evText(st: Meter.State?) = when { !meter.enabled -> "off"; st == null || st.evMetered.isNaN() -> "–"; else -> LightMeter.fmtEv(st.evMetered) }
+    private fun dim(a: Int) = Color.argb(a, 255, 255, 255)
+
+    override fun onDraw(c: Canvas) {
+        val st = meter.state
+        if (!open) {
+            // the pill, bottom left, in the screen's pill style
+            val s = "EV " + evText(st) + (if (meter.locked) "  AE-L" else "") + (if (host.driving()) "  M" else "")
+            val w = pillText.measureText(s) + 24 * dp; val h = 32 * dp
+            active.set(10 * dp, height - h, 10 * dp + w, height.toFloat())
+            plate.color = Color.argb(110, 0, 0, 0)
+            c.drawRoundRect(active, h / 2, h / 2, plate)
+            c.drawText(s, active.left + 12 * dp, active.centerY() + 4.5f * dp, pillText)
+            return
         }
-        val slot = bar.width() / items.size
-        items.forEachIndexed { i, (s, col) -> value.color = col; c.drawText(s, bar.left + slot * (i + 0.5f), bar.centerY() + 4 * dp, value) }
-        // status: what the number rests on, and anything to know about it
-        val evs = meter.saved.map { it.ev }
-        val parts = listOfNotNull(
-            if (meter.external) "ISO ${meter.extIso}" + (if (meter.extNd > 0f) " · ND ${meter.extNd.toInt()}" else "") else "ISO · SHUTTER AT f/${String.format(Locale.US, "%.1f", st?.grid?.fNumber ?: 1.8f)}",
-            host.lensLabel().uppercase(Locale.US),
-            if (st?.ae == true) "CAMERA AE" else null,
-            if (clipShare > 0.0005f) String.format(Locale.US, "CLIP %.1f%%", clipShare * 100) else null,
-            st?.note?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US), st?.solved?.note?.takeIf { it.isNotEmpty() }?.uppercase(Locale.US),
-            if (evs.size >= 2) String.format(Locale.US, "%d SPOTS · AVG %.1f · RANGE %.1f", evs.size, evs.average(), evs.max() - evs.min()) else null)
-        c.drawText(android.text.TextUtils.ellipsize(parts.joinToString("  ·  "), android.text.TextPaint(label), bar.width() - 8 * dp, android.text.TextUtils.TruncateAt.END).toString(),
-            bar.left + 6 * dp, bar.bottom + 15 * dp, label)
+        active.set(10 * dp, 0f, width - 10 * dp, height.toFloat())
+        plate.color = Color.argb(150, 0, 0, 0)
+        c.drawRoundRect(active, 16 * dp, 16 * dp, plate)
+        val top = active.top + 19 * dp; val base = active.bottom - 12 * dp          // label line, value line
+        // --- EV and mode
+        val x0 = active.left + 16 * dp
+        small.textAlign = Paint.Align.LEFT; small.color = if (meter.locked) accent else dim(170)
+        c.drawText((if (meter.locked) "AE-L · " else "EV · ") + meter.mode.label, x0, top, small)
+        val ev = evText(st)
+        c.drawText(ev, x0, base, big)
+        val calTag = when (st?.camKey?.let { meter.cal(it).source }) { "estimate" -> "EST"; "default" -> "UNCAL"; else -> if (st?.ae == true) "AE" else "" }
+        if (calTag.isNotEmpty()) { small.color = dim(120); c.drawText(calTag, x0 + big.measureText(ev) + 6 * dp, base, small) }
+        val leftW = 104 * dp; val histW = 100 * dp
+        c.drawRect(active.left + leftW, active.top + 12 * dp, active.left + leftW + 1 * dp, active.bottom - 12 * dp, rule)
+        c.drawRect(active.right - histW - 1 * dp, active.top + 12 * dp, active.right - histW, active.bottom - 12 * dp, rule)
+        // --- equivalent settings: the solver's choice in the middle, a stop either side
+        val mx0 = active.left + leftW; val mw = active.right - histW - mx0
+        val evSet = st?.evSet ?: Float.NaN
+        class Col(val label: String, val value: String, val colour: Int)
+        val cols: List<Col> = when {
+            evSet.isNaN() -> emptyList()
+            meter.external -> LightMeter.external(evSet, meter.extIso, meter.extNd, meter.reciprocityP).filter { it.first in listOf(2.8f, 5.6f, 11f) }
+                .map { (n, t, tc) -> Col("f/" + (if (n % 1f == 0f) n.toInt().toString() else n.toString()), LightMeter.fmtShutter(tc), if (tc > t * 1.01) warn else Color.WHITE) }
+            else -> meter.source?.let { s ->
+                val strip = LightMeter.strip(evSet, st?.grid?.fNumber ?: 1.8f, meter.limits(s.chars))
+                val chosen = st?.solved?.iso
+                val ci = strip.indexOfFirst { it.first == chosen }.coerceAtLeast(0).coerceIn(min(3, strip.size - 1), max(0, strip.size - 4))
+                val short = (st?.solved?.shortStops ?: 0f) > 0.2f
+                listOfNotNull(strip.getOrNull(ci - 3), strip.getOrNull(ci), strip.getOrNull(ci + 3)).map { (iso, t) ->
+                    val sel = iso == chosen || (chosen != null && strip.none { it.first == chosen } && iso == strip[ci].first)
+                    Col("ISO $iso" + (if (sel && short) String.format(Locale.US, "  −%.1f", st!!.solved!!.shortStops) else ""), LightMeter.fmtShutter(t), if (sel) (if (short) warn else accent) else Color.WHITE)
+                }
+            } ?: emptyList()
+        }
+        small.textAlign = Paint.Align.CENTER
+        if (cols.isEmpty()) { small.color = dim(150); c.drawText(if (st?.ae == true) "CAMERA AE" else "WAITING", mx0 + mw / 2, active.centerY() + 3 * dp, small) }
+        cols.forEachIndexed { i, col ->
+            val cx = mx0 + mw * (i + 0.5f) / cols.size
+            small.color = if (col.colour == Color.WHITE) dim(150) else col.colour
+            c.drawText(col.label, cx, top, small)
+            mid.color = col.colour; c.drawText(col.value, cx, base - 1 * dp, mid)
+        }
+        // --- RAW histogram (stops below white, log scale), ETTR limit, clip share
+        // (labelled like the other two blocks: "RAW", or the share of the frame that clips)
+        val hr = RectF(active.right - histW + 12 * dp, top + 6 * dp, active.right - 14 * dp, active.bottom - 10 * dp)
+        val clip = host.clipShare()
+        small.textAlign = Paint.Align.LEFT; small.color = if (clip > 0.0005f) warn else dim(150)
+        c.drawText(if (clip > 0.0005f) String.format(Locale.US, "CLIP %.1f%%", clip * 100) else "RAW", hr.left, top, small)
+        st?.grid?.let { g ->
+            val maxC = (0 until 4).maxOf { ch -> g.hist[ch].max() }.coerceAtLeast(1)
+            val bw = hr.width() / LightMeter.HIST_BINS
+            for ((ch, colour) in listOf(0 to Color.argb(220, 255, 90, 90), 3 to Color.argb(220, 100, 150, 255), 1 to Color.argb(235, 120, 255, 120))) {
+                line.color = colour
+                val path = Path()
+                for (b in 0 until LightMeter.HIST_BINS) {
+                    val x = hr.right - (b + 0.5f) * bw
+                    val y = hr.bottom - log2(1f + g.hist[ch][b]) / log2(1f + maxC) * hr.height()
+                    if (b == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                c.drawPath(path, line)
+            }
+            line.color = accent
+            val ettr = hr.right + log2(LightMeter.Y_MAX_ETTR) * 4f * bw
+            c.drawLine(ettr, hr.top, ettr, hr.bottom, line)
+        }
     }
 
-    /** RAW histogram per channel in stops below raw white (log scale), the ETTR limit marked. */
-    private fun drawHist(c: Canvas, r: RectF, g: LightMeter.Grid) {
-        c.drawRoundRect(r, 10 * dp, 10 * dp, plate)
-        val inner = RectF(r.left + 6 * dp, r.top + 4 * dp, r.right - 6 * dp, r.bottom - 4 * dp)
-        val maxC = (0 until 4).maxOf { ch -> g.hist[ch].max() }.coerceAtLeast(1)
-        val bw = inner.width() / LightMeter.HIST_BINS
-        for ((ch, col) in listOf(0 to Color.argb(220, 255, 90, 90), 3 to Color.argb(220, 100, 150, 255), 1 to Color.argb(230, 120, 255, 120))) {
-            line.color = col
-            val path = Path()
-            for (b in 0 until LightMeter.HIST_BINS) {
-                val x = inner.right - (b + 0.5f) * bw                                   // bin 0 = within 1/4 stop of white, at the right
-                val y = inner.bottom - log2(1f + g.hist[ch][b]) / log2(1f + maxC) * inner.height()
-                if (b == 0) path.moveTo(x, y) else path.lineTo(x, y)
-            }
-            c.drawPath(path, line)
+    private var down = false
+    private val longPress = Runnable { if (down) { down = false; host.longPress() } }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: android.view.MotionEvent): Boolean {
+        when (e.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> { if (!active.contains(e.x, e.y)) return false; down = true; postDelayed(longPress, 450); return true }
+            android.view.MotionEvent.ACTION_UP -> { removeCallbacks(longPress); if (down && active.contains(e.x, e.y)) host.tap(); down = false; return true }
+            android.view.MotionEvent.ACTION_CANCEL -> { removeCallbacks(longPress); down = false }
         }
-        line.color = accent
-        val ettr = inner.right + log2(LightMeter.Y_MAX_ETTR) * 4f * bw
-        c.drawLine(ettr, inner.top, ettr, inner.bottom, line)
+        return down
     }
 }
