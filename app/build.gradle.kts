@@ -11,8 +11,8 @@ android {
         applicationId = "com.cameratesy.probe"
         minSdk = 31
         targetSdk = 36
-        versionCode = 62
-        versionName = "0.62"
+        versionCode = 63
+        versionName = "0.63"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -48,6 +48,7 @@ dependencies {
     implementation("com.google.ai.edge.litert:litert-gpu:1.4.1")
     implementation("com.google.ai.edge.litert:litert-gpu-api:1.4.1")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")     // real org.json for unit tests (Android's is a stub there)
 }
 
 tasks.withType<Test>().configureEach {

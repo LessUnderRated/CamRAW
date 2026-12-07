@@ -156,6 +156,15 @@ class CameraActivity : Activity() {
     private lateinit var shakeGlow: ShakeGlow
     private var steadyWait = false
     private var manualSensor = false
+    // ---- light meter (design doc "Light metering for a RAW camera app"): RAW meter frames, readout, exposure drive
+    private lateinit var meter: Meter
+    private lateinit var meterView: MeterView
+    @Volatile private var meterStreaming = false          // the repeating request carries RAW meter frames
+    @Volatile private var meterBroken = false             // the HAL refused the meter burst: camera AE reading only
+    private var meterBurstKey = ""                         // what the running burst was built for (re-issue on change)
+    private var lastRepeatMs = 0L
+    private var meterSince = 0L                           // when the meter stream started (watchdog)
+    private var aeTick = 0
     private lateinit var hdrBtn: TextView
     @Volatile private var zoom = 1f
     private var zoomRange = 0.6f..10f
@@ -224,6 +233,8 @@ class CameraActivity : Activity() {
         lens = lenses.firstOrNull { it.id == lastLens } ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
         lens?.let { params.applyLens(it) }
         Shared.params?.let { params.copyFrom(it) }
+        meter = Meter(this) { AppLog.log(this, it) }
+        meter.onUpdate = { meterUpdated() }
         buildUi()
         DepthEngine.warmUp(this)
         CrashLog.showIfAny(this)
@@ -283,6 +294,8 @@ class CameraActivity : Activity() {
         reticle = Reticle(this)
         ui.post(loadingPoll)
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        meterView = MeterView(this, meter, meterActions)
+        box.addView(meterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { startLive(st, ww, hh) }
@@ -654,6 +667,147 @@ class CameraActivity : Activity() {
             set(CaptureRequest.CONTROL_AF_REGIONS, regions); set(CaptureRequest.CONTROL_AE_REGIONS, regions)
         } else set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         set(CaptureRequest.CONTROL_ZOOM_RATIO, if (camId == logicalId) zoom else (zoom / curNative).coerceIn(curZr.start, curZr.endInclusive))
+        driveExposure()?.let { x ->
+            // DRIVE: METER - the meter's shutter / ISO at the lens' fixed aperture, AE off (exact values, not the 1/3 marks)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            set(CaptureRequest.SENSOR_EXPOSURE_TIME, x.tNs); set(CaptureRequest.SENSOR_SENSITIVITY, x.iso)
+            set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(x.tNs, 16_666_666L))
+        }
+    }
+
+    /** The meter's exposure when it drives the camera (a manual-capable camera, a reading to drive with). */
+    private fun driveExposure(): LightMeter.Exposure? = if (meter.enabled && meter.drive && manualSensor) meter.state?.solved else null
+
+    /** The RAW reader of the running session (the tele's physical stream, or the open camera's own). */
+    private fun meterReader(): ImageReader? = if (!rawSession) null else if (rawPhys != null) physRawReader else rawReader
+
+    /** What the meter's frames come from: characteristics, physical id, calibration key, focal length and pixel pitch. */
+    private fun meterSource(rr: ImageReader): Meter.Source {
+        val c = rawChars()
+        val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 6f
+        val pw = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 8f
+        return Meter.Source(c, rawPhys, rawPhys ?: camId, f, pw / rr.width)
+    }
+
+    /** Every RAW image of the reader when no capture is running: meter frames to the meter, anything else closed. */
+    private fun installMeterListener(rr: ImageReader) {
+        rr.setOnImageAvailableListener({ rd ->
+            val img = try { rd.acquireNextImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+            if (meter.isMeterFrame(img.timestamp)) meter.onImage(img) else img.close()
+        }, camH)
+    }
+
+    /** Results of the repeating request: the viewfinder's bookkeeping, plus each meter frame's result and flicker. */
+    private val repeatCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, ts: Long, fn: Long) {
+            (r.tag as? Meter.Kind)?.let { meter.mark(ts, it) }
+        }
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            val kind = r.tag as? Meter.Kind
+            if (kind == null || kind == Meter.Kind.METER) activeCamCallback.onCaptureCompleted(s, r, res)    // bracket frames are not the viewfinder's
+            res.get(CaptureResult.STATISTICS_SCENE_FLICKER)?.let { meter.sceneFlicker = when (it) { CaptureResult.STATISTICS_SCENE_FLICKER_50HZ -> 50; CaptureResult.STATISTICS_SCENE_FLICKER_60HZ -> 60; else -> 0 } }
+            if (kind != null) res.get(CaptureResult.SENSOR_TIMESTAMP)?.let { meter.onResult(it, res) }
+            // the HAL took RAW in the repeating request but delivers no meter frames: fall back to the AE reading
+            if (meterStreaming && meter.frames == 0 && meterSince > 0 && System.currentTimeMillis() - meterSince > 3000) {
+                AppLog.log(this@CameraActivity, "Meter: no RAW meter frames in 3 s - the camera's AE reading only"); meterBroken = true; camH.post { repeat() }
+            }
+            else if (meter.enabled && !meterStreaming && aeTick++ % 6 == 0) {
+                // no RAW meter stream here (JPEG-only session, a lens without RAW): the camera's own AE reading
+                val c = chars
+                val n = res.get(CaptureResult.LENS_APERTURE) ?: c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
+                meter.source = null
+                meter.aeReading(res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L, res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0, n,
+                    res.get(CaptureResult.CONTROL_POST_RAW_SENSITIVITY_BOOST) ?: 100, activePhysical ?: camId, c)
+            }
+        }
+    }
+
+    /** A new reading (meter thread): redraw; re-issue the repeating request when the drive or a bracket frame needs it. */
+    private fun meterUpdated() {
+        meterView.refresh()
+        camH.post {
+            val key = burstKey()
+            if (key != meterBurstKey && !burstBusy && System.currentTimeMillis() - lastRepeatMs > 250) repeat()
+        }
+    }
+
+    /** What the repeating request depends on: drive exposure (to 1/6 stop) and the bracket direction. */
+    private fun burstKey(): String {
+        val x = driveExposure()
+        return "${meter.enabled}/${if (x != null) meter.bracket else 0}/" + (x?.let { "${Math.round(Math.log(it.tNs * it.iso.toDouble()) / Math.log(2.0) * 6)}/${it.iso}" } ?: "ae")
+    }
+
+    private val meterActions = object : MeterView.Actions {
+        override fun driveChanged() { camH.post { repeat() } }
+        override fun settingsChanged() { camH.post { repeat() }; meterView.refresh() }
+        override fun calibrate() { ui.post { calibrationDialog() } }
+        override fun saveSpot() {
+            val st = meter.state ?: return
+            val ev = st.spot?.ev?.takeIf { !it.isNaN() } ?: st.grid?.at(meter.spotU, meter.spotV) ?: return
+            meter.saved += Meter.Saved(meter.spotU, meter.spotV, ev)
+        }
+        override fun toView(u: Float, v: Float): FloatArray? {
+            // RAW sensor uv -> the viewfinder's centre crop -> the screen's orientation
+            val cr = meterCrop()
+            val sx = 0.5f + (u - 0.5f) * cr; val sy = 0.5f + (v - 0.5f) * cr
+            return when (sensorOrientation) { 90 -> floatArrayOf(1f - sy, sx); 270 -> floatArrayOf(sy, 1f - sx); 180 -> floatArrayOf(1f - sx, 1f - sy); else -> floatArrayOf(sx, sy) }
+        }
+        override fun lensLabel() = String.format(Locale.US, "%.1f×", zoom) + if (meter.calibrated()) "" else " · uncal."
+    }
+
+    /** How much the viewfinder is zoomed into the RAW frame's field (as takeRaw's crop). */
+    private fun meterCrop(): Float {
+        val native = if (rawPhys != null) physTeleNative else if (camId != logicalId) curNative else 1f
+        return (zoom / native).coerceAtLeast(1f)
+    }
+
+    /** Viewfinder uv -> RAW sensor uv (inverse of toView). */
+    private fun viewToSensor(nx: Float, ny: Float): FloatArray {
+        val (sx, sy) = when (sensorOrientation) { 90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny }
+        val cr = meterCrop()
+        return floatArrayOf(0.5f + (sx - 0.5f) / cr, 0.5f + (sy - 0.5f) / cr)
+    }
+
+    /**
+     * Calibration (design doc): an evenly lit 18% gray card filling the centre, the handheld meter's spot reading of it
+     * (EV100, K = 12.5). The camera shoots RAW frames from -3 to +2 EV around it at base ISO, then at ISO x2, x8 and the
+     * analog maximum; Y_target and the ISO corrections are stored for this lens.
+     */
+    private fun calibrationDialog() {
+        val rr = meterReader(); val src = rr?.let { meterSource(it) }
+        if (rr == null || src == null || !manualSensor) { toast("Calibration needs RAW and manual exposure on this lens (RAW or HDR mode)"); return }
+        val input = android.widget.EditText(this).apply { inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED; hint = "EV100, e.g. 9.7" }
+        android.app.AlertDialog.Builder(this).setTitle("Calibrate the meter · ${src.key}")
+            .setMessage("1. Light an 18% gray card evenly (overcast daylight or a high-CRI LED), no glare; phone on a tripod.\n" +
+                "2. Spot-meter the card with a handheld meter set to K = 12.5 and enter its reading as EV at ISO 100.\n" +
+                "3. Fill the middle of the frame with the card and press Start: ${meter.calPlan(0f, 1.8f, src.chars).size} RAW frames, about 10 s. Don't move.")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Reset") { _, _ -> meter.cal(src.key).let { it.yTarget = LightMeter.Y_TARGET_DEFAULT; it.isoCorrection.clear(); it.measured = false; it.spread = 0f }; meter.saveCal(); toast("Calibration reset to the default 0.127") }
+            .setPositiveButton("Start") { _, _ -> input.text.toString().replace(',', '.').toFloatOrNull()?.let { camH.post { runCalibration(it) } } ?: toast("Enter the handheld meter's EV100") }
+            .show()
+    }
+
+    private fun runCalibration(evRef: Float) {
+        val s = session ?: return; val d = device ?: return; val rr = meterReader() ?: return
+        val src = meterSource(rr); meter.source = src
+        val n = src.chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f
+        val plan = meter.calPlan(evRef, n, src.chars)
+        meter.calRun = Meter.CalRun(evRef, src.key, plan) { msg -> ui.post {
+            android.app.AlertDialog.Builder(this).setTitle("Meter calibration · ${src.key}").setMessage(msg).setPositiveButton("OK", null).show(); meterView.refresh() } }
+        toast("Calibrating: hold still")
+        AppLog.log(this, String.format(Locale.US, "meter calibration %s · handheld EV100 %.2f · %d frames", src.key, evRef, plan.size))
+        installMeterListener(rr)
+        try {
+            for ((t, iso) in plan) s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(rr.surface); common()
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                set(CaptureRequest.SENSOR_EXPOSURE_TIME, t); set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(t, 33_333_333L))
+                set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                setTag(Meter.Kind.CAL)
+            }.build(), repeatCallback, camH)
+        } catch (t: Throwable) { meter.calRun = null; toast("Calibration failed: ${t.message}") }
     }
 
     private fun previewRequest() = device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
@@ -666,7 +820,44 @@ class CameraActivity : Activity() {
     private fun repeat() {
         val s = session ?: return
         if (device == null || camSurface == null) return
-        try { s.setRepeatingRequest(previewRequest().build(), activeCamCallback, camH) } catch (t: Throwable) { toast("Preview: ${t.message}") }
+        lastRepeatMs = System.currentTimeMillis()
+        meterBurstKey = burstKey()
+        val rr = meterReader()
+        meterStreaming = meter.enabled && rr != null && !burstBusy && !meterBroken && !meter.paused
+        if (meterStreaming && rr != null) try {
+            // RAW meter frames on every third viewfinder frame (~10 Hz at 30 fps): tagged, so their timestamps route them
+            meter.source = meterSource(rr)
+            installMeterListener(rr)
+            if (meterSince == 0L) { meterSince = System.currentTimeMillis(); meter.frames = 0 }
+            val p = previewRequest().build()
+            val m = previewRequest().apply {
+                addTarget(rr.surface)
+                set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                setTag(Meter.Kind.METER)
+            }.build()
+            val x = driveExposure()
+            val list = if (meter.bracket != 0 && x != null) {
+                // the metered region clipped / sank into noise at the user's exposure: a meter-only frame 2 stops
+                // darker / brighter (not shown), the viewfinder stays at the user's exposure
+                val k = Math.pow(2.0, meter.bracket.toDouble())
+                val lim = meter.limits(rawChars())
+                var t = x.tNs * k; var iso = x.iso.toDouble()
+                if (t > 0.25e9) { iso = (iso * t / 0.25e9).coerceAtMost(lim.isoMax.toDouble()); t = 0.25e9 }
+                val b = device!!.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(rr.surface); common()
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, t.toLong().coerceIn(lim.tMinNs, lim.tMaxNs)); set(CaptureRequest.SENSOR_SENSITIVITY, iso.toInt().coerceIn(lim.isoMin, lim.isoMax))
+                    set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+                    setTag(Meter.Kind.BRACKET)
+                }.build()
+                listOf(p, m, b)
+            } else listOf(p, p, m)
+            s.setRepeatingBurst(list, repeatCallback, camH)
+            return
+        } catch (t: Throwable) {
+            AppLog.log(this, "Meter stream refused (${t.message}): the camera's AE reading only"); meterBroken = true; meterStreaming = false
+        }
+        try { s.setRepeatingRequest(previewRequest().build(), repeatCallback, camH) } catch (t: Throwable) { toast("Preview: ${t.message}") }
     }
 
     /** Tracks which physical lens the logical camera is actually using (reported per frame by the HAL). */
@@ -868,6 +1059,7 @@ class CameraActivity : Activity() {
     private fun focusAt(nx: Float, ny: Float) {
         focusNorm = floatArrayOf(nx, ny); pushLive()
         reticle.show(nx, ny)
+        viewToSensor(nx, ny).let { meter.spotU = it[0].coerceIn(0f, 1f); meter.spotV = it[1].coerceIn(0f, 1f) }
         val act = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
         val (sx, sy) = when (sensorOrientation) { 90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny }
         val half = 0.07f
@@ -888,6 +1080,7 @@ class CameraActivity : Activity() {
 
     private fun resetFocus() {
         afRegions = null; focusNorm = floatArrayOf(0.5f, 0.5f); reticle.hide(); pushLive()
+        meter.spotU = 0.5f; meter.spotV = 0.5f
         camH.post {
             try { session?.capture(previewRequest().apply { set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL) }.build(), null, camH) } catch (_: Throwable) {}
             repeat()
@@ -1150,6 +1343,11 @@ class CameraActivity : Activity() {
         /** The RAW frame's own metadata: for the physical stream, that sub-camera's part of the result. */
         fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
+        // the meter's reading for this shot (DNG tags, RAW develop exposure); its RAW frames stop while the capture runs
+        val shotMeter = if (meter.enabled) meter.shot() else null
+        val meterDrives = driveExposure() != null
+        meter.paused = true
+        if (meterStreaming) try { meterStreaming = false; s.setRepeatingRequest(previewRequest().build(), repeatCallback, camH) } catch (_: Throwable) {}
         val eq = baseEq * zoom; val focus = focusNorm.copyOf(); val z = zoom
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
         // RAW is the active sensor's full field; the picture is its centre 1/crop (the JPEG gets that from the ISP)
@@ -1190,6 +1388,9 @@ class CameraActivity : Activity() {
         fun stopReaders() {
             camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null
             try { while (true) (rr.acquireNextImage() ?: break).close() } catch (_: Throwable) {}     // nothing stale for the next shot
+            // meter frames again (a RAW reader in the repeating request must always be drained)
+            meter.paused = false
+            camH.post { if (device != null && session != null) { meterReader()?.let { installMeterListener(it) }; repeat() } }
         }
         fun openJpeg() {
             if (!done.compareAndSet(false, true)) return
@@ -1213,9 +1414,32 @@ class CameraActivity : Activity() {
                 val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
                 ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
             }
+            /**
+             * EV this frame's data is exposed at: its own result's N, t, S; a fast HDR merge is scaled to whichever frame it
+             * picked as reference, so it is measured against frame 0 (auto-exposed, known EV) by the ratio of their levels.
+             */
+            fun captureEv(): Float {
+                val r = rres ?: return Float.NaN
+                val base = Meter.evOf(meta(r), rch)
+                val m0 = hbMeta
+                if (m0 == null || inp === m0) return base
+                return try {
+                    RawDevelop().use { d ->
+                        val a = d.stats(inp, crop); val b = d.stats(m0, crop)
+                        val ra = ArrayList<Float>(); val rb = ArrayList<Float>()
+                        for (i in 0 until minOf(a.size, b.size) / 3) {
+                            val g = b[i * 3 + 1]
+                            if (g > 0.003f && maxOf(b[i * 3], g, b[i * 3 + 2]) < 0.9f) { ra += a[i * 3 + 1]; rb += g }
+                        }
+                        if (ra.size < 50) Float.NaN else base - kotlin.math.log2(ra.sorted()[ra.size / 2] / rb.sorted()[rb.size / 2])
+                    }
+                } catch (_: Throwable) { Float.NaN }
+            }
             Thread {
                 try {
                     val t0 = System.currentTimeMillis()
+                    val evCap = captureEv()
+                    if (meter.saveDng && rres != null) try { AppLog.log(this, "RAW saved " + saveMeteredDng(inp, meta(rres), rch, shotMeter, evCap)) } catch (t: Throwable) { AppLog.log(this, "DNG save failed: ${t.message}") }
                     // the phone's JPEG of this frame, small: its median brightness sets the exposure, its colours the colour match
                     val jb0 = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 8 })
                     val jw = jb0.width; val jh = jb0.height
@@ -1232,7 +1456,12 @@ class CameraActivity : Activity() {
                         matchInv = RawDevelop.inverse3(cm.m)
                         val inpC = dev.withMatrix(inp, cm.m)
                         val st = dev.stats(inpC, crop)
-                        val ev = dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
+                        // RAW EV: METER - the gain that puts the metered grey (EV_render) at 0.18 scene-linear (design doc
+                        // "Using the meter in RAW processing"); else match the phone JPEG's median as before
+                        val meterEv = shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { kotlin.math.log2(LightMeter.renderGain(it.evRender, evCap, it.yTarget)) }
+                        if (meterEv != null) AppLog.log(this, String.format(Locale.US, "RAW exposure from the meter: %s EV_render %.2f · EV_capture %.2f · Y_target %.4f%s -> %+.2f EV",
+                            shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
+                        val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
                         dev.develop(inpC, ev, white = dev.whitePoint(st, ev), crop = crop)
                     }
                     var bmp = Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)
@@ -1261,7 +1490,8 @@ class CameraActivity : Activity() {
                         m
                     } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}"); null }
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
-                    val hl = if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else ""
+                    val hl = (if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else "") +
+                        (shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { String.format(Locale.US, " · metered %s EV %.1f", it.mode.label, it.evRender) } ?: "")
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
                         String.format(Locale.US, "%s %dx%d · %+.1f EV%s · %d ms", tag, out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
@@ -1385,7 +1615,8 @@ class CameraActivity : Activity() {
             }
             best = inp; bestClip = c[0]; bestUnder = under; bestRes = res
             val manual = manualSensor && expR > 0 && isoR > 0
-            if (!manual || shot >= 3 || under > 7.9f || c[0] < RAW_CLIP_OK) { settle(inp, under, res); return }
+            // the meter chose this exposure (ETTR protects highlights by itself): no automatic darker re-shoot
+            if (!manual || meterDrives || shot >= 3 || under > 7.9f || c[0] < RAW_CLIP_OK) { settle(inp, under, res); return }
             // far over (large areas, or two colours gone): 2 EV at once, else 1 EV; at most 3 EV in total
             val f = minOf(8f / under, if (c[0] > 0.02f || c[1] > RAW_CLIP_OK) 4f else 2f)
             val iso = Math.round(isoR / f).coerceIn(minOf(isoMin, isoR), isoR)
@@ -1420,6 +1651,8 @@ class CameraActivity : Activity() {
         rr.setOnImageAvailableListener({ rd ->
             val img = try { rd.acquireNextImage() } catch (_: Throwable) { null }
             if (img == null) return@setOnImageAvailableListener
+            // a meter frame still in flight from the repeating request: never the capture's (matched by timestamp)
+            if (meter.isMeterFrame(img.timestamp)) { meter.onImage(img); return@setOnImageAvailableListener }
             val fb = hb
             if (fb != null) {
                 val idx = imgIdx++
@@ -1491,6 +1724,43 @@ class CameraActivity : Activity() {
     }
 
     /** The RAW_SENSOR image's samples, row by row. */
+    /**
+     * The RAW frame as a DNG in Pictures/CamRaw (DngCreator: the camera's own matrices, WB and shading map) carrying the
+     * metering (design doc "What to store with each DNG"): a JSON block in ImageDescription, and - patched in, as
+     * DngCreator has no setter for them - BaselineExposure = EV_capture - EV_render (Lightroom / ACR shift their zero
+     * point by it), EXIF ExposureBiasValue, MeteringMode and BrightnessValue (APEX, EV100 - 5).
+     */
+    private fun saveMeteredDng(inp: RawDevelop.Input, res: CaptureResult, ch: CameraCharacteristics, shot: Meter.Shot?, evCap: Float): String {
+        val name = "CamRaw_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date()) + ".dng"
+        val buf = java.nio.ByteBuffer.allocateDirect(inp.w * inp.h * 2).order(java.nio.ByteOrder.nativeOrder())
+        if (inp.dngDiv > 1) { val sb = buf.asShortBuffer(); val d = inp.dngDiv; for (v in inp.data) sb.put((((v.toInt() and 0xFFFF) + d / 2) / d).toShort()) }
+        else buf.asShortBuffer().put(inp.data)
+        buf.rewind()
+        val bos = java.io.ByteArrayOutputStream(inp.w * inp.h * 2 + 65536)
+        android.hardware.camera2.DngCreator(ch, res).use { dng ->
+            dng.setOrientation(when (sensorOrientation) { 90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90; 180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
+                270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270; else -> android.media.ExifInterface.ORIENTATION_NORMAL })
+            if (shot != null) dng.setDescription(meter.describe(shot, evCap))
+            dng.writeByteBuffer(bos, android.util.Size(inp.w, inp.h), buf, 0)
+        }
+        var bytes = bos.toByteArray()
+        var tags = ""
+        if (shot != null && !evCap.isNaN()) try {
+            val order = if (bytes[0] == 'I'.code.toByte()) java.nio.ByteOrder.LITTLE_ENDIAN else java.nio.ByteOrder.BIG_ENDIAN
+            val (i0, ex) = DngMeta.meteringTags(order, evCap - shot.evRender, shot.comp, shot.mode.exif, shot.evMetered)
+            bytes = DngMeta.addTags(bytes, i0, ex)
+            tags = String.format(Locale.US, " · BaselineExposure %+.2f, %s, bias %+.1f", evCap - shot.evRender, shot.mode.label, shot.comp)
+        } catch (t: Throwable) { tags = " · metering tags failed: ${t.message}" }
+        val values = android.content.ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
+        }
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
+        contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }
+        return "Pictures/CamRaw/$name$tags"
+    }
+
     private fun rawData(img: Image): ShortArray {
         val w = img.width; val h = img.height; val pl = img.planes[0]
         val buf = pl.buffer.order(java.nio.ByteOrder.nativeOrder()); val rs = pl.rowStride
@@ -1671,6 +1941,7 @@ class CameraActivity : Activity() {
 
     private fun closeCamera() {
         try { session?.close() } catch (_: Throwable) {}
+        meter.reset(); meterStreaming = false; meterSince = 0L
         session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null; physRawReader?.close(); physRawReader = null
         liveSurface?.release(); liveSurface = null
     }
