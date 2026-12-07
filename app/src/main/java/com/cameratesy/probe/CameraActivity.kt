@@ -165,6 +165,12 @@ class CameraActivity : Activity() {
     private var lastRepeatMs = 0L
     private var meterSince = 0L                           // when the meter stream started (watchdog)
     private var aeTick = 0
+    // the meter's controls on the camera screen's own: EV pill, a row of pills, and - with the meter open - the arc dial
+    private lateinit var evPill: TextView
+    private lateinit var meterRow: android.widget.HorizontalScrollView
+    private val meterChips = LinkedHashMap<String, TextView>()
+    private var meterMode = false                          // the dial and its corner buttons belong to the meter
+    private var meterParam = 0
     private lateinit var hdrBtn: TextView
     @Volatile private var zoom = 1f
     private var zoomRange = 0.6f..10f
@@ -296,6 +302,29 @@ class CameraActivity : Activity() {
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         meterView = MeterView(this, meter, meterActions)
         box.addView(meterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        // EV readout: tap opens the meter (dial + pills), long press locks the reading
+        evPill = pill("EV", 12.5f) { toggleMeter() }.apply {
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setOnLongClickListener { meterLock(); true }
+        }
+        box.addView(evPill, FrameLayout.LayoutParams(WRAP_CONTENT, (32 * dp).toInt(), Gravity.TOP or Gravity.START).apply { setMargins((10 * dp).toInt(), (8 * dp).toInt(), 0, 0) })
+        val chips = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((7 * dp).toInt(), 0, (7 * dp).toInt(), 0) }
+        fun chip(key: String, label: String, onClick: () -> Unit) {
+            val b = pill(label, 11f) { onClick(); styleMeter(); meterView.refresh() }.apply { letterSpacing = 0.06f }
+            meterChips[key] = b
+            chips.addView(b, LinearLayout.LayoutParams(WRAP_CONTENT, (30 * dp).toInt()).apply { setMargins((3 * dp).toInt(), 0, (3 * dp).toInt(), 0) })
+        }
+        chip("lock", "AE-L") { meterLock() }
+        chip("fc", "FALSE COLOR") { meter.falseColor = !meter.falseColor }
+        chip("zebra", "ZEBRA") { meter.zebra = !meter.zebra }
+        chip("spot", "+ SPOT") {
+            meter.state?.let { st -> (st.spot?.ev?.takeIf { !it.isNaN() } ?: st.grid?.at(meter.spotU, meter.spotV))?.let { meter.saved += Meter.Saved(meter.spotU, meter.spotV, it) } }
+        }
+        chip("clear", "CLEAR") { meter.saved.clear() }
+        chip("dng", "DNG") { meter.saveDng = !meter.saveDng }
+        chip("setup", "SETUP") { meterSetup() }
+        meterRow = android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER; addView(chips); visibility = View.GONE }
+        box.addView(meterRow, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (10 * dp).toInt() })
         root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { startLive(st, ww, hh) }
@@ -330,8 +359,14 @@ class CameraActivity : Activity() {
         dialBox = FrameLayout(this)
         dial = ArcDial(this)
         dialBox.addView(dial, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        paramBtn = circleBtn("ƒ") { dialParam = (dialParam + 1) % dialNames.size; bindDial() }
-        liveBtn = circleBtn("LIVE") { liveOn = !liveOn; pushLive(); styleLive() }
+        paramBtn = circleBtn("ƒ") {
+            if (meterMode) { meterParam = (meterParam + 1) % meterDials().size; bindMeterDial() }
+            else { dialParam = (dialParam + 1) % dialNames.size; bindDial() }
+        }
+        liveBtn = circleBtn("LIVE") {
+            if (meterMode) { meter.drive = !meter.drive; camH.post { repeat() }; styleLive(); styleMeter() }
+            else { liveOn = !liveOn; pushLive(); styleLive() }
+        }
         dialBox.addView(paramBtn, FrameLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt(), Gravity.TOP or Gravity.START).apply { setMargins((14 * dp).toInt(), (2 * dp).toInt(), 0, 0) })
         dialBox.addView(liveBtn, FrameLayout.LayoutParams((40 * dp).toInt(), (40 * dp).toInt(), Gravity.TOP or Gravity.END).apply { setMargins(0, (2 * dp).toInt(), (14 * dp).toInt(), 0) })
         lensStripBox = FrameLayout(this).apply { visibility = View.GONE }
@@ -388,7 +423,7 @@ class CameraActivity : Activity() {
         shakeGlow = ShakeGlow(this)
         root.addView(shakeGlow, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
-        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr()
+        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr(); styleMeter()
         refreshBackdrop()
     }
 
@@ -396,8 +431,10 @@ class CameraActivity : Activity() {
 
     /** Bind the arc dial to the selected setting. */
     private fun bindDial() {
+        if (meterMode) { bindMeterDial(); return }
         val l = lens ?: return
-        paramBtn.text = dialShort[dialParam]
+        dial.onRelease = null
+        paramBtn.text = dialShort[dialParam]; paramBtn.textSize = 11f
         dial.title = dialNames[dialParam]
         when (dialParam) {
             0 -> { val st = LensMath.apertures(l.maxF); dial.valueText = { "f/" + fmtF(it) }; dial.setSteps(st, params.fNumber, st.map { fmtF(it) })
@@ -423,8 +460,102 @@ class CameraActivity : Activity() {
     }
 
     private fun styleLive() {
-        (liveBtn.background as GradientDrawable).setColor(if (liveOn) accent else Color.argb(120, 0, 0, 0))
+        // with the meter open this corner is the exposure drive: AUTO (the camera's AE) or METER (the meter's shutter / ISO)
+        val on = if (meterMode) meter.drive else liveOn
+        liveBtn.text = if (!meterMode) "LIVE" else if (meter.drive) "METER" else "AUTO"
+        liveBtn.textSize = if (meterMode) 8.5f else 11f
+        (liveBtn.background as GradientDrawable).setColor(if (on) accent else Color.argb(120, 0, 0, 0))
     }
+
+    // ------------------------------------------------------------------ light meter controls
+
+    private class MeterDial(val title: String, val short: String, val bind: () -> Unit)
+
+    /** The meter's settings on the arc dial (the corner button steps through them), as the lens settings are. */
+    private fun meterDials(): List<MeterDial> {
+        fun steps(title: String, short: String, st: List<Float>, cur: Float, labels: List<String>, text: (Float) -> String, set: (Float) -> Unit) =
+            MeterDial(title, short) { dial.valueText = text; dial.setSteps(st, cur, labels); dial.onChange = { set(it); styleMeter(); meterView.refresh() } }
+        val modes = LightMeter.Mode.entries
+        val thirds = (-9..9).map { it / 3f }
+        val trim = (-10..10).map { it / 10f }
+        val cal = meter.cal(meter.state?.camKey ?: (rawPhys ?: camId))
+        val list = mutableListOf(
+            steps("METERING", "MODE", modes.indices.map { it.toFloat() }, meter.mode.ordinal.toFloat(), modes.map { it.label },
+                { listOf("Average", "Centre-weighted", "Spot", "Matrix", "Highlights · ETTR")[it.toInt()] }) { meter.mode = modes[it.toInt()] },
+            steps("COMPENSATION", "±EV", thirds, meter.comp, thirds.map { if (it % 1f == 0f) String.format(Locale.US, "%+d", it.toInt()).replace("+0", "0") else "" },
+                { String.format(Locale.US, "%+.1f EV", it) }) { meter.comp = it },
+            steps("SPOT SIZE", "SPOT", listOf(0.5f, 1f, 2f, 5f), meter.spotDeg, listOf("½°", "1°", "2°", "5°"), { String.format(Locale.US, "%.1f°", it) }) { meter.spotDeg = it },
+            steps("METER TRIM", "TRIM", trim, cal.userTrim, trim.map { if (Math.round(it * 10) % 5 == 0) String.format(Locale.US, "%+.1f", it).replace("+0.0", "0") else "" },
+                { String.format(Locale.US, "%+.1f EV", it) }) { cal.userTrim = it },
+        )
+        if (meter.external) {
+            val isos = listOf(25f, 50f, 64f, 100f, 125f, 160f, 200f, 400f, 800f, 1600f, 3200f)
+            val nds = listOf(0f, 1f, 2f, 3f, 4f, 6f, 10f)
+            val ps = listOf(1f, 1.1f, 1.2f, 1.26f, 1.31f, 1.4f, 1.5f)
+            list += steps("FILM ISO", "ISO", isos, meter.extIso.toFloat(), isos.map { it.toInt().toString() }, { "ISO ${it.toInt()}" }) { meter.extIso = it.toInt() }
+            list += steps("ND FILTER", "ND", nds, meter.extNd, nds.map { it.toInt().toString() }, { if (it == 0f) "none" else "${it.toInt()} stops" }) { meter.extNd = it }
+            list += steps("RECIPROCITY", "Tᵖ", ps, meter.reciprocityP, ps.map { String.format(Locale.US, "%.2f", it) }, { if (it == 1f) "none" else String.format(Locale.US, "Tm^%.2f past 1 s", it) }) { meter.reciprocityP = it }
+        }
+        return list
+    }
+
+    private fun bindMeterDial() {
+        val all = meterDials(); meterParam = meterParam.coerceIn(0, all.size - 1)
+        val d = all[meterParam]
+        paramBtn.text = d.short; paramBtn.textSize = if (d.short.length > 3) 8.5f else 10f
+        dial.title = d.title
+        dial.onRelease = { if (d.short == "TRIM") meter.saveCal() }
+        d.bind(); dial.invalidate()
+    }
+
+    /** Open / close the meter: its settings take over the dial and the corner buttons, its pills show on the viewfinder. */
+    private fun toggleMeter(open: Boolean = !meterMode) {
+        if (open && !meter.enabled) { meter.enabled = true; camH.post { repeat() } }
+        meterMode = open; meterView.open = open
+        meterRow.visibility = if (open) View.VISIBLE else View.GONE
+        if (open && lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE }
+        bindDial(); styleLive(); styleMeter(); meterView.refresh()
+    }
+
+    private fun meterLock() {
+        val st = meter.state
+        meter.locked = !meter.locked && st != null && !st.evMetered.isNaN()
+        meter.lockedEv = if (meter.locked) st!!.evMetered else Float.NaN
+        evPill.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        styleMeter(); meterView.refresh()
+    }
+
+    /** The EV pill and the pills' states (UI thread). */
+    private fun styleMeter() {
+        val st = meter.state
+        val ev = when { !meter.enabled -> "EV off"; st == null || st.evMetered.isNaN() -> "EV  –"; else -> "EV " + LightMeter.fmtEv(st.evMetered) }
+        val txt = ev + (if (meter.locked) "  AE-L" else "") + (if (driveExposure() != null) "  M" else "")
+        if (evPill.text.toString() != txt) evPill.text = txt
+        fun fill(v: TextView, on: Boolean) = (v.background as GradientDrawable).setColor(if (on) accent else Color.argb(110, 0, 0, 0))
+        fill(evPill, meterMode)
+        meterChips["lock"]?.let { fill(it, meter.locked) }
+        meterChips["fc"]?.let { fill(it, meter.falseColor) }
+        meterChips["zebra"]?.let { fill(it, meter.zebra) }
+        meterChips["dng"]?.let { fill(it, meter.saveDng) }
+        meterChips["clear"]?.visibility = if (meter.saved.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun meterSetup() {
+        val key = meter.state?.camKey ?: (rawPhys ?: camId)
+        val calState = when (meter.cal(key).source) { "reference" -> "calibrated"; "self" -> "self-calibrated"; "estimate" -> "estimated for this phone"; else -> "not calibrated" }
+        android.app.AlertDialog.Builder(this).setTitle("Light meter · this lens $calState")
+            .setMultiChoiceItems(arrayOf("Develop RAW at the meter's exposure", "External camera / film mode"), booleanArrayOf(meter.rawFromMeter, meter.external)) { _, i, c ->
+                if (i == 0) meter.rawFromMeter = c else { meter.external = c; meterParam = 0; if (meterMode) bindMeterDial() }
+                meterView.refresh()
+            }
+            .setPositiveButton("Done", null)
+            .setNeutralButton("Calibrate…") { _, _ -> calibrationDialog() }
+            .setNegativeButton("Meter off") { _, _ -> meter.enabled = false; meter.locked = false; meter.drive = false; toggleMeter(false); camH.post { repeat() } }
+            .show()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() { if (meterMode) toggleMeter(false) else @Suppress("DEPRECATION") super.onBackPressed() }
 
     private fun styleView() { viewBtn.text = listOf("PHOTO", "DEPTH", "MIX")[params.view]; viewBtn.textSize = 8.5f }
 
@@ -441,6 +572,7 @@ class CameraActivity : Activity() {
 
     /** Lens button: swaps the arc dial for a centred lens wheel (tap the button again to return). */
     private fun toggleLensStrip() {
+        if (meterMode) toggleMeter(false)
         if (lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE; return }
         if (carousel.items.isEmpty()) {
             carousel.setItems(lenses.map { l ->
@@ -725,6 +857,7 @@ class CameraActivity : Activity() {
     /** A new reading (meter thread): redraw; re-issue the repeating request when the drive or a bracket frame needs it. */
     private fun meterUpdated() {
         meterView.refresh()
+        ui.post { styleMeter() }
         camH.post {
             val key = burstKey()
             if (key != meterBurstKey && !burstBusy && System.currentTimeMillis() - lastRepeatMs > 250) repeat()
@@ -737,15 +870,7 @@ class CameraActivity : Activity() {
         return "${meter.enabled}/${if (x != null) meter.bracket else 0}/" + (x?.let { "${Math.round(Math.log(it.tNs * it.iso.toDouble()) / Math.log(2.0) * 6)}/${it.iso}" } ?: "ae")
     }
 
-    private val meterActions = object : MeterView.Actions {
-        override fun driveChanged() { camH.post { repeat() } }
-        override fun settingsChanged() { camH.post { repeat() }; meterView.refresh() }
-        override fun calibrate() { ui.post { calibrationDialog() } }
-        override fun saveSpot() {
-            val st = meter.state ?: return
-            val ev = st.spot?.ev?.takeIf { !it.isNaN() } ?: st.grid?.at(meter.spotU, meter.spotV) ?: return
-            meter.saved += Meter.Saved(meter.spotU, meter.spotV, ev)
-        }
+    private val meterActions = object : MeterView.Host {
         override fun toView(u: Float, v: Float): FloatArray? {
             // RAW sensor uv -> the viewfinder's centre crop -> the screen's orientation
             val cr = meterCrop()
