@@ -81,8 +81,9 @@ object LightMeter {
     /**
      * One RAW frame as the meter needs it. [px] returns the raw sample at (x, y) - the meter reads a sparse stride
      * through the frame, so a direct read beats copying whole rows. [black] per CFA position
-     * (row * 2 + col), from SENSOR_DYNAMIC_BLACK_LEVEL; [shading] mapW x mapH x 4 gains (R, G even, G odd, B), applied
-     * only when the HAL has not already ([shadingApplied]); [wb] white-balance gains R, G, B (1 / neutral point);
+     * (row * 2 + col), from SENSOR_DYNAMIC_BLACK_LEVEL; [shading] mapW x mapH x 4 gains (R, G even, G odd, B), always
+     * applied: with SENSOR_INFO_LENS_SHADING_APPLIED false it is the full correction, with it true the correction that
+     * remains (AOSP) - [shadingApplied] is kept for the log; [wb] white-balance gains R, G, B (1 / neutral point);
      * [yW] the Y row of the forward matrix (white-balanced camera RGB -> XYZ); [noise] the noise profile's offset
      * term O (read-noise variance, normalised) or 0.
      */
@@ -113,7 +114,6 @@ object LightMeter {
     /** Bilinear shading gain of colour [c] at sensor position (u, v). */
     private fun shade(f: Frame, c: Int, u: Float, v: Float): Float {
         val s = f.shading ?: return 1f
-        if (f.shadingApplied) return 1f
         val x = (u * (f.mapW - 1)).coerceIn(0f, f.mapW - 1f); val y = (v * (f.mapH - 1)).coerceIn(0f, f.mapH - 1f)
         val x0 = min(x.toInt(), f.mapW - 2); val y0 = min(y.toInt(), f.mapH - 2); val fx = x - x0; val fy = y - y0
         fun g(i: Int, j: Int) = s[(j * f.mapW + i) * 4 + c]

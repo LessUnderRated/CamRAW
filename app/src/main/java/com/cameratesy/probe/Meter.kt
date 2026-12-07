@@ -33,7 +33,9 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     var zebra = prefs.getBoolean("zebra", true); set(v) { field = v; save() }
     var saveDng = prefs.getBoolean("dng", false); set(v) { field = v; save() }
     /** RAW develop exposure from the meter (EV_render -> 0.18) instead of matching the phone's JPEG. */
-    var rawFromMeter = prefs.getBoolean("rawMeter", true); set(v) { field = v; save() }
+    // off by default: until a lens is calibrated the meter's develop exposure is only as good as the 0.127 default, and
+    // it differs from the phone's own (v0.63 made it the default: RAW shots came out ~1 EV brighter than the viewfinder)
+    var rawFromMeter = prefs.getBoolean("rawMeter2", false); set(v) { field = v; save() }
     var spotDeg = prefs.getFloat("spotDeg", 1f); set(v) { field = v.coerceIn(0.5f, 10f); save() }
     var flicker = prefs.getInt("flicker", -1); set(v) { field = v; save() }        // -1 auto (camera's detection), 0 off, 50, 60
     var external = prefs.getBoolean("ext", false); set(v) { field = v; save() }
@@ -41,7 +43,7 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     var extNd = prefs.getFloat("extNd", 0f); set(v) { field = v; save() }
     var reciprocityP = prefs.getFloat("recipP", 1.31f); set(v) { field = v; save() }  // Ilford HP5 Plus
     private fun save() = prefs.edit().putBoolean("enabled", enabled).putInt("mode", mode.ordinal).putFloat("comp", comp).putBoolean("drive", drive)
-        .putBoolean("fc", falseColor).putBoolean("zebra", zebra).putBoolean("dng", saveDng).putBoolean("rawMeter", rawFromMeter).putFloat("spotDeg", spotDeg)
+        .putBoolean("fc", falseColor).putBoolean("zebra", zebra).putBoolean("dng", saveDng).putBoolean("rawMeter2", rawFromMeter).putFloat("spotDeg", spotDeg)
         .putInt("flicker", flicker).putBoolean("ext", external).putInt("extIso", extIso).putFloat("extNd", extNd).putFloat("recipP", reciprocityP).apply()
 
     // ---- calibration per RAW source ("camera id" or physical id), versioned JSON in the app's files
@@ -73,7 +75,7 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     var onUpdate: (() -> Unit)? = null
 
     // ---- frame routing
-    private val kinds = ConcurrentHashMap<Long, Kind>()
+    private val kinds = ConcurrentHashMap<Long, Tag>()
     private val results = ConcurrentHashMap<Long, CaptureResult>()
     private val images = ConcurrentHashMap<Long, Image>()
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "meter").apply { priority = Thread.NORM_PRIORITY - 1 } }
@@ -83,16 +85,19 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     @Volatile var paused = false                       // a capture is running: meter frames are dropped at once
 
     /** Source of the frames: characteristics, physical id (the sub-result to read), calibration key, focal / pitch. */
-    class Source(val chars: CameraCharacteristics, val phys: String?, val key: String, val focalMm: Float, val pitchMm: Float)
+    class Source(val chars: CameraCharacteristics, val phys: String?, val key: String, val focalMm: Float, val pitchMm: Float, val w: Int)
+    /** A meter request's tag: what it is and which lens / stream it was issued for (frames still in flight after a lens
+     *  switch arrive after the new lens' source is set - metering them as the new lens read the main sensor as the tele). */
+    class Tag(val kind: Kind, val src: Source?)
     @Volatile var source: Source? = null
 
-    fun mark(ts: Long, k: Kind) { kinds[ts] = k; if (kinds.size > 64) kinds.keys.sorted().take(kinds.size - 64).forEach { kinds.remove(it) } }
+    fun mark(ts: Long, k: Tag) { kinds[ts] = k; if (kinds.size > 64) kinds.keys.sorted().take(kinds.size - 64).forEach { kinds.remove(it) } }
     fun isMeterFrame(ts: Long) = kinds.containsKey(ts)
 
     /** A RAW image of a meter / calibration request (camera thread): joined to its result, metered on the worker. */
     fun onImage(img: Image) {
         val ts = img.timestamp
-        if (paused && kinds[ts] != Kind.CAL) { kinds.remove(ts); img.close(); return }
+        if (paused && kinds[ts]?.kind != Kind.CAL) { kinds.remove(ts); img.close(); return }
         val res = results.remove(ts)
         if (res != null) submit(img, res) else { images.put(ts, img)?.close(); trim() }
     }
@@ -106,9 +111,11 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         if (results.size > 8) results.keys.sorted().dropLast(8).forEach { results.remove(it) }
     }
     private fun submit(img: Image, res: CaptureResult) {
-        val kind = kinds.remove(img.timestamp) ?: Kind.METER
-        val src = source
+        val tag = kinds.remove(img.timestamp)
+        val kind = tag?.kind ?: Kind.METER
+        val src = tag?.src ?: source
         if (src == null || (kind != Kind.CAL && busy)) { img.close(); return }      // still working on the previous one: skip
+        if (img.width != src.w) { img.close(); return }                            // not this lens' stream
         busy = true
         worker.execute {
             try { process(img, res, src, kind) } catch (t: Throwable) { log("meter frame failed: ${t.message}") }
@@ -223,9 +230,16 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         if (dumped.add("${src.key}@$step")) {
             val np = res.get(CaptureResult.SENSOR_NOISE_PROFILE)?.joinToString(" ") { String.format(Locale.US, "(%.3e, %.3e)", it.first, it.second) } ?: "none"
             val sm = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+            // the map's green gain at the centre and the four corners: ~1 everywhere = only a residual correction (RAW
+            // already flattened), 2-4 at the corners = the full vignetting correction
+            val smInfo = sm?.let { m ->
+                val cx = m.columnCount / 2; val cy = m.rowCount / 2; val r = m.columnCount - 1; val b = m.rowCount - 1
+                String.format(Locale.US, "%dx%d centre %.2f corners %.2f/%.2f/%.2f/%.2f", m.columnCount, m.rowCount, m.getGainFactor(1, cx, cy),
+                    m.getGainFactor(1, 0, 0), m.getGainFactor(1, r, 0), m.getGainFactor(1, 0, b), m.getGainFactor(1, r, b))
+            } ?: "none"
             log(String.format(Locale.US, "meter frame %s · ISO %d · %.3f ms · f/%.2f · EV %.2f · black %s · white %.0f · noise profile %s · shading map %s · neutral %s · WB %s · yW %s",
                 src.key, f.iso, f.expNs / 1e6, f.fNumber, f.evFrame, f.black.joinToString("/") { "%.1f".format(Locale.US, it) }, f.white, np,
-                sm?.let { "${it.columnCount}x${it.rowCount}" } ?: "none", res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.joinToString(),
+                smInfo, res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.joinToString(),
                 f.wb.joinToString("/") { "%.3f".format(Locale.US, it) }, f.yW.joinToString("/") { "%.4f".format(Locale.US, it) }))
         }
     }

@@ -686,7 +686,7 @@ class CameraActivity : Activity() {
         val c = rawChars()
         val f = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 6f
         val pw = c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)?.width ?: 8f
-        return Meter.Source(c, rawPhys, rawPhys ?: camId, f, pw / rr.width)
+        return Meter.Source(c, rawPhys, rawPhys ?: camId, f, pw / rr.width, rr.width)
     }
 
     /** Every RAW image of the reader when no capture is running: meter frames to the meter, anything else closed. */
@@ -700,10 +700,10 @@ class CameraActivity : Activity() {
     /** Results of the repeating request: the viewfinder's bookkeeping, plus each meter frame's result and flicker. */
     private val repeatCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureStarted(s: CameraCaptureSession, r: CaptureRequest, ts: Long, fn: Long) {
-            (r.tag as? Meter.Kind)?.let { meter.mark(ts, it) }
+            (r.tag as? Meter.Tag)?.let { meter.mark(ts, it) }
         }
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
-            val kind = r.tag as? Meter.Kind
+            val kind = (r.tag as? Meter.Tag)?.kind
             if (kind == null || kind == Meter.Kind.METER) activeCamCallback.onCaptureCompleted(s, r, res)    // bracket frames are not the viewfinder's
             res.get(CaptureResult.STATISTICS_SCENE_FLICKER)?.let { meter.sceneFlicker = when (it) { CaptureResult.STATISTICS_SCENE_FLICKER_50HZ -> 50; CaptureResult.STATISTICS_SCENE_FLICKER_60HZ -> 60; else -> 0 } }
             if (kind != null) res.get(CaptureResult.SENSOR_TIMESTAMP)?.let { meter.onResult(it, res) }
@@ -776,10 +776,14 @@ class CameraActivity : Activity() {
     private fun calibrationDialog() {
         val rr = meterReader(); val src = rr?.let { meterSource(it) }
         if (rr == null || src == null || !manualSensor) { toast("Calibration needs RAW and manual exposure on this lens (RAW or HDR mode)"); return }
-        val input = android.widget.EditText(this).apply { inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED; hint = "EV100, e.g. 9.7" }
+        // pre-filled with the meter's own spot reading: without a handheld meter, Start measures linearity, ISO steps and
+        // lens agreement around the current level (the absolute level then comes from a sun calibration)
+        val spotEv = meter.state?.let { st -> st.spot?.ev?.takeIf { !it.isNaN() } ?: st.evMetered }?.takeIf { !it.isNaN() }
+        val input = android.widget.EditText(this).apply { inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL or android.text.InputType.TYPE_NUMBER_FLAG_SIGNED; hint = "EV100, e.g. 9.7"
+            spotEv?.let { setText(String.format(Locale.US, "%.2f", it)) } }
         android.app.AlertDialog.Builder(this).setTitle("Calibrate the meter · ${src.key}")
             .setMessage("1. Light an 18% gray card evenly (overcast daylight or a high-CRI LED), no glare; phone on a tripod.\n" +
-                "2. Spot-meter the card with a handheld meter set to K = 12.5 and enter its reading as EV at ISO 100.\n" +
+                "2. Spot-meter the card with a handheld meter set to K = 12.5 and enter its reading as EV at ISO 100 - or, without one, keep the meter's own spot reading filled in below (relative calibration: linearity, ISO steps, lens agreement).\n" +
                 "3. Fill the middle of the frame with the card and press Start: ${meter.calPlan(0f, 1.8f, src.chars).size} RAW frames, about 10 s. Don't move.")
             .setView(input)
             .setNegativeButton("Cancel", null)
@@ -805,7 +809,7 @@ class CameraActivity : Activity() {
                 set(CaptureRequest.SENSOR_EXPOSURE_TIME, t); set(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 set(CaptureRequest.SENSOR_FRAME_DURATION, maxOf(t, 33_333_333L))
                 set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-                setTag(Meter.Kind.CAL)
+                setTag(Meter.Tag(Meter.Kind.CAL, src))
             }.build(), repeatCallback, camH)
         } catch (t: Throwable) { meter.calRun = null; toast("Calibration failed: ${t.message}") }
     }
@@ -833,7 +837,7 @@ class CameraActivity : Activity() {
             val m = previewRequest().apply {
                 addTarget(rr.surface)
                 set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-                setTag(Meter.Kind.METER)
+                setTag(Meter.Tag(Meter.Kind.METER, meter.source))
             }.build()
             val x = driveExposure()
             val list = if (meter.bracket != 0 && x != null) {
@@ -848,7 +852,7 @@ class CameraActivity : Activity() {
                     set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
                     set(CaptureRequest.SENSOR_EXPOSURE_TIME, t.toLong().coerceIn(lim.tMinNs, lim.tMaxNs)); set(CaptureRequest.SENSOR_SENSITIVITY, iso.toInt().coerceIn(lim.isoMin, lim.isoMax))
                     set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
-                    setTag(Meter.Kind.BRACKET)
+                    setTag(Meter.Tag(Meter.Kind.BRACKET, meter.source))
                 }.build()
                 listOf(p, m, b)
             } else listOf(p, p, m)
