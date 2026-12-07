@@ -1,0 +1,215 @@
+<!doctype html><html><body>
+<script src="lensmath.js"></script>
+<script>
+// Effect-by-effect vetting: synthetic scenes (lights at 3 depths, grid, sun, colour chart) with exact depth, rendered by
+// the app's shaders in the same pass order and uniforms as GlRenderer.render(). Serve the repo root.
+const A = '/app/src/main/assets/';
+let gl, SH = {}, LENSES;
+const txt = async u => (await fetch(u)).text();
+function compile(vs, fs, name) {
+  const p = gl.createProgram();
+  for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(name + ': ' + gl.getShaderInfoLog(sh));
+    gl.attachShader(p, sh);
+  }
+  gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p;
+}
+function tex(w, h, ifmt, fmt, type, data, filter) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, ifmt, w, h, 0, fmt, type, data);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === gl.NEAREST ? gl.NEAREST : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return {t, w, h};
+}
+const targets = {};
+function target(key, w, h, ifmt, filter) {
+  const o = targets[key]; if (o && o.w === w && o.h === h) return o;
+  const isF = ifmt !== gl.RGBA8;
+  const T = tex(w, h, ifmt, isF ? (ifmt === gl.R16F ? gl.RED : gl.RGBA) : gl.RGBA, isF ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null, filter);
+  T.fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, T.fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0);
+  return targets[key] = T;
+}
+function pass(name, out, texs, u) {
+  const prog = SH[name]; gl.useProgram(prog); gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb); gl.viewport(0, 0, out.w, out.h);
+  texs.forEach(([n, T], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, T.t); gl.uniform1i(gl.getUniformLocation(prog, n), i); });
+  for (const [n, v] of Object.entries(u)) {
+    const loc = gl.getUniformLocation(prog, n); if (loc === null) continue;
+    if (v && v.v4) { gl.uniform4fv(loc, v.v4); continue; }
+    if (v && v.v3) { gl.uniform3fv(loc, v.v3); continue; }
+    if (typeof v === 'object') { if (v.length === 2) gl.uniform2f(loc, v[0], v[1]); else if (v.length === 4) gl.uniform4f(loc, v[0], v[1], v[2], v[3]); else gl.uniform1fv(loc, v); }
+    else if (['uTaps', 'uRadius', 'uSrcN', 'uGhostN', 'uLightN'].includes(n)) gl.uniform1i(loc, v); else gl.uniform1f(loc, v);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+const luts = {};
+async function lutTex(path) {
+  if (luts[path]) return luts[path];
+  const im = new Image(); im.src = path; await im.decode();
+  return luts[path] = tex(im.width, im.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, im, gl.LINEAR);
+}
+async function init() {
+  const c = document.createElement('canvas'); gl = c.getContext('webgl2');
+  gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear');
+  const vs = await txt(A + 'shaders/fullscreen.vert');
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'flare', 'glow'])
+    try { SH[n] = compile(vs, await txt(A + 'shaders/' + n + '.frag'), n); } catch (e) { if (n !== 'glow') throw e; }
+  LENSES = (await (await fetch(A + 'lenses.json')).json()).lenses;
+  return Object.keys(SH).join(',');
+}
+
+// ---------------- synthetic scenes: canvas (sRGB) + inverse depth (1/m) at DW x DH ----------------
+const DW = 160, DH = 120;
+function rnd(s) { return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+function scene(kind, W, H) {
+  const cv = document.createElement('canvas'); cv.width = W; cv.height = H; const g = cv.getContext('2d');
+  const inv = new Float32Array(DW * DH); const k = W / 720;           // drawing scale: same scene at any resolution
+  const setD = (fn) => { for (let y = 0; y < DH; y++) for (let x = 0; x < DW; x++) inv[y * DW + x] = 1 / fn((x + 0.5) / DW * W, (y + 0.5) / DH * H); };
+  const dot = (x, y, r, col) => { g.fillStyle = col; g.beginPath(); g.arc(x * k, y * k, r * k, 0, 7); g.fill(); };
+  let focus = 1.5;
+  if (kind === 'lights') {
+    // dark background far away with a grid of small lights over the whole field; a card in focus; lights in front
+    const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#1b2230'); gr.addColorStop(1, '#0b0d12'); g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    const cols = ['#fff', '#ffe9b0', '#ffd28a', '#b8d8ff', '#fff'];
+    for (let j = 0; j < 5; j++) for (let i = 0; i < 7; i++) dot(50 + i * 103, 45 + j * 112, 2.2, cols[(i + j) % 5]);
+    // in-focus card with fine text-like stripes and a hard black / white edge
+    g.fillStyle = '#d9d4c8'; g.fillRect(250 * k, 170 * k, 220 * k, 200 * k);
+    g.fillStyle = '#222'; for (let r = 0; r < 12; r++) g.fillRect(265 * k, (185 + r * 14) * k, (80 + (r * 37) % 110) * k, 4 * k);
+    g.fillStyle = '#000'; g.fillRect(410 * k, 170 * k, 60 * k, 200 * k);
+    // foreground lights (in front of focus) bottom-left
+    for (let i = 0; i < 4; i++) dot(60 + i * 45, 470, 2.2, '#fff');
+    setD((x, y) => (x >= 250 * k && x < 470 * k && y >= 170 * k && y < 370 * k) ? 0.6 : (y > 430 * k && x < 250 * k ? 0.33 : 12));
+    focus = 0.6;
+  } else if (kind === 'disc') {
+    // LensTip-style: point lights far behind focus, one at the centre, one near the top-right corner
+    g.fillStyle = '#05060a'; g.fillRect(0, 0, W, H);
+    dot(360, 270, 0.9, '#fff'); dot(655, 45, 0.9, '#fff');
+    setD(() => 30); focus = 0.45;
+  } else if (kind === 'discf') {
+    // the same in front of focus
+    g.fillStyle = '#05060a'; g.fillRect(0, 0, W, H);
+    dot(360, 270, 0.9, '#fff'); dot(655, 45, 0.9, '#fff');
+    setD(() => 0.3); focus = 0.45;
+  } else if (kind === 'grid') {
+    g.fillStyle = '#9a9a9a'; g.fillRect(0, 0, W, H);                     // uniform grey: vignette shows as pure falloff
+    g.strokeStyle = '#000'; g.lineWidth = 2 * k;
+    for (let x = 0; x <= 720; x += 40) { g.beginPath(); g.moveTo(x * k, 0); g.lineTo(x * k, H); g.stroke(); }
+    for (let y = 0; y <= 540; y += 40) { g.beginPath(); g.moveTo(0, y * k); g.lineTo(W, y * k); g.stroke(); }
+    // white squares with black borders at the corners: lateral colour fringes and corner softness
+    for (const [cx, cy] of [[60, 60], [660, 60], [60, 480], [660, 480], [360, 270]]) {
+      g.fillStyle = '#fff'; g.fillRect((cx - 25) * k, (cy - 25) * k, 50 * k, 50 * k);
+      g.fillStyle = '#000'; for (let r = 0; r < 5; r++) g.fillRect((cx - 20) * k, (cy - 20 + r * 9) * k, 40 * k, 3 * k);
+    }
+    setD(() => 1.5);
+  } else if (kind === 'sun') {
+    const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#3a5a86'); gr.addColorStop(0.6, '#8fa9c4'); gr.addColorStop(0.62, '#2d3326'); gr.addColorStop(1, '#141810');
+    g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    const sg = g.createRadialGradient(220 * k, 150 * k, 0, 220 * k, 150 * k, 60 * k); sg.addColorStop(0, '#fff'); sg.addColorStop(0.25, '#fff'); sg.addColorStop(0.4, '#fff6e0'); sg.addColorStop(1, 'rgba(255,240,200,0)');
+    g.fillStyle = sg; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#1a1d14'; for (let i = 0; i < 9; i++) g.fillRect((380 + i * 38) * k, (220 - (i * 23) % 70) * k, 18 * k, (130 + (i * 23) % 70) * k);  // posts
+    setD((x, y) => y > 0.6 * H ? 6 : 200);
+    focus = 6;
+  } else if (kind === 'chart') {
+    const sky = g.createLinearGradient(0, 0, W, 0); sky.addColorStop(0, '#2f6fb7'); sky.addColorStop(1, '#a9cdef'); g.fillStyle = sky; g.fillRect(0, 0, W, 120 * k);
+    const pc = ['#735244', '#c29682', '#627a9d', '#576c43', '#8580b1', '#67bdaa', '#d67e2c', '#505ba6', '#c15a63', '#5e3c6c', '#9dbc40', '#e0a32e',
+                '#383d96', '#469449', '#af363c', '#e7c71f', '#bb5695', '#0885a1', '#f3f3f2', '#c8c8c8', '#a0a0a0', '#7a7a79', '#555555', '#343434'];
+    pc.forEach((c, i) => { g.fillStyle = c; g.fillRect((30 + (i % 6) * 110) * k, (140 + Math.floor(i / 6) * 95) * k, 100 * k, 85 * k); });
+    setD(() => 1.5);
+  }
+  return {cv, inv, focus};
+}
+
+// ---------------- the render, mirroring GlRenderer.render() ----------------
+const PARAMS0 = {fNumber: 2, mapping: 0, strength: 1, blades: 0, round: 1, rot: 0, cat: 0, swirl: 0, rim: 0, disp: 0, lateral: 0,
+  depthScale: 1, farClip: 1000, range: 0, edges: 1, smooth: 1, exposure: 0, highlights: 0, bloom: 0, vignette: 0, grain: 1,
+  flare: 0, ghosts: 0, halo: 0, coat: 0, stars: 0, streak: 0, haze: 0, warm: 0, distort: 0, field: 0, astig: 0, onion: 0, apod: 0,
+  squeeze: 1, sim: '', simAmt: 0, chrome: 0, chromeBlue: 0};
+function setup(kind, W, lensId, over) {
+  const H = Math.round(W * 3 / 4);
+  const S = scene(kind, W, H);
+  const lens = LENSES.find(l => l.id === lensId);
+  const p = Object.assign({}, PARAMS0, {fNumber: lens.maxF}, over, {focusD: S.focus});
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  const gv = document.createElement('canvas'); gv.width = DW; gv.height = DH; gv.getContext('2d').drawImage(S.cv, 0, 0, DW, DH);
+  const guide = tex(DW, DH, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gv, gl.LINEAR);
+  const depth = tex(DW, DH, gl.R16F, gl.RED, gl.FLOAT, S.inv, gl.LINEAR);
+  return {S, W, H, lens, p, guide, depth};
+}
+// mirrors GlRenderer.pipeline(): texture row 0 = image top row = uv.y 0 (as GLUtils uploads a Bitmap)
+async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
+  const {lens, p, guide, depth} = C;
+  const w = imgCv.width, h = imgCv.height, res = [w, h];
+  const img = tex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, imgCv, gl.LINEAR);
+  const L = lensUniforms(lens, p, 24, Math.round(Math.max(frameRes[0], frameRes[1])));
+  const fu = {uFrame: frame || [0, 0, 1, 1], uFrameRes: frameRes};
+  const prep = target(key + 'prep', w, h, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR);
+  pass('prep', prep, [['uImage', img], ['uDepth', depth], ['uDepth2', depth], ['uGuide', guide], ['uPhoneDiff', img], ['uPhoneGuide', img]], Object.assign({
+    uRes: res, uDepthRes: [DW, DH], uDK: p.depthScale, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
+    uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc,
+    uHighlights: p.highlights, uExposure: p.exposure, uMatchInv: [1,0,0,0,1,0,0,0,1], uMatchAmt: 0, uPhoneAmt: 0, uPhoneRes: [1, 1], uPhoneCrop: 1}, fu));
+  gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
+  const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
+  const t1 = target(key + 't1', tw, th, gl.R16F, gl.NEAREST), t2 = target(key + 't2', tw, th, gl.R16F, gl.NEAREST);
+  pass('tilemax', t1, [['uSrc', prep]], {uSrcRes: res});
+  const rad = Math.ceil(L.maxCoc / 8) + 1;
+  pass('dilate', t2, [['uSrc', t1]], {uRes: [tw, th], uDir: [1, 0], uRadius: rad});
+  pass('dilate', t1, [['uSrc', t2]], {uRes: [tw, th], uDir: [0, 1], uRadius: rad});
+  const bok = target(key + 'bok', w, h, gl.RGBA16F, gl.LINEAR);
+  pass('bokeh', bok, [['uSrc', prep], ['uTileMax', t1]], Object.assign({uRes: res, uTaps: taps || 160, uSeed: 1.7, uBlades: p.blades, uRot: p.rot * Math.PI / 180,
+    uRound: L.round, uCat: L.cat, uSwirl: p.swirl, uRim: p.rim, uDisp: L.disp, uOnion: p.onion, uApod: p.apod, uSqueeze: p.squeeze, uGrainA: 1,
+    uCatN: L.catN, uAstigPx: L.astigPx, uApodA: L.apodA, uDiffRim: L.diffRim, uSaC0: L.saC0}, fu));
+  if (ownFlare) {
+    const bw = Math.ceil(w / 4), bh = Math.ceil(h / 4), bres = [bw, bh];
+    const sk = 360 / Math.max(w, h), sw = Math.max(1, Math.round(w * sk)), sh = Math.max(1, Math.round(h * sk)), sres = [sw, sh];
+    const b1 = target('b1', bw, bh, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR), b2 = target('b2', sw, sh, gl.RGBA16F, gl.LINEAR), b3 = target('b3', sw, sh, gl.RGBA16F, gl.LINEAR);
+    pass('bright', b1, [['uSrc', bok], ['uSharp', prep]], {uRes: bres});
+    gl.bindTexture(gl.TEXTURE_2D, b1.t); gl.generateMipmap(gl.TEXTURE_2D);
+    pass('blur', b2, [['uSrc', b1]], {uRes: sres, uDir: [1, 0], uLod: Math.log2(Math.max(1, bw / sw))});
+    pass('blur', b3, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0});
+    gl.bindFramebuffer(gl.FRAMEBUFFER, b1.fb); const fb = new Float32Array(bw * bh * 4); gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.FLOAT, fb);
+    window.SOURCES = findSources(fb, bw, bh);
+    const su = sourceUniforms(window.SOURCES), gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber);
+    const fl = target('fl', bw, bh, gl.RGBA16F, gl.LINEAR);
+    pass('flare', fl, [], {uRes: bres, uAspect: w / h, uSrcN: su.n, uSrc: {v4: su.a}, uSrcCol: {v3: su.c}, uGhostN: gt.n, uGhost: {v4: gt.g}, uGhostCol: {v3: gt.c},
+      uGhosts: p.flare * (1 + 3 * p.coat), uHaloAmt: 1 + 3 * p.coat, uBlades: p.blades, uRot: p.rot * Math.PI / 180, uRound: L.round, uOpen: L.fade});
+  }
+  const fin = target(key + 'fin', w, h, gl.RGBA8, gl.NEAREST);
+  const lut = p.sim ? await lutTex(A + 'filmsim/' + p.sim + '.png') : img;
+  pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uFlare', targets.fl], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep]], Object.assign({
+    uAbs: 0, uSimAmt: p.sim ? p.simAmt : 0, uChrome: p.chrome, uChromeBlue: p.chromeBlue, uFlareAmt: 1, uHaze: p.haze, uWarm: p.warm,
+    uDistort: L.distortK, uRes: res, uLateral: p.lateral, uBloomAmt: L.bloom, uVignette: L.vignette, uVigNat: L.vigNat, uGrain: Math.min(1, Math.max(0, p.grain - 1)), uSeed: 3.1,
+    uNoiseAmt: 0}, fu, (() => { const su = sourceUniforms(window.SOURCES || []); const nb = Math.round(p.blades);
+      return {uLightN: su.n, uLight: {v4: su.a}, uLightCol: {v3: su.c}, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen,
+        uStarRot: p.rot * Math.PI / 180 + ((nb >= 4 && nb % 2 === 0) ? Math.PI / nb : 0), uStreak: p.streak}; })()));
+  const px = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+  gl.deleteTexture(img.t);
+  return {px, w, h, err: gl.getError()};
+}
+function toUrl(r) {
+  const oc = document.createElement('canvas'); oc.width = r.w; oc.height = r.h;
+  const id = new ImageData(new Uint8ClampedArray(r.px.buffer), r.w, r.h); for (let i = 3; i < id.data.length; i += 4) id.data[i] = 255;
+  oc.getContext('2d').putImageData(id, 0, 0); return oc.toDataURL('image/png');
+}
+async function render(kind, W, lensId, over, taps) {
+  const C = setup(kind, W, lensId, over);
+  const r = await pipeline('', C, C.S.cv, null, [C.W, C.H], true, taps);
+  return {url: toUrl(r), err: r.err};
+}
+// crop check: the full frame at Wfull, and [frame] (uv rect) rendered on its own at the same density with bloom/flare
+// from a preview-size render (as the app's infograph does)
+async function cropCheck(kind, Wfull, lensId, over, frame, taps) {
+  const Cf = setup(kind, Wfull, lensId, over);
+  const full = await pipeline('', Cf, Cf.S.cv, null, [Cf.W, Cf.H], true, taps);
+  const Cp = setup(kind, 720, lensId, over);
+  await pipeline('', Cp, Cp.S.cv, null, [Cp.W, Cp.H], true, taps);        // preview: bloom / flare / frame prep
+  const x0 = Math.round(frame[0] * Cf.W), y0 = Math.round(frame[1] * Cf.H), cw = Math.round(frame[2] * Cf.W), ch = Math.round(frame[3] * Cf.H);
+  const cc = document.createElement('canvas'); cc.width = cw; cc.height = ch; cc.getContext('2d').drawImage(Cf.S.cv, x0, y0, cw, ch, 0, 0, cw, ch);
+  const crop = await pipeline('crop_', Cf, cc, [x0 / Cf.W, y0 / Cf.H, cw / Cf.W, ch / Cf.H], [cw / (cw / Cf.W), ch / (ch / Cf.H)], false, taps);
+  // the same region cut from the full render
+  const cut = new Uint8Array(cw * ch * 4);
+  for (let y = 0; y < ch; y++) cut.set(full.px.subarray(((y0 + y) * Cf.W + x0) * 4, ((y0 + y) * Cf.W + x0 + cw) * 4), y * cw * 4);
+  let se = 0, n = 0; for (let i = 0; i < cut.length; i++) if (i % 4 !== 3) { const d = cut[i] - crop.px[i]; se += d * d; n++; }
+  return {rmse: Math.sqrt(se / n), cut: toUrl({px: cut, w: cw, h: ch}), crop: toUrl(crop), err: crop.err};
+}
+</script></body></html>

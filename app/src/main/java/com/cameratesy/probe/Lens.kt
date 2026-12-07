@@ -107,9 +107,15 @@ object LensMath {
     const val REAL = 1    // phone framing; the lens' format + f-number at your real distance
     const val FOV = 2     // crop to the real lens' field of view; real lens at your real distance
 
+    /** [vignette]: optical vignetting at the corner, EV; [vigNat]: tan^2 of the lens' half-diagonal angle (natural cos^4 falloff). */
     data class U(val cocK: Float, val maxCoc: Float, val disp: Float, val round: Float, val cat: Float, val vignette: Float,
                  val fieldPx: Float = 0f, val diffPx: Float = 0f, val starAmt: Float = 0f, val starN: Float = 0f,
-                 val starLen: Float = 0f, val distortK: Float = 0f)
+                 val starLen: Float = 0f, val distortK: Float = 0f, val vigNat: Float = 0f,
+                 /** BLOOM at this aperture (lens glow fades as it is stopped down); [fade]: 1 wide open .. 0 a few stops down */
+                 val bloom: Float = 0f, val fade: Float = 1f,
+                 /** bokeh shape (bokeh.frag): N / N0, astigmatism focus offset px, apodization exponent, diffraction rim,
+                  *  blur size where the spherical-aberration rim halves (px) */
+                 val catN: Float = 1f, val astigPx: Float = 0f, val apodA: Float = 0f, val diffRim: Float = 0f, val saC0: Float = 1f)
 
     /** How much the photo is cropped in FOV mode (>= 1). */
     fun cropFactor(lens: Lens, p: LensParams, phoneEq: Float) =
@@ -125,17 +131,42 @@ object LensMath {
         // Wide open the aperture is round and mechanical vignetting (cat's eye, falloff) is strongest;
         // stopping down reveals the blade polygon and clears the corners (gone ~1.5 stops down).
         val open = if (lens.maxF <= 0f) 1f else (1f - log2(p.fNumber / lens.maxF) / 1.5f).coerceIn(0f, 1f)
-        val round = p.round + (1f - p.round) * open
-        // off-axis softness (coma / field curvature) is worst wide open; diffraction: Airy radius 1.22 * lambda * N
-        val fieldPx = if (lens.isNative) 0f else p.field * (0.25f + 0.75f * open) * 0.006f * longSide
-        val diffPx = if (lens.isNative) 0f else 1.22f * 0.00055f * p.fNumber / lens.sensorW * longSide
-        // sunstars: show as the lens is stopped down; spikes = blades (even) or 2 x blades (odd); round aperture: none
+        // Wide open many lenses are near round (curved blades, a pupil larger than the blade polygon), some already show
+        // the polygon (Sony FE 50/1.8 at f/1.8): the blade shape comes in as the lens is stopped down
+        val stopsR = if (lens.maxF <= 0f) 0f else 2f * log2(max(1f, p.fNumber / lens.maxF))
+        val round = p.round + (1f - p.round) * 0.7f * Math.pow(2.0, -Math.pow(stopsR.toDouble(), 1.5)).toFloat()
+        // Off-axis softness (coma / field curvature) is worst wide open. FIELD 1 = 0.12% of the long side of extra blur at
+        // the corner (a very soft vintage corner; good modern lenses add ~0.01-0.03%, from MTF50 centre vs edge at LensTip).
+        val fieldPx = if (lens.isNative) 0f else p.field * (0.25f + 0.75f * open) * 0.0012f * longSide
+        // Diffraction as the uniform disc with the Airy pattern's MTF50: radius 0.87 lambda N (1.22 lambda N is the first
+        // dark ring, which looks ~1.4x too soft), on the simulated lens' own format
+        val diffPx = if (lens.isNative) 0f else 0.87f * 0.00055f * p.fNumber / lens.sensorW * longSide
+        // Vignetting (LensTip / OpticalLimits corner EV, RAW): natural cos^4 of the lens' half-diagonal angle plus optical
+        // vignetting, VIGNETTE 1 = 4 EV at the corner wide open; stopping down removes about half the excess per stop
+        // (fit to LensTip series for Canon 50/1.4, Sigma 35/1.4 Art, Fuji 56/1.2: EV(s) = EV0 * 2^-(s^1.5)).
+        val stops = if (lens.maxF <= 0f) 0f else 2f * log2(max(1f, p.fNumber / lens.maxF))
+        val vigEv = if (lens.isNative) 0f else p.vignette * 4f * Math.pow(2.0, -Math.pow(stops.toDouble(), 1.5)).toFloat()
+        val halfDiag = 0.601f * lens.sensorW
+        val vigNat = if (lens.isNative || p.vignette <= 0f) 0f else (halfDiag / max(lens.focal, 1f)).let { it * it } * min(1f, p.vignette * 10f)
+        // sunstars: diffraction at straight blade edges - spikes = blades (even) or 2 x blades (odd), none from a round
+        // aperture; absent wide open, growing as the lens is stopped down (Nikon 58/1.4G, 9 rounded blades: none to f/2.8,
+        // frayed f/4-8, clean f/11-16), weaker for rounded blades
         val n = Math.round(p.blades)
         val starN = if (n < 3) 0f else (if (n % 2 == 0) n else 2 * n).toFloat()
         val closed = 1f - open
-        val starAmt = p.stars * (0.12f + 0.88f * closed * closed)
-        return U(k, maxCoc, p.disp * 0.10f * min(abs(k), maxCoc), round, p.cat * open, p.vignette * (0.3f + 0.7f * open),
-            fieldPx, diffPx, starAmt, starN, 0.03f + 0.07f * closed, p.distort / 100f * 2f)
+        val stopsDown = if (lens.maxF <= 0f) 0f else 2f * log2(max(1f, p.fNumber / lens.maxF))
+        val fade = Math.pow(2.0, -Math.pow(stopsDown.toDouble(), 1.5)).toFloat()      // each stop removes about half
+        val shut = 1f - fade
+        val starAmt = p.stars * shut * Math.sqrt(shut.toDouble()).toFloat() * (0.4f + 0.6f * (1f - p.round.coerceIn(0f, 1f)))
+        val nRatio = if (lens.maxF <= 0f) 1f else max(1f, p.fNumber / lens.maxF)
+        // LoCA: a constant focus shift per colour, so the fringe is a fixed width (not a share of the blur), falling as 1/N:
+        // DISPERSION 1 = 0.07% of the long side wide open (Zeiss 1.4/50 design: ~1-2.5 px on 4000 px at f/1.4)
+        val dispPx = if (lens.isNative) 0f else p.disp * 0.0007f * longSide / nRatio
+        return U(k, maxCoc, dispPx, round, p.cat, vigEv,
+            fieldPx, diffPx, starAmt, starN, 0.04f + 0.08f * shut, p.distort / 100f, vigNat,
+            if (lens.isNative) 0f else p.bloom * (0.15f + 0.85f * fade), fade,
+            nRatio, if (lens.isNative) 0f else p.astig * 0.0015f * longSide / nRatio,
+            p.apod * 3.9f / (nRatio * nRatio), 0.3f * shut, 0.015f * longSide)
     }
 
     /** Standard full-stop-ish aperture scale from the lens' max aperture down to f/16. */

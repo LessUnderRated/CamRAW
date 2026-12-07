@@ -1,0 +1,105 @@
+package com.cameratesy.probe
+
+import kotlin.math.PI
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Light sources for lens flare: connected regions of the bright pass's "point source" map (alpha: a near-clipped spot
+ * brighter than its surroundings, see bright.frag), any size from a street light to the sun. Each gives its position,
+ * size and colour; the flare (ghosts, halo), sunstar, streak and veiling glare are then drawn per source - as real
+ * flare is: images of each source through the lens (Zeiss, Blahnik & Voelker, "Reduction of reflections").
+ *
+ * A clipped source says nothing of its real brightness (the sun is ~2*10^5 x the sky): its energy is assumed to grow
+ * with its area, and the flare sliders set how strong the lens' reflections are.
+ */
+/** A uniform array of [n]-component vectors (vec3 / vec4 arrays in the shaders). */
+class UArr(val n: Int, val v: FloatArray)
+
+object FlareSources {
+    /** Position (uv of the frame, y down as the image rows), radius (fraction of the long side), area (share of the
+     *  frame), colour (brightest channel 1) and peak strength. */
+    class Src(val x: Float, val y: Float, val radius: Float, val area: Float, val r: Float, val g: Float, val b: Float, val peak: Float)
+
+    /** [rgba]: the bright pass read back (w x h, rows bottom-up as GL returns them when [glRows]). */
+    fun find(rgba: FloatArray, w: Int, h: Int, max: Int = 6, glRows: Boolean = true): List<Src> {
+        val n = w * h
+        val lab = IntArray(n)
+        val out = ArrayList<Src>()
+        val stack = IntArray(n)
+        var next = 1
+        for (start in 0 until n) {
+            if (lab[start] != 0 || rgba[start * 4 + 3] < THRESH) continue
+            // flood fill (4-neighbour)
+            var sp = 0; stack[sp++] = start; lab[start] = next
+            var sw = 0.0; var sx = 0.0; var sy = 0.0; var sr = 0.0; var sg = 0.0; var sb = 0.0; var cnt = 0; var peak = 0f
+            while (sp > 0) {
+                val i = stack[--sp]; val x = i % w; val y = i / w
+                val a = rgba[i * 4 + 3]
+                sw += a; sx += a * (x + 0.5); sy += a * (y + 0.5); cnt++; peak = max(peak, a)
+                sr += rgba[i * 4] * a; sg += rgba[i * 4 + 1] * a; sb += rgba[i * 4 + 2] * a
+                if (x > 0) { val j = i - 1; if (lab[j] == 0 && rgba[j * 4 + 3] >= THRESH) { lab[j] = next; stack[sp++] = j } }
+                if (x < w - 1) { val j = i + 1; if (lab[j] == 0 && rgba[j * 4 + 3] >= THRESH) { lab[j] = next; stack[sp++] = j } }
+                if (y > 0) { val j = i - w; if (lab[j] == 0 && rgba[j * 4 + 3] >= THRESH) { lab[j] = next; stack[sp++] = j } }
+                if (y < h - 1) { val j = i + w; if (lab[j] == 0 && rgba[j * 4 + 3] >= THRESH) { lab[j] = next; stack[sp++] = j } }
+            }
+            next++
+            val cx = (sx / sw).toFloat() / w; var cy = (sy / sw).toFloat() / h
+            if (glRows) cy = 1f - cy
+            val m = max(1e-6, max(sr, max(sg, sb)))
+            val area = cnt.toFloat() / n
+            out += Src(cx, cy, sqrt(cnt / PI.toFloat()) / max(w, h), area,
+                (sr / m).toFloat().coerceIn(0.05f, 1f), (sg / m).toFloat().coerceIn(0.05f, 1f), (sb / m).toFloat().coerceIn(0.05f, 1f), peak)
+        }
+        return out.sortedByDescending { it.area * it.peak }.take(max)
+    }
+
+    /** Uniform arrays for the shaders: uSrc[i] = (x, y, radius, energy), uSrcCol[i] = rgb. */
+    fun uniforms(src: List<Src>, maxN: Int = 6): Triple<Int, FloatArray, FloatArray> {
+        val a = FloatArray(maxN * 4); val c = FloatArray(maxN * 3)
+        src.take(maxN).forEachIndexed { i, s ->
+            a[i * 4] = s.x; a[i * 4 + 1] = s.y; a[i * 4 + 2] = max(s.radius, 0.002f)
+            // energy: grows with the source's area (relative to a 1%-of-the-long-side light), saturating for huge blobs
+            a[i * 4 + 3] = min(40f, (s.radius / 0.01f).let { it * it }) * s.peak
+            c[i * 3] = s.r; c[i * 3 + 1] = s.g; c[i * 3 + 2] = s.b
+        }
+        return Triple(min(src.size, maxN), a, c)
+    }
+
+    private const val THRESH = 0.35f
+
+    /**
+     * The lens' ghosts: a fixed table per lens (seeded by its id), as each real lens has its own surface pairs. Each
+     * ghost sits at m * (source - centre) from the centre (paraxial, Lee & Eisemann 2013), always one near m = -1 (the
+     * point-mirrored spot that dominates phone flare), the rest unevenly spaced. Size: aperture-shaped discs, a fraction
+     * of the frame at f/2.8, scaling as 1/N (so they shrink and brighten when stopping down). Colour: coating residual
+     * reflection - multicoat green / magenta / amber / blue, single coat mostly magenta-purple (Zeiss: MgF2 reflects
+     * red and blue). Returns (uGhost[i] = m, size, weight, ring) and uGhostCol[i].
+     */
+    fun ghosts(lensId: String, count: Int, halo: Float, coat: Float, fNumber: Float, maxN: Int = 10): Triple<Int, FloatArray, FloatArray> {
+        var seed = lensId.hashCode().toLong() xor 0x5DEECE66DL
+        fun rnd(): Float { seed = (seed * 6364136223846793005L + 1442695040888963407L); return ((seed ushr 33) and 0xFFFFFF).toFloat() / 0xFFFFFF }
+        val g = FloatArray(maxN * 4); val c = FloatArray(maxN * 3)
+        val multi = arrayOf(floatArrayOf(0.55f, 1f, 0.6f), floatArrayOf(1f, 0.55f, 0.95f), floatArrayOf(1f, 0.78f, 0.42f), floatArrayOf(0.55f, 0.75f, 1f))
+        val single = arrayOf(floatArrayOf(0.9f, 0.5f, 1f), floatArrayOf(1f, 0.6f, 0.9f), floatArrayOf(0.75f, 0.55f, 1f), floatArrayOf(1f, 0.75f, 0.6f))
+        val stop = (2.8f / max(fNumber, 0.7f)).coerceIn(0.25f, 3f)
+        var k = 0
+        val n = count.coerceIn(0, 8)
+        for (i in 0 until n) {
+            val m = if (i == 0) -1f + 0.06f * (rnd() - 0.5f) else -1.7f + 2.9f * rnd()
+            val base = if (i == 0) 0.012f + 0.01f * rnd() else 0.02f * Math.pow(10.0, (rnd() * 1.0)).toFloat()   // 2..20% of the frame
+            val w = if (i == 0) 1.6f else 0.4f + 0.8f * rnd()
+            val ci = (rnd() * 4).toInt().coerceIn(0, 3)
+            val col = FloatArray(3) { multi[ci][it] + coat * (single[ci][it] - multi[ci][it]) }
+            g[k * 4] = m; g[k * 4 + 1] = (base * stop).coerceIn(0.006f, 0.4f); g[k * 4 + 2] = w; g[k * 4 + 3] = 0f
+            col.copyInto(c, k * 3); k++
+        }
+        if (halo > 0.001f && k < maxN) {
+            // a strongly defocused ghost seen as a large thin ring (an arc where the frame cuts it)
+            g[k * 4] = 0.35f + 0.3f * rnd(); g[k * 4 + 1] = (0.28f * min(stop, 1.5f)).coerceIn(0.12f, 0.45f); g[k * 4 + 2] = halo * 2.5f; g[k * 4 + 3] = 1f
+            c[k * 3] = 0.85f; c[k * 3 + 1] = 0.92f; c[k * 3 + 2] = 1f; k++
+        }
+        return Triple(k, g, c)
+    }
+}

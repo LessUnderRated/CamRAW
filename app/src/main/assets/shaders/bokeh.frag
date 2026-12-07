@@ -21,11 +21,22 @@ uniform float uDisp;         // longitudinal CA, px of CoC
 uniform float uOnion;        // 0..1 onion-ring texture inside bokeh (aspherical elements)
 uniform float uApod;         // 0..1 apodization (soft, feathered disc edge)
 uniform float uSqueeze;      // anamorphic squeeze (1 = spherical, 1.33/2.0 = oval discs)
-uniform float uAstig;        // 0..1 off-axis astigmatism (tangential stretch toward the edge)
+uniform float uAstigPx;      // astigmatism: sagittal focus offset at the corner, px of CoC (tangential 3x)
+uniform float uCatN;         // N / N0: stopping down shrinks the pupil inside the clipping apertures
+uniform float uApodA;        // apodization: exp(-a r^4), a = 3.9 apod (N0/N)^2 (Canon DS / Sony STF profile)
+uniform float uDiffRim;      // thin diffraction rim at the disc edge, both sides of focus, grows stopped down
+uniform float uSaC0;         // px: blur size at which the spherical-aberration rim has halved
 // Grain bookkeeping: alpha = share of the photo's grain variance this pixel still has after the gather (1 = all of it),
 // so the final pass puts back exactly what was averaged away. uGrainA: correlation area of the grain in render px^2.
 uniform float uGrainA;
 out vec4 o;
+// Crop rendering (effect infograph): this target is the part uFrame (x, y, w, h in frame uv) of the frame, whose full
+// size at this pixel density is uFrameRes. Unset (0): the target is the whole frame.
+uniform vec4 uFrame;
+uniform vec2 uFrameRes;
+vec4 frameRect() { return uFrame.z > 0.0 ? uFrame : vec4(0.0, 0.0, 1.0, 1.0); }
+vec2 frameRes() { return uFrameRes.x > 0.0 ? uFrameRes : uRes; }
+vec2 toFrame(vec2 uv) { vec4 F = frameRect(); return F.xy + uv * F.zw; }
 
 const float GA = 2.39996323;
 const float PI = 3.14159265;
@@ -36,12 +47,22 @@ float hash(vec2 p) {
     return fract((p.x + p.y) * p.x);
 }
 
-// Distance from the aperture centre to its boundary in direction u (unit), for field position q.
-float shapeR(vec2 u, vec2 q) {
+// Distance from the aperture centre to its boundary in direction u (unit), for field position q (1 = corner), for a
+// sample whose signed CoC is c. Measured against LensTip / OpticalLimits bokeh crops and Zeiss CLN35 (Nasse 2010):
+//  - blades: the pupil image is point-reflected on the other side of focus (odd blade counts show it)
+//  - swirl: tangential discs, 1 - aspect ~ 0.42 q at full strength (Helios 44M-4 at f/2)
+//  - astigmatism: tangential and sagittal foci off the focal plane, per-axis CoC c + k q^2 (k_T = 3 k_S, third-order
+//    theory): radial and tangential blur differ by a constant, so the stretch flips between front and back of focus and
+//    is strongest near focus
+//  - cat's eye: the pupil clipped by two circles (front / rear apertures) of radius 1.06 offset by +-0.46 q along the
+//    radius at full strength (fit to Sony 50/1.8, Sigma 50/1.2, Helios: corner area ~50%, aspect ~0.63; mid-field 72%,
+//    0.76); stopping down shrinks the pupil inside them (uCatN = N / N0), so the shape clears in ~2 stops
+float shapeR(vec2 u, vec2 q, float c) {
+    vec2 uu = c < 0.0 ? -u : u;
     float r = 1.0;
     if (uBlades >= 3.0) {
         float seg = 2.0 * PI / uBlades;
-        float a = atan(u.y, u.x) - uRot;
+        float a = atan(uu.y, uu.x) - uRot;
         float k = mod(a, seg) - 0.5 * seg;
         r = mix(cos(0.5 * seg) / cos(k), 1.0, uRound);
     }
@@ -50,12 +71,20 @@ float shapeR(vec2 u, vec2 q) {
         vec2 rd = q / ql;
         float ur = dot(u, rd);
         float ut = u.x * -rd.y + u.y * rd.x;
-        float sr = max(1.0 - uSwirl * 0.8 * pow(ql, 1.5) - uAstig * 0.45 * ql * ql, 0.2);   // swirl / astigmatism
-        r *= inversesqrt((ur * ur) / (sr * sr) + ut * ut);
-        vec2 c = rd * (uCat * 1.25 * pow(ql, 1.6));          // second (rear) pupil offset
-        float uc = dot(u, c);
-        float disc = uc * uc - dot(c, c) + 1.0;
-        r = min(r, uc + sqrt(max(disc, 0.0)));
+        float sr = max(1.0 - uSwirl * 0.42 * ql, 0.25);
+        float ac = max(abs(c), 0.5);
+        float aT = clamp(abs(c + 3.0 * uAstigPx * ql * ql) / ac, 0.2, 3.0);
+        float aS = clamp(abs(c + uAstigPx * ql * ql) / ac, 0.2, 3.0);
+        float er = sr * (uAstigPx > 0.0 ? aT : 1.0), et = uAstigPx > 0.0 ? aS : 1.0;
+        r *= inversesqrt((ur * ur) / (er * er) + (ut * ut) / (et * et));
+        if (uCat > 0.0) {
+            float catN = max(uCatN, 1.0); float Rc = 1.06 * catN;
+            vec2 cc = rd * (uCat * 0.46 * ql * catN);
+            float uc = dot(u, cc);
+            float d1 = uc * uc - dot(cc, cc) + Rc * Rc;
+            r = min(r, uc + sqrt(max(d1, 0.0)));          // circle at +cc
+            r = min(r, -uc + sqrt(max(d1, 0.0)));         // circle at -cc (same discriminant)
+        }
     }
     if (uSqueeze > 1.001) r *= inversesqrt(u.x * u.x * uSqueeze * uSqueeze + u.y * u.y);   // oval (taller than wide)
     return max(r, 0.05);
@@ -71,7 +100,8 @@ void main() {
     float bgK = 0.0, fgK = 0.0;      // sum of w^2 * (variance kept by the mip level read), green channel
     R = max(R + abs(uDisp), 1.0);
 
-    vec2 fieldScale = vec2(uRes.x / uRes.y, 1.0) / length(vec2(uRes.x / uRes.y, 1.0));
+    vec2 FR = frameRes();
+    vec2 fieldScale = vec2(FR.x / FR.y, 1.0) / length(vec2(FR.x / FR.y, 1.0));
     vec3 bgC = vec3(0.0), bgW = vec3(0.0), fgC = vec3(0.0), fgW = vec3(0.0), fgA = vec3(0.0);
     float rot = hash(gl_FragCoord.xy + uSeed) * 2.0 * PI;
     float tapArea = PI * R * R / float(uTaps);
@@ -92,31 +122,39 @@ void main() {
         float c = texelFetch(uSrc, clamp(ivec2(suv * uRes), ivec2(0), lim), 0).a;
         // Pre-filter only as much as this sample's OWN blur allows: sharp samples (and the centre pixel)
         // read full detail; strongly defocused ones read the footprint-averaged colour.
-        float tl = i == 0 ? 0.0 : clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
+        // (the centre tap too: a defocused light read at full detail at its own spot left a bright speck in its disc)
+        float tl = clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
         vec4 s = vec4(textureLod(uSrc, suv, tl).rgb, c);
         float kl = gA / (gA + exp2(2.0 * tl) - 1.0);        // a mip texel averages 4^tl pixels
         float d = length(off);
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
-        vec2 q = (suv * 2.0 - 1.0) * fieldScale;
-        float sr = shapeR(u, q);
+        vec2 q = (toFrame(suv) * 2.0 - 1.0) * fieldScale;
+        float sr = shapeR(u, q, c);
 
         vec3 rc = max(abs(vec3(c) + kc), vec3(0.5));
         vec3 edge = rc * sr;
         vec3 cov = clamp(edge - d + 0.5, 0.0, 1.0);
         vec3 rn = clamp(d / edge, 0.0, 1.0);
-        float sa = uRim * sign(c) * smoothstep(1.0, 5.0, abs(c));
-        vec3 prof = max(vec3(0.0), 1.0 + sa * (2.0 * rn * rn - 1.0));
         float big = smoothstep(2.0, 6.0, abs(c));
-        prof *= 1.0 + uOnion * 0.6 * big * sin(rn * rn * 18.0);             // onion rings
-        prof *= mix(vec3(1.0), exp(-3.0 * rn * rn), uApod * big);            // apodization
+        // Spherical aberration (CLN35 p.36-39): on one side of focus a thin bright ring at the rim (flat inside), on the
+        // other a disc fading to its edge; both weaker the larger the blur. + = rim behind focus (over-corrected).
+        float sa = uRim * sign(c) * big / (1.0 + abs(c) / max(uSaC0, 1.0));
+        vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / 0.0064);
+        vec3 prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
+        prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
+        // onion rings: diamond-turning marks on aspherical moulds - many fine, nearly even rings, +-5% at full strength
+        prof *= 1.0 + uOnion * 0.05 * big * sin(rn * 59.7 + 1.7 * sin(rn * 23.0));
+        prof *= exp(-uApodA * big * rn * rn * rn * rn);                      // apodization (radial ND)
         vec3 area = PI * rc * rc;
-        vec3 w = cov * prof / area;
+        // each spiral tap stands for tapArea pixels, the centre tap for the pixel itself: weighted alike it counted a
+        // defocused light twice near its own position (a bright speck in the middle of every disc)
+        vec3 w = cov * prof / area * (i == 0 ? 1.0 : tapArea);
 
         if (c < cp - 1.0) {
             fgC += s.rgb * w;
             fgW += w;
             fgK += w.g * w.g * kl;
-            fgA += w * tapArea;
+            fgA += w;
         } else {
             float vis = (c > cp + 1.0) ? clamp(abs(cp) - d + 1.0, 0.0, 1.0) : 1.0;
             bgC += s.rgb * w * vis;
@@ -125,6 +163,9 @@ void main() {
         }
     }
     vec3 bg = mix(cen.rgb, bgC / max(bgW, vec3(1e-8)), step(vec3(1e-8), bgW));
+    // a blur under about a pixel is no blur: fade in from the untouched pixel, so pixels just over the tile threshold
+    // don't soften visibly next to ones that skipped the gather (seams along tile edges)
+    bg = mix(cen.rgb, bg, smoothstep(0.5, 1.5, abs(cp) + abs(uDisp)));
     vec3 fg = fgC / max(fgW, vec3(1e-8));
     vec3 a = clamp(fgA, 0.0, 1.0);
     // variance of a weighted mean of independent samples: sum w^2 k / (sum w)^2; background and foreground mix by a

@@ -158,7 +158,8 @@ class GlRenderer(private val ctx: Context) {
             when (v) {
                 is Int -> glUniform1i(loc, v)
                 is Float -> glUniform1f(loc, v)
-                is FloatArray -> if (v.size == 2) glUniform2f(loc, v[0], v[1]) else glUniform1fv(loc, v.size, v, 0)
+                is FloatArray -> when (v.size) { 2 -> glUniform2f(loc, v[0], v[1]); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); else -> glUniform1fv(loc, v.size, v, 0) }
+                is UArr -> if (v.n == 4) glUniform4fv(loc, v.v.size / 4, v.v, 0) else glUniform3fv(loc, v.v.size / 3, v.v, 0)
                 else -> error("uniform $n type")
             }
         }
@@ -173,6 +174,17 @@ class GlRenderer(private val ctx: Context) {
     }
 
     private var grain: Tex? = null
+    /** Light sources found in the last full render (a crop render reuses them: they are frame positions). */
+    @Volatile private var sources: List<FlareSources.Src> = emptyList()
+    /** The light sources of the last full render (frame uv). */
+    val lightSources get() = sources
+
+    private fun readFloats(t: Tex, w: Int, h: Int): FloatArray {
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo)
+        val bb = ByteBuffer.allocateDirect(w * h * 16).order(ByteOrder.nativeOrder())
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_FLOAT, bb)
+        val out = FloatArray(w * h * 4); bb.asFloatBuffer().get(out); return out
+    }
     private var noise = NoiseProfile.NONE
     /** Width of the photo the noise was measured on / that the output stands for (export resolution). */
     @Volatile var srcWidth = 0
@@ -238,7 +250,36 @@ class GlRenderer(private val ctx: Context) {
                 "uMix" to (if (p.view == 1) 1f else 0.55f), "uLo" to invLo, "uHi" to invHi))
             return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
         }
-        val prep = target("prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
+        val fin = pipeline("", img, lens, p, L, null, floatArrayOf(w.toFloat(), hh.toFloat()), taps, rows, true)
+        Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+    }
+
+    /**
+     * Effect infograph: render only [crop] (pixels of the full-resolution photo) that covers [frame] (x, y, w, h in uv of
+     * the current image), at the crop's own pixel density - field-position effects (vignette, distortion, lateral CA,
+     * swirl, cat's eye, field softness) as in the whole frame; bloom and flare from the last full render. Call render()
+     * first with the same settings.
+     */
+    fun renderCrop(lens: Lens, p: LensParams, phoneEq: Float, crop: Bitmap, frame: FloatArray, taps: Int): Frame = onGl {
+        val t0 = System.nanoTime()
+        val img = upload(crop)
+        try {
+            val w = crop.width; val hh = crop.height
+            val fr = floatArrayOf(w / frame[2], hh / frame[3])
+            val L = LensMath.uniforms(lens, p, phoneEq, Math.round(max(fr[0], fr[1])))
+            val fin = pipeline("crop_", img, lens, p, L, frame, fr, taps, 192, false)
+            Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+        } finally { del(img) }
+    }
+
+    /** prep -> tiles -> bokeh -> (bloom / flare) -> final for [img]; [frame] = null: the whole frame. Returns the final target. */
+    private fun pipeline(key: String, img: Tex, lens: Lens, p: LensParams, L: LensMath.U, frame: FloatArray?, frameRes: FloatArray,
+                         taps: Int, rows: Int, ownFlare: Boolean): Tex {
+        val dep = depth!!; val gd = guide!!; val dm = depthMap!!
+        val w = img.w; val hh = img.h
+        val res = floatArrayOf(w.toFloat(), hh.toFloat())
+        val fu = mapOf("uFrame" to (frame ?: floatArrayOf(0f, 0f, 1f, 1f)), "uFrameRes" to frameRes)
+        val prep = target(key + "prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         val pd = phoneDiff; val pg = phoneGuide
         pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img)), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
@@ -246,42 +287,51 @@ class GlRenderer(private val ctx: Context) {
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure,
             "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
-            "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop))
+            "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop) + fu)
         glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()
-        val t1 = target("tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target("tile2", tw, th, GL_R16F, GL_NEAREST)
+        val t1 = target(key + "tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target(key + "tile2", tw, th, GL_R16F, GL_NEAREST)
         pass("tilemax", t1, listOf("uSrc" to prep), mapOf("uSrcRes" to res))
         val rad = ceil(L.maxCoc / 8f).toInt() + 1
         pass("dilate", t2, listOf("uSrc" to t1), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(1f, 0f), "uRadius" to rad))
         pass("dilate", t1, listOf("uSrc" to t2), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(0f, 1f), "uRadius" to rad))
 
-        val bok = target("bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
+        val bok = target(key + "bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
         pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
             "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp,
-            "uOnion" to p.onion, "uApod" to p.apod, "uSqueeze" to p.squeeze, "uAstig" to p.astig, "uGrainA" to grainAreaPx(w)), rows)
+            "uOnion" to p.onion, "uApod" to p.apod, "uSqueeze" to p.squeeze, "uGrainA" to grainAreaPx(frameRes[0].toInt())) + fu + bokehShape(L), rows)
 
-        val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
-        val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
-        val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
-        pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
-        val b3 = target("bloom3", bw, bh, GL_RGBA16F, GL_LINEAR)
-        pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
-        pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
-        val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
-        pass("flare", fl, listOf("uBright" to b1, "uSoft" to b3, "uHBlur" to b2), flareUniforms(p, L, bres, w.toFloat() / hh))
+        if (ownFlare) {
+            // flare sources at quarter resolution (sunstar spikes need it); the soft copies (ghosts, bloom, streak) on a
+            // buffer of fixed size, 360 px on the long side, so their blur is the same share of the frame at any resolution
+            val bw = ceil(w / 4.0).toInt(); val bh = ceil(hh / 4.0).toInt()
+            val sk = 360f / max(w, hh); val sw = max(1, Math.round(w * sk)); val sh = max(1, Math.round(hh * sk))
+            val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
+            val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
+            val bres = floatArrayOf(bw.toFloat(), bh.toFloat()); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
+            pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
+            glBindTexture(GL_TEXTURE_2D, b1.id); glGenerateMipmap(GL_TEXTURE_2D)
+            val lod = kotlin.math.log2(max(1f, bw.toFloat() / sw))
+            pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod))
+            pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f))
+            // the light sources: connected bright regions of the bright pass (small read-back)
+            sources = try { FlareSources.find(readFloats(b1, bw, bh), bw, bh) } catch (_: Throwable) { emptyList() }
+            val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
+            pass("flare", fl, emptyList(), flareUniforms(lens, p, L, bres, w.toFloat() / hh, sources))
+        }
+        val b3 = targets["bloom3"]!!; val fl = targets["flare"]!!; val framePrep = targets["prep"]!!
 
-        val fin = target("final", w, hh, GL_RGBA8, GL_NEAREST)
+        val fin = target(key + "final", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
             "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
-            "uGrainTex" to (grain ?: img)), mapOf(
+            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep), mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
-            "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to p.bloom, "uVignette" to L.vignette,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + noiseUniforms(w, p.photoGrain), rows)
-
-        Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+            "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources), rows)
+        return fin
     }
 
     /** Correlation area of the photo's luma grain in render pixels (the bokeh pass's grain bookkeeping). */
@@ -308,10 +358,30 @@ class GlRenderer(private val ctx: Context) {
 
     companion object {
         private const val GRAIN_N = 512
-        fun flareUniforms(p: LensParams, L: LensMath.U, res: FloatArray, aspect: Float): Map<String, Any> = mapOf(
-            "uRes" to res, "uGhosts" to p.flare, "uGhostCount" to p.ghosts, "uHalo" to p.halo * p.flare, "uCoat" to p.coat,
-            "uStars" to L.starAmt, "uStarN" to L.starN, "uStarLen" to L.starLen, "uStarRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
-            "uStreak" to p.streak, "uAspect" to aspect)
+        /** The bokeh pass' lens-shape uniforms from [LensMath.U]. */
+        fun bokehShape(L: LensMath.U): Map<String, Any> = mapOf("uCatN" to L.catN, "uAstigPx" to L.astigPx, "uApodA" to L.apodA,
+            "uDiffRim" to L.diffRim, "uSaC0" to L.saC0)
+
+        /** Ghosts and halo of [lens] for the detected [src] (flare.frag). */
+        fun flareUniforms(lens: Lens, p: LensParams, L: LensMath.U, res: FloatArray, aspect: Float, src: List<FlareSources.Src>): Map<String, Any> {
+            val (sn, sa, sc) = FlareSources.uniforms(src)
+            val (gn, ga, gc) = FlareSources.ghosts(lens.id, Math.round(p.ghosts), p.halo, p.coat, p.fNumber)
+            return mapOf("uRes" to res, "uAspect" to aspect, "uSrcN" to sn, "uSrc" to UArr(4, sa), "uSrcCol" to UArr(3, sc),
+                "uGhostN" to gn, "uGhost" to UArr(4, ga), "uGhostCol" to UArr(3, gc),
+                // coating: a single-layer coat reflects several times more than a multicoat (Zeiss), and purple
+                "uGhosts" to p.flare * (1f + 3f * p.coat), "uHaloAmt" to (1f + 3f * p.coat), "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
+                "uRound" to L.round, "uOpen" to L.fade)
+        }
+
+        /** Sunstar, streak and near-source glare per light (final.frag lightsFx). */
+        fun lightUniforms(p: LensParams, L: LensMath.U, src: List<FlareSources.Src>): Map<String, Any> {
+            val (sn, sa, sc) = FlareSources.uniforms(src)
+            return mapOf("uLightN" to sn, "uLight" to UArr(4, sa), "uLightCol" to UArr(3, sc),
+                "uStars" to L.starAmt, "uStarN" to L.starN, "uStarLen" to L.starLen,
+                // spikes run at right angles to the blade edges: an even-bladed polygon's edges sit half a blade from its corners
+                "uStarRot" to (Math.toRadians(p.rot.toDouble()) + (Math.round(p.blades).let { n -> if (n >= 4 && n % 2 == 0) Math.PI / n else 0.0 })).toFloat(),
+                "uStreak" to p.streak)
+        }
     }
 
     /** Free the big full-resolution targets after an export. */

@@ -171,6 +171,9 @@ class LiveRenderer(
     /** Without an NPU (depth on the CPU: Exynos, Tensor...) the next depth waits as long as the last one took, so the
      *  camera, the UI and the HDR merge keep half the CPU. */
     @Volatile private var nextDepthNs = 0L
+    private var liveSources: List<FlareSources.Src> = emptyList()
+    private var liveSrcAge = 0
+    private fun flareFx(p: LensParams) = p.flare > 0f || p.halo > 0f || p.stars > 0f || p.streak > 0f || p.haze > 0f
     private var latencyNs = 120e6; private var periodNs = 120e6; private var lastDepthDone = 0L
     private var frames = 0; private var lastStat = System.nanoTime()
 
@@ -243,7 +246,8 @@ class LiveRenderer(
         for ((n, v) in u) {
             val loc = glGetUniformLocation(p, n); if (loc < 0) continue
             when (v) { is Int -> glUniform1i(loc, v); is Float -> glUniform1f(loc, v)
-                is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); 3 -> glUniform3f(loc, v[0], v[1], v[2]); else -> glUniform2f(loc, v[0], v[1]) } }
+                is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); 3 -> glUniform3f(loc, v[0], v[1], v[2]); else -> glUniform2f(loc, v[0], v[1]) }
+                is UArr -> if (v.n == 4) glUniform4fv(loc, v.v.size / 4, v.v, 0) else glUniform3fv(loc, v.v.size / 3, v.v, 0) }
         }
         glDrawArrays(GL_TRIANGLES, 0, 3)
     }
@@ -472,7 +476,7 @@ class LiveRenderer(
         pass("bokeh", bok.fbo, RW, RH, listOf("uSrc" to prep.id, "uTileMax" to t1.id), mapOf(
             "uRes" to res, "uTaps" to 64, "uSeed" to 1.7f, "uBlades" to pp.blades, "uRot" to Math.toRadians(pp.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp,
-            "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze, "uAstig" to pp.astig))
+            "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze) + GlRenderer.bokehShape(L))
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
@@ -480,14 +484,21 @@ class LiveRenderer(
         val b3 = target("bloom3", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("blur", b2.fbo, bw, bh, listOf("uSrc" to b1.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
         pass("blur", b3.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        // light sources for the flare: a small read-back every 4th frame (they move slowly; the read-back stalls the GPU)
+        if (flareFx(pp) && (liveSrcAge++ % 4 == 0)) liveSources = try {
+            glBindFramebuffer(GL_FRAMEBUFFER, b1.fbo)
+            val bb = ByteBuffer.allocateDirect(bw * bh * 16).order(ByteOrder.nativeOrder())
+            glReadPixels(0, 0, bw, bh, GL_RGBA, GL_FLOAT, bb)
+            val f = FloatArray(bw * bh * 4); bb.asFloatBuffer().get(f); FlareSources.find(f, bw, bh)
+        } catch (_: Throwable) { emptyList() } else if (!flareFx(pp)) liveSources = emptyList()
         val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
-        pass("flare", fl.fbo, bw, bh, listOf("uBright" to b1.id, "uSoft" to b3.id, "uHBlur" to b2.id), GlRenderer.flareUniforms(pp, L, bres, RW.toFloat() / RH))
+        pass("flare", fl.fbo, bw, bh, emptyList(), GlRenderer.flareUniforms(l, pp, L, bres, RW.toFloat() / RH, liveSources))
         val v = viewTarget()
-        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0)), mapOf(
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id), mapOf(
             "uSimAmt" to (if (pp.sim > 0) pp.simAmt else 0f), "uChrome" to pp.chrome, "uChromeBlue" to pp.chromeBlue,
             "uFlareAmt" to (if (l.isNative) 0f else 1f), "uHaze" to pp.haze, "uWarm" to pp.warm, "uDistort" to L.distortK,
-            "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to pp.bloom,
-            "uVignette" to L.vignette, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f))
+            "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to L.bloom,
+            "uVignette" to L.vignette, "uVigNat" to L.vigNat, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f) + GlRenderer.lightUniforms(pp, L, liveSources))
         present(v)
     }
 

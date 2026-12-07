@@ -16,22 +16,31 @@ void main() {
                    + texture(uSrc, uv + vec2(-t.x, t.y)).rgb + texture(uSrc, uv + vec2(t.x, t.y)).rgb);
     vec3 sc = 0.25 * (texture(uSharp, uv + vec2(-t.x, -t.y)).rgb + texture(uSharp, uv + vec2(t.x, -t.y)).rgb
                     + texture(uSharp, uv + vec2(-t.x, t.y)).rgb + texture(uSharp, uv + vec2(t.x, t.y)).rgb);
-    // mean of the top two channels: saturated colours (one channel at 1) aren't lights
-    float l = 0.5 * (max(max(sc.r, sc.g), sc.b) + max(min(sc.r, sc.g), min(max(sc.r, sc.g), sc.b)));
+    // brightest channel: warm / coloured lights clip in one or two channels (sodium, tungsten, LED); large saturated
+    // surfaces are kept out by the isolation test below, not by the colour
+    float l = max(max(sc.r, sc.g), sc.b);
     // surround: two rings (16 and 40 px at the 1440 px preview; resolution-relative). A light source is brighter
     // than (nearly) every probe - a ring average counted the edges of large blown surfaces, which then threw ghosts, haze and
     // bloom. Ghosts are double reflections off coated surfaces (product of two small reflectances), visible only
     // from sources far above white: small lights, not a sunlit wall that is barely clipped.
     float s = max(uRes.x, uRes.y) / 360.0;
-    // 3rd-brightest of 16 probes: a cluster of two or three lights still counts, an edge of a large area does not
-    vec3 top = vec3(0.0);
-    for (int i = 0; i < 16; i++) {
-        float a = float(i / 2) * 0.785398 + 0.39;
-        vec2 d = vec2(cos(a), sin(a)) * s / uRes * (i % 2 == 0 ? 4.0 : 10.0);
-        float v = luma(texture(uSharp, uv + d).rgb);
-        top = v > top.x ? vec3(v, top.xy) : v > top.y ? vec3(top.x, v, top.y) : vec3(top.xy, max(top.z, v));
+    // Isolation at several ring radii (3 .. 32 quarter-res px at 1440, i.e. 12 .. 128 px: from just outside a small
+    // street light to a sun disc ~9% of the frame wide): a light is brighter than (nearly) every probe on SOME ring.
+    // 3rd-brightest of 12 probes: a cluster of two or three lights still counts, an edge of a large area does not.
+    // A blown wall or window larger than the biggest ring is never isolated.
+    float iso = 0.0;
+    float lc = luma(sc);
+    for (int r = 0; r < 4; r++) {
+        float rad = s * 3.0 * pow(2.2, float(r));
+        vec3 top = vec3(0.0);
+        for (int i = 0; i < 12; i++) {
+            float a = float(i) * 0.5236 + 0.26 * float(r);
+            float v = luma(texture(uSharp, uv + vec2(cos(a), sin(a)) * rad / uRes).rgb);
+            top = v > top.x ? vec3(v, top.xy) : v > top.y ? vec3(top.x, v, top.y) : vec3(top.xy, max(top.z, v));
+        }
+        iso = max(iso, smoothstep(0.1, 0.3, lc - top.z));
     }
-    float ring = top.z;
-    float hot = smoothstep(0.85, 1.0, l) * smoothstep(0.1, 0.3, l - ring);
-    o = vec4(max(c - 1.0, 0.0) * 0.6, hot);
+    float hot = smoothstep(0.85, 1.0, l) * iso;
+    // rgb: energy above white plus the light's own colour where it is a light (bloom, and the sources' colour)
+    o = vec4(max(c - 1.0, 0.0) * 0.6 + hot * sc / max(l, 1e-4), hot);
 }

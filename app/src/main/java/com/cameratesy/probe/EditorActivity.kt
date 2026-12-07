@@ -33,6 +33,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -75,6 +76,8 @@ class EditorActivity : Activity() {
     private var renderer: GlRenderer? = null
     private var focusUv = floatArrayOf(0.5f, 0.5f)
     private var lastFrame: Bitmap? = null
+    private lateinit var uiRoot: FrameLayout
+    private var info: InfoPanel? = null
     private var lastRenderMs = 0L
     // Adaptive quality: render every frame at full quality unless full-quality frames prove too slow.
     private val fullTaps = 288
@@ -265,6 +268,7 @@ class EditorActivity : Activity() {
                 lastRenderMs = f.ms
                 if (taps == fullTaps && params.view == 0) fullMs = f.ms
                 ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate() }
+                renderInfo(f.bitmap, taps)
             } catch (t: Throwable) { setPill("Render error: ${t.message}") }
             synchronized(renderLock) {
                 if (generation == gen) {
@@ -285,6 +289,7 @@ class EditorActivity : Activity() {
                 if (r != null && l != null) {
                     val f = r.render(l, params.copy(), phoneEq, fullTaps)
                     if (params.view == 0) fullMs = f.ms
+                    renderInfo(f.bitmap, fullTaps)
                     synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap) } }
                 }
             } finally {
@@ -347,6 +352,7 @@ class EditorActivity : Activity() {
 
     private fun buildUi() {
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        uiRoot = root
         // context-aware backdrop: the photo itself, heavily blurred and dimmed, fills every empty area
         backdrop = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -562,6 +568,130 @@ class EditorActivity : Activity() {
         else -> emptyList()
     }
 
+    // ------------------------------------------------------------------ effect infograph
+
+    /** Blur radius (px of the preview's long side) at a uv of the current image, from the depth map. */
+    private fun cocAt(u: Float, v: Float): Float {
+        val d = depth ?: return 0f; val l = lens ?: return 0f; val pv = preview ?: return 0f
+        val L = LensMath.uniforms(l, params, phoneEq, max(pv.width, pv.height))
+        val x = (u * (d.w - 1)).toInt().coerceIn(0, d.w - 1); val y = (v * (d.h - 1)).toInt().coerceIn(0, d.h - 1)
+        val D = min(d.uDK * params.depthScale / max(d.norm[y * d.w + x], 1e-6f), params.farClip)
+        return abs(L.cocK * params.focusD * (1f / params.focusD - 1f / D))
+    }
+
+    private fun openInfo(c: Ctl) {
+        val pv = preview ?: return
+        info?.let { uiRoot.removeView(it) }
+        val inf = EffectInfo.all[c.label] ?: EffectInfo.Info("", EffectInfo.Where.WHOLE)
+        val roi = try { EffectInfo.roi(inf.where, pv, ::cocAt, renderer?.lightSources ?: emptyList(), focusUv) }
+                  catch (t: Throwable) { EffectInfo.Roi(RectF(0f, 0f, 1f, 1f)) }
+        val panel = InfoPanel(c, inf, roi)
+        info = panel
+        uiRoot.addView(panel, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        lastFrame?.let { if (roi.rect.width() >= 0.999f && roi.rect.height() >= 0.999f) panel.setImage(it) }
+        requestRender()
+    }
+
+    private fun closeInfo() {
+        info?.let { uiRoot.removeView(it) }; info = null
+        work.execute { try { renderer?.trim() } catch (_: Throwable) {} }
+        selectTab(currentTab)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() { if (info != null) closeInfo() else @Suppress("DEPRECATION") super.onBackPressed() }
+
+    /**
+     * After a render (work thread): the infograph's view - the area of the full-resolution photo it zooms on, rendered
+     * on its own at that density (renderCrop) with a margin for blur that reaches in from outside, then cut to the area.
+     */
+    private fun renderInfo(frame: Bitmap, taps: Int) {
+        val panel = info ?: return; val r = renderer ?: return; val l = lens ?: return; val fo = full ?: return
+        val roi = panel.roi.rect
+        if (params.view != 0 || (roi.width() >= 0.999f && roi.height() >= 0.999f)) { ui.post { if (info === panel) panel.setImage(frame) }; return }
+        try {
+            val L = max(fo.width, fo.height).toFloat()
+            val mx = 0.05f * L / fo.width; val my = 0.05f * L / fo.height
+            val x0 = (max(0f, roi.left - mx) * fo.width).toInt(); val y0 = (max(0f, roi.top - my) * fo.height).toInt()
+            val x1 = (min(1f, roi.right + mx) * fo.width).toInt(); val y1 = (min(1f, roi.bottom + my) * fo.height).toInt()
+            var crop = Bitmap.createBitmap(fo, x0, y0, max(8, x1 - x0), max(8, y1 - y0))
+            val maxPx = 1600
+            if (max(crop.width, crop.height) > maxPx) {
+                val k = maxPx.toFloat() / max(crop.width, crop.height)
+                crop = Bitmap.createScaledBitmap(crop, max(8, (crop.width * k).toInt()), max(8, (crop.height * k).toInt()), true)
+            }
+            val fr = floatArrayOf(x0.toFloat() / fo.width, y0.toFloat() / fo.height, (x1 - x0).toFloat() / fo.width, (y1 - y0).toFloat() / fo.height)
+            val out = r.renderCrop(l, params.copy(), phoneEq, crop, fr, taps).bitmap
+            val ix0 = (((roi.left - fr[0]) / fr[2]) * out.width).toInt().coerceIn(0, out.width - 2)
+            val iy0 = (((roi.top - fr[1]) / fr[3]) * out.height).toInt().coerceIn(0, out.height - 2)
+            val iw = ((roi.width() / fr[2]) * out.width).toInt().coerceIn(1, out.width - ix0)
+            val ih = ((roi.height() / fr[3]) * out.height).toInt().coerceIn(1, out.height - iy0)
+            val inner = Bitmap.createBitmap(out, ix0, iy0, iw, ih)
+            ui.post { if (info === panel) panel.setImage(inner) }
+        } catch (t: Throwable) { AppLog.log(this, "Infograph render failed: ${t.message}") }
+    }
+
+    /** Full-screen infograph: the zoomed, live-rendered area, where it is on the photo, the control, the explanation. */
+    private inner class InfoPanel(val c: Ctl, val inf: EffectInfo.Info, val roi: EffectInfo.Roi) : FrameLayout(this@EditorActivity) {
+        private val zoom = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
+        private val map = ImageView(context).apply { scaleType = ImageView.ScaleType.FIT_XY; alpha = 0.92f }
+        private val valueText = text("", 12f, accent, true).apply { typeface = Typeface.MONOSPACE; gravity = Gravity.CENTER }
+        fun setImage(b: Bitmap) { zoom.setImageBitmap(b) }
+
+        init {
+            setBackgroundColor(Color.argb(245, 12, 12, 14))
+            isClickable = true
+            val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL; setPadding((14 * dp).toInt(), (34 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt()) }
+            val head = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            head.addView(text(c.label, 17f, Color.WHITE, true), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            head.addView(text("✕", 20f, Color.WHITE, true).apply { setPadding((16 * dp).toInt(), (4 * dp).toInt(), (6 * dp).toInt(), (4 * dp).toInt()); setOnClickListener { closeInfo() } })
+            col.addView(head)
+            val zoomBox = FrameLayout(context)
+            zoomBox.addView(zoom, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            // where on the photo: a thumbnail with the zoomed area outlined
+            preview?.let { pv ->
+                val tw = 150; val th = max(1, tw * pv.height / pv.width)
+                val tb = Bitmap.createScaledBitmap(pv, tw, th, true).copy(Bitmap.Config.ARGB_8888, true)
+                val cv = Canvas(tb)
+                cv.drawRect(roi.rect.left * tw, roi.rect.top * th, roi.rect.right * tw, roi.rect.bottom * th,
+                    Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent; style = Paint.Style.STROKE; strokeWidth = 3f })
+                map.setImageBitmap(tb)
+                if (roi.rect.width() < 0.999f || roi.rect.height() < 0.999f)
+                    zoomBox.addView(map, FrameLayout.LayoutParams((64 * dp).toInt(), (64 * dp * th / tw).toInt(), Gravity.TOP or Gravity.START).apply { setMargins((6 * dp).toInt(), (6 * dp).toInt(), 0, 0) })
+            }
+            col.addView(zoomBox, LinearLayout.LayoutParams(MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.42f).toInt()).apply { topMargin = (10 * dp).toInt() })
+            if (roi.note.isNotEmpty()) col.addView(text(roi.note, 11.5f, accent, false).apply { setPadding(0, (6 * dp).toInt(), 0, 0) })
+            col.addView(valueText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (6 * dp).toInt() })
+            if (c.options != null) {
+                val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                fun refresh() {
+                    row.removeAllViews(); val cur = c.getOpt(params); valueText.text = c.note(cur)
+                    for ((i, lbl) in c.options.withIndex()) row.addView(text(lbl, 11.5f, if (i == cur) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
+                        gravity = Gravity.CENTER
+                        background = roundBg(if (i == cur) Color.argb(70, 255, 255, 255) else Color.argb(60, 0, 0, 0), 10f, if (i == cur) 1 else 0, accent)
+                        setOnClickListener { c.setOpt(params, i); updateTitle(); requestRender(); refresh() }
+                    }, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
+                }
+                refresh(); col.addView(row)
+            } else {
+                val dial = ArcDial(context).apply { title = c.label; valueText = c.fmt }
+                val l = lens
+                if (c.steps != null && l != null) { val st = c.steps.invoke(l); dial.setSteps(st, c.get(params), if (c.labels.size == st.size) c.labels else st.map { fmtF(it) }) }
+                else dial.setRange(c.min, c.max, c.anchor, c.get(params), c.labels)
+                dial.onChange = { v ->
+                    c.set(params, v)
+                    if (c.label == "FOCAL CAL") depth?.let { params.focusD = it.metersAt(focusUv[0], focusUv[1]) * params.depthScale }
+                    updateTitle(); requestRender()
+                }
+                col.addView(dial, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+            }
+            val sc = ScrollView(context)
+            sc.addView(text(inf.text, 13.5f, Color.argb(225, 255, 255, 255), false).apply { setLineSpacing(0f, 1.25f); setPadding(0, (8 * dp).toInt(), 0, (8 * dp).toInt()) })
+            col.addView(sc, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(col, LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+    }
+
     private fun controlPanel(tab: String): View {
         val ctls = controls(tab)
         val sel = (subSel[tab] ?: 0).coerceIn(0, ctls.size - 1)
@@ -604,11 +734,13 @@ class EditorActivity : Activity() {
             subs.addView(LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
                 setPadding((10 * dp).toInt(), (2 * dp).toInt(), (10 * dp).toInt(), 0)
-                addView(text(k.label, 10.5f, if (i == sel) Color.WHITE else Color.argb(150, 255, 255, 255), i == sel).apply { maxLines = 1 },
+                addView(text(if (i == sel) k.label + "  ⓘ" else k.label, 10.5f, if (i == sel) Color.WHITE else Color.argb(150, 255, 255, 255), i == sel).apply { maxLines = 1 },
                     LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
                 addView(View(this@EditorActivity).apply { setBackgroundColor(if (i == sel) accent else Color.TRANSPARENT) },
                     LinearLayout.LayoutParams((16 * dp).toInt(), (2 * dp).toInt()).apply { topMargin = (4 * dp).toInt() })
-                setOnClickListener { subSel[tab] = i; selectTab(tab) }
+                // tap a name to pick that control; tap the picked one again (or long-press any) for its infograph
+                setOnClickListener { if (i == sel) openInfo(k) else { subSel[tab] = i; selectTab(tab) } }
+                setOnLongClickListener { openInfo(k); true }
             })
         }
         val subScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(subs) }

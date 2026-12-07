@@ -33,6 +33,13 @@ uniform float uRange;       // FOCUS RANGE: half-width of the sharp zone, as a f
 uniform float uFieldSoft;   // px of blur at the frame corner for in-focus subjects (coma/field curvature)
 uniform float uDiffPx;      // diffraction blur radius px (Airy, grows with f-number)
 out vec4 o;
+// Crop rendering (effect infograph): this target is the part uFrame (x, y, w, h in frame uv) of the frame, whose full
+// size at this pixel density is uFrameRes. Unset (0): the target is the whole frame.
+uniform vec4 uFrame;
+uniform vec2 uFrameRes;
+vec4 frameRect() { return uFrame.z > 0.0 ? uFrame : vec4(0.0, 0.0, 1.0, 1.0); }
+vec2 frameRes() { return uFrameRes.x > 0.0 ? uFrameRes : uRes; }
+vec2 toFrame(vec2 uv) { vec4 F = frameRect(); return F.xy + uv * F.zw; }
 
 vec3 phoneDelta(vec2 uv, vec3 c) {
     vec2 q = (0.5 + (uv - 0.5) / uPhoneCrop) * uPhoneRes - 0.5;
@@ -54,8 +61,9 @@ vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     vec3 c = texture(uImage, uv).rgb;
+    vec2 fu = toFrame(uv);              // position in the whole frame (depth, field, phone look)
 
-    vec2 dp = uv * uDepthRes - 0.5;
+    vec2 dp = fu * uDepthRes - 0.5;
     vec2 base = floor(dp);
     float wsum = 0.0, isum = 0.0;
     for (int j = -1; j <= 2; j++) {
@@ -79,13 +87,14 @@ void main() {
     float dEff = sign(dInv) * max(abs(dInv) - band, 0.0);
     float coc = clamp(uCocK * uFocusD * dEff, -uMaxCoc, uMaxCoc);
     // Off-axis aberrations and diffraction add a blur floor in quadrature (even for in-focus subjects).
-    vec2 fq = (uv * 2.0 - 1.0) * vec2(uRes.x / uRes.y, 1.0) / length(vec2(uRes.x / uRes.y, 1.0));
+    vec2 FR = frameRes();
+    vec2 fq = (fu * 2.0 - 1.0) * vec2(FR.x / FR.y, 1.0) / length(vec2(FR.x / FR.y, 1.0));
     float floorPx = length(vec2(uFieldSoft * dot(fq, fq), uDiffPx));
     if (floorPx > 0.01) coc = (coc < 0.0 ? -1.0 : 1.0) * sqrt(coc * coc + floorPx * floorPx);
 
     // PHONE LOOK: add the phone's large-scale difference (detail stays the RAW's); tiny differences are left alone
     if (uPhoneAmt > 0.0) {
-        vec3 d = phoneDelta(uv, c);
+        vec3 d = phoneDelta(fu, c);
         d *= smoothstep(0.02, 0.06, max(abs(d.r), max(abs(d.g), abs(d.b))));
         c = clamp(c + uPhoneAmt * d, 0.0, 1.0);
     }
@@ -102,30 +111,39 @@ void main() {
     }
     // "Clipped" uses the mean of the top two channels: a blown light (white or warm) has both high, while a saturated
     // colour (sunlit red fabric: R at 1, G/B low) has one - boosting that and clipping per channel turned red to white.
-    float m = 0.5 * (max(max(c.r, c.g), c.b) + max(min(c.r, c.g), min(max(c.r, c.g), c.b)));
+    // Brightest channel: warm and coloured lights (tungsten, sodium, LED) clip in one or two channels. Large saturated
+    // surfaces (sunlit red fabric) are excluded by the isolation test below, not by colour.
+    float m = max(max(c.r, c.g), c.b);
     // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
     // glints keep their original value, so sharp areas never glow or sparkle.
     float defocus = smoothstep(1.5, 8.0, abs(coc));
     // Only real lights (a near-clipped spot clearly brighter than its surround), not whole blown walls/windows:
     // the old gate boosted every clipped area, which washed out bright scenes.
-    float boost = uHighlights * defocus * pow(smoothstep(0.88, 1.0, m), 3.0);
+    float boost = uHighlights * defocus * smoothstep(0.86, 0.98, m);
     if (boost > 0.0) {
         // A light is small: brighter than (nearly) every probe on two rings around it (10 and 24 px at the 1440 px preview,
         // scaled so export matches). An average let the borders of big blown areas (sunlit fabric, walls) pass,
         // which boosted a band along every edge and melted whole surfaces into white.
-        vec2 rr = 10.0 * max(uRes.x, uRes.y) / 1440.0 / uRes;
-        // 3rd-brightest of 16 probes: up to two neighbouring lights (string lights) are allowed, while any edge or
-        // corner of a large bright area covers 4+ probes.
-        vec3 top = vec3(0.0);
+        vec2 rr = 10.0 * max(FR.x, FR.y) / 1440.0 / uRes;
+        // Isolation on two rings (10 and 24 px at the 1440 px preview): 2nd-brightest of 8 probes per ring, so one or two
+        // neighbouring lights (string lights) are allowed while any edge or corner of a large bright area covers more.
+        // A light isolated already on the inner ring is a pinpoint; only on the outer one, a larger glowing spot.
+        vec2 tS = vec2(0.0), tL = vec2(0.0);
         for (int i = 0; i < 16; i++) {
             float a = float(i / 2) * 0.785398 + 0.39;
-            vec2 d = vec2(cos(a), sin(a)) * rr * (i % 2 == 0 ? 1.0 : 2.4);
+            bool inner = i % 2 == 0;
+            vec2 d = vec2(cos(a), sin(a)) * rr * (inner ? 1.0 : 2.4);
             float v = dot(texture(uImage, uv + d).rgb, vec3(0.2126, 0.7152, 0.0722));
-            top = v > top.x ? vec3(v, top.xy) : v > top.y ? vec3(top.x, v, top.y) : vec3(top.xy, max(top.z, v));
+            if (inner) tS = v > tS.x ? vec2(v, tS.x) : vec2(tS.x, max(tS.y, v));
+            else tL = v > tL.x ? vec2(v, tL.x) : vec2(tL.x, max(tL.y, v));
         }
-        float ring = top.z;
-        float isolated = smoothstep(0.06, 0.22, dot(c, vec3(0.2126, 0.7152, 0.0722)) - ring);
-        lin *= 1.0 + 12.0 * boost * isolated;
+        float lc = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float isoS = smoothstep(0.06, 0.22, lc - tS.y) * smoothstep(0.06, 0.22, lc - tL.y);
+        float isoL = smoothstep(0.06, 0.22, lc - tL.y);
+        // Real lights are far above what the photo stored (a frosted bulb ~130 kcd/m2, a filament ~7 Mcd/m2, against a
+        // sky of 3-5 kcd/m2): pinpoints get up to ~70x, larger spots ~13x (spreading a light over its blur disc divides it
+        // by the disc's area)
+        lin *= 1.0 + boost * (12.0 * isoL + 60.0 * isoS);
     }
     o = vec4(lin, coc);
 }

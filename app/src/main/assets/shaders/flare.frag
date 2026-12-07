@@ -1,86 +1,62 @@
 #version 300 es
-// Lens flare from the bright (above-white) energy, quarter resolution:
-//  * ghosts: internal reflections mirrored through the optical centre, with per-channel dispersion and
-//    a coating tint (modern multicoat -> green/magenta ghosts, single coat -> amber)
-//  * halo: a ring reflection around the centre
-//  * sunstar: diffraction spikes from the aperture blades (spike count = blades if even, 2x if odd),
-//    stronger and longer as the lens is stopped down
-//  * streak: horizontal anamorphic streak (cylindrical elements)
+// Lens ghosts, quarter resolution, per detected light source (FlareSources): each ghost is a defocused image of the
+// aperture - a polygon of the lens' blades - at m * (source - centre) from the frame centre (paraxial ghost positions,
+// Lee & Eisemann 2013), its own size (shrinking as 1/N when stopping down) and coating colour. A ghost's light is
+// spread over its area, so big ghosts are faint and small ones bright (Zeiss, Blahnik & Voelker, "Reduction of
+// reflections"); wide open a ghost's light crowds to its rim (caustic), stopped down it is an even polygon. Ring entries:
+// a strongly defocused ghost seen as a thin ring / arc (HALO). Sources near the centre reflect more than at the edge.
 precision highp float;
-uniform sampler2D uBright;   // above-white energy (rgb) + point sources (a), sharp, quarter res
-uniform sampler2D uHBlur;    // horizontal-only blur of uBright: continuous, thin anamorphic streak
-uniform sampler2D uSoft;     // the same, Gaussian-blurred: ghosts are defocused images of the source
 uniform vec2 uRes;
-uniform float uGhosts;       // ghost intensity 0..1
-uniform float uGhostCount;   // 0..8
-uniform float uHalo;         // 0..1
-uniform float uCoat;         // 0 = multicoat (green/magenta), 1 = single coat (amber)
-uniform float uStars;        // spike intensity (already scaled by aperture)
-uniform float uStarN;        // number of spikes
-uniform float uStarLen;      // spike length (uv)
-uniform float uStarRot;      // radians
-uniform float uStreak;       // anamorphic streak intensity
 uniform float uAspect;       // width / height
+uniform int uSrcN;
+uniform vec4 uSrc[6];        // x, y (uv, row 0 = image top), radius (share of the long side), energy
+uniform vec3 uSrcCol[6];
+uniform int uGhostN;
+uniform vec4 uGhost[10];     // m, size (share of the long side), weight, ring
+uniform vec3 uGhostCol[10];
+uniform float uGhosts;       // GHOSTS (x coating reflectance)
+uniform float uHaloAmt;      // coating reflectance for the ring entries (HALO's own amount is the entry's weight)
+uniform float uBlades;       // 0 = round
+uniform float uRot;
+uniform float uRound;        // effective blade roundness at this aperture
+uniform float uOpen;         // 1 wide open .. 0 stopped down
 out vec4 o;
-
 const float PI = 3.14159265;
 
-// light source energy: above-white bokeh energy + detected point sources (alpha, see bright.frag)
-vec3 src(vec2 p) { vec4 b = texture(uBright, p); return b.rgb + vec3(b.a * 1.5); }
-vec3 soft(vec2 p) { vec4 b = texture(uSoft, p); return b.rgb + vec3(b.a * 12.0); }
-vec3 sampleChroma(vec2 uv, vec2 dir, float amt) {
-    return vec3(soft(uv + dir * amt).r, soft(uv).g, soft(uv - dir * amt).b);
+float polyR(vec2 u) {
+    if (uBlades < 3.0) return 1.0;
+    float seg = 2.0 * PI / uBlades;
+    float k = mod(atan(u.y, u.x) - uRot, seg) - 0.5 * seg;
+    return mix(cos(0.5 * seg) / cos(k), 1.0, uRound);
 }
 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     vec3 acc = vec3(0.0);
-
-    // ---- ghosts + halo (pseudo lens flare: sample along the line through the centre, mirrored)
-    vec2 tc = 1.0 - uv;
-    vec2 gv = (vec2(0.5) - tc) * 0.42;
-    vec2 gdir = normalize(gv + 1e-6);
-    vec3 tintA = mix(vec3(0.55, 1.0, 0.65), vec3(1.0, 0.75, 0.42), uCoat);   // greenish vs amber
-    vec3 tintB = mix(vec3(0.95, 0.55, 1.0), vec3(1.0, 0.88, 0.6), uCoat);    // magenta vs warm
-    for (int i = 0; i < 8; i++) {
-        if (float(i) >= uGhostCount) break;
-        vec2 p = tc + gv * float(i);
-        if (p.x < 0.0 || p.x > 1.0 || p.y < 0.0 || p.y > 1.0) continue;
-        float w = pow(1.0 - clamp(length(vec2(0.5) - p) / 0.7071, 0.0, 1.0), 8.0);
-        vec3 tint = mod(float(i), 2.0) < 1.0 ? tintA : tintB;
-        acc += sampleChroma(p, gdir, 0.006 + 0.003 * float(i)) * w * tint * uGhosts * 0.3;
-    }
-    vec2 hp = tc + gdir * 0.45;
-    float hw = pow(1.0 - clamp(length(vec2(0.5) - fract(hp)) / 0.7071, 0.0, 1.0), 5.0);
-    acc += sampleChroma(hp, gdir, 0.004) * hw * mix(vec3(0.7, 0.85, 1.0), vec3(1.0, 0.8, 0.55), uCoat) * uHalo * 0.12;
-
-    // ---- sunstar spikes
-    if (uStars > 0.001 && uStarN >= 2.0) {
-        int n = int(uStarN + 0.5);
-        float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        for (int k = 0; k < 22; k++) {
-            if (k >= n) break;
-            float a = uStarRot + 2.0 * PI * float(k) / float(n);
-            vec2 d = vec2(cos(a), sin(a) * uAspect);
-            for (int j = 0; j < 20; j++) {
-                float t = (float(j) + jit) / 20.0;                    // jittered: continuous spikes, no dots
-                vec2 sp = uv - d * t * uStarLen;
-                acc += src(sp) * exp(-t * 5.0) * (1.0 - t) * uStars * 0.22;
-            }
+    vec2 ar = vec2(uAspect, 1.0) / max(uAspect, 1.0);         // uv -> units of the long side
+    for (int s = 0; s < 6; s++) {
+        if (s >= uSrcN) break;
+        vec2 off = uSrc[s].xy - 0.5;
+        float E = uSrc[s].w;
+        float central = 1.0 - 0.8 * clamp(length(off * ar) / 0.6, 0.0, 1.0);
+        for (int g = 0; g < 10; g++) {
+            if (g >= uGhostN) break;
+            vec4 G = uGhost[g];
+            vec2 d = (uv - (0.5 + G.x * off)) * ar;
+            float R = G.y;
+            float r = length(d);
+            if (r > R * 1.3) continue;
+            vec2 u = r > 1e-6 ? d / r : vec2(1.0, 0.0);
+            float e = r / (R * polyR(u));
+            float shape;
+            if (G.w > 0.5) shape = exp(-(e - 1.0) * (e - 1.0) / 0.006);
+            else shape = (1.0 - smoothstep(0.9, 1.0, e)) * (1.0 + 1.6 * uOpen * e * e * e * e);
+            // energy over the ghost's area (R^2); dispersion: the edge a little red outside, blue inside
+            vec3 disp = vec3(1.0 + 0.25 * smoothstep(0.85, 1.0, e), 1.0, 1.0 + 0.25 * (1.0 - smoothstep(0.6, 0.9, e)));
+            // a disc spreads its light over its area (R^2), a thin ring around its circumference (R)
+            float k = G.w > 0.5 ? uHaloAmt * 2e-4 / R : uGhosts * 5e-6 / (R * R);
+            acc += k * E * central * G.z * shape * uGhostCol[g] * uSrcCol[s] * disp;
         }
-    }
-
-    // ---- anamorphic horizontal streak (blue)
-    if (uStreak > 0.001) {
-        float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-        vec3 s = vec3(0.0);
-        for (int j = 0; j < 64; j++) {
-            float t = (float(j) + jit) / 32.0 - 1.0;              // -1..1, jittered: a continuous line
-            vec4 hb = texture(uHBlur, uv + vec2(t * 0.35, 0.0));
-            s += (hb.rgb + vec3(hb.a * 4.0)) * exp(-abs(t) * 5.0);
-        }
-        float l = dot(s, vec3(0.299, 0.587, 0.114));
-        acc += vec3(0.35, 0.6, 1.0) * l * uStreak * 0.12;
     }
     o = vec4(acc, 1.0);
 }

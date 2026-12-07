@@ -7,14 +7,24 @@ uniform sampler2D uBloom;
 uniform vec2 uRes;
 uniform float uLateral;      // -1..1 lateral chromatic aberration
 uniform float uBloomAmt;     // 0..1
-uniform float uVignette;     // 0..1
+uniform float uVignette;     // optical vignetting at the corner, EV (LensMath)
+uniform float uVigNat;       // tan^2 of the lens' half-diagonal angle: natural cos^4 falloff
 uniform float uGrain;        // 0..1
 uniform float uSeed;
 uniform sampler2D uFlare;    // flare (ghosts, halo, sunstars, streak), quarter res
 uniform float uFlareAmt;
 uniform float uHaze;         // veiling glare (contrast loss from internal scatter)
 uniform float uWarm;         // coating warmth 0..1
-uniform float uDistort;      // radial distortion k (+ barrel, - pincushion)
+// Light sources (FlareSources): x, y (frame uv), radius (share of the long side), energy; colour
+uniform int uLightN;
+uniform vec4 uLight[6];
+uniform vec3 uLightCol[6];
+uniform float uStars;        // sunstar strength (LensMath: stopped down, straight blades)
+uniform float uStarN;        // spikes: blades if even, 2 x blades if odd
+uniform float uStarRot;      // spike angle (at right angles to the blade edges)
+uniform float uStarLen;      // visible spike length, share of the long side, for an energy-4 source
+uniform float uStreak;       // anamorphic streak
+uniform float uDistort;      // published distortion / 100 (+ barrel, - pincushion), as SMIA TV distortion (Imatest, LensTip)
 uniform float uFlipY;   // 1 when drawing straight to the window
 // Film simulation: 32^3 LUT stored as a 1024x32 strip (blue slice along x), sRGB in -> sRGB out.
 // Built by tools/filmsim/build_luts.py (relative to Fuji Provia, from abpy/FujifilmCameraProfiles, CC BY-NC-SA 4.0).
@@ -38,6 +48,15 @@ uniform float uSrcPx;        // source pixels per output pixel
 uniform vec2 uGrainArea;     // correlation area (px^2) of the luma / chroma grain
 uniform float uNoiseAmt;     // 0 = off
 out vec4 o;
+// Crop rendering (effect infograph): this target is the part uFrame (x, y, w, h in frame uv) of the frame, whose full
+// size at this pixel density is uFrameRes. Unset (0): the target is the whole frame.
+uniform vec4 uFrame;
+uniform vec2 uFrameRes;
+vec4 frameRect() { return uFrame.z > 0.0 ? uFrame : vec4(0.0, 0.0, 1.0, 1.0); }
+vec2 frameRes() { return uFrameRes.x > 0.0 ? uFrameRes : uRes; }
+vec2 toFrame(vec2 uv) { vec4 F = frameRect(); return F.xy + uv * F.zw; }
+// The whole frame's prep (mean luminance for HAZE, glow for BLOOM); the same texture as uSrc unless rendering a crop.
+uniform sampler2D uFrameSrc;
 
 // Soft transparent edges when drawing to the camera screen (window origin is bottom-left).
 uniform vec2 uFade;      // (bottom, top) fade heights as a fraction of the view; 0 = none
@@ -67,8 +86,12 @@ vec4 smoothFetch(vec2 uv, float coc) {
         float ang = float(i) * 2.39996;
         vec2 q = uv + vec2(cos(ang), sin(ang)) * rad * sqrt(t) / uRes;
         float cn = texture(uSrc, q).a;
-        float w = (1.0 - smoothstep(0.15, 0.35, abs(cn - coc) / a)) * step(0.0, cn * coc);
-        acc += w * texture(uBokeh, q).rgb; wsum += w; w2 += w * w;
+        vec3 cq = texture(uBokeh, q).rgb;
+        // only similar colours: the blotches are faint, the edge of a bright bokeh disc is not (real discs are hard-edged,
+        // 10-90% edge ~3-6% of the radius on LensTip crops)
+        vec3 dc = cq - c; float sc = 0.08 * (dot(c, vec3(0.333)) + 0.03);
+        float w = (1.0 - smoothstep(0.15, 0.35, abs(cn - coc) / a)) * step(0.0, cn * coc) * exp(-dot(dc, dc) / (sc * sc));
+        acc += w * cq; wsum += w; w2 += w * w;
     }
     float t = smoothstep(1.5, 6.0, a);
     // mix of the pixel and a weighted mean that contains it (weight 1): independent neighbours, same grain left
@@ -100,6 +123,68 @@ vec3 shoulder(vec3 x) {
 }
 vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 
+// Per-source effects at full resolution: sunstar (diffraction at the blade edges: a spike at right angles to each edge,
+// intensity falling as 1/r^2 along it, red reaching a little further than blue), anamorphic streak (thin horizontal
+// line, long tail), and veiling glare near the source (falling as 1/r^2). Pixels of the frame at this density.
+vec3 lightsFx(vec2 fu, vec2 FR) {
+    vec3 acc = vec3(0.0);
+    float L = max(FR.x, FR.y);
+    vec2 p = fu * FR;
+    for (int s = 0; s < 6; s++) {
+        if (s >= uLightN) break;
+        vec2 v = p - uLight[s].xy * FR;
+        float E = uLight[s].w; float rs = uLight[s].z * L; vec3 sc = uLight[s].w > 0.0 ? uLightCol[s] : vec3(0.0);
+        float r = length(v);
+        if (uStars > 0.001 && uStarN >= 2.0) {
+            vec3 len = uStarLen * L * sqrt(E / 4.0) * vec3(1.08, 1.0, 0.92);
+            float w = max(0.6, L / 2400.0);
+            int n = int(uStarN + 0.5);
+            for (int k = 0; k < 22; k++) {
+                if (k >= n) break;
+                float a = uStarRot + 6.2831853 * float(k) / float(n);
+                vec2 dir = vec2(cos(a), sin(a));
+                float along = dot(v, dir);
+                if (along <= 0.0) continue;
+                float perp = abs(v.x * dir.y - v.y * dir.x);
+                float wid = w * (1.0 + 1.5 * along / len.g);
+                vec3 r0 = 0.12 * len;
+                acc += uStars * 0.9 * sc * exp(-perp * perp / (wid * wid)) / (1.0 + (along / r0) * (along / r0)) * smoothstep(0.3 * rs, rs, along);
+            }
+        }
+        if (uStreak > 0.001) {
+            float th = max(0.7, L / 1800.0);
+            acc += uStreak * 0.6 * sqrt(min(E, 16.0)) * vec3(0.35, 0.6, 1.0) * exp(-v.y * v.y / (th * th)) / pow(1.0 + abs(v.x) / (0.03 * L), 1.3);
+        }
+        if (uHaze > 0.001) acc += uHaze * 0.05 * min(E, 16.0) * sc * vec3(0.95, 1.0, 1.08) / (1.0 + (r / (0.1 * L)) * (r / (0.1 * L)));
+    }
+    return acc;
+}
+
+// FILM GRAIN, sized and scaled as on film (datasheet diffuse RMS granularity, Selwyn's law sigma ~ 1/aperture):
+// GRAIN film 1 = Tri-X 400 (RMS 17) ~ sigma 0.07 per pixel at mid-grey on a 4000 px frame, proportionally less per pixel
+// on smaller outputs (the same grain, averaged), so preview and export look alike. Grain clumps ~8 um on a 36 mm frame
+// (~4500 px): above that the grain is spatially correlated over several pixels. Mid-tones strongest, none in clipped
+// white or black; colour film grain is mostly common to the three layers (correlation ~0.75), blue noisier (Kodak VISION3
+// data, Portra scans). Keyed to frame pixels, so a crop shows the same statistics as the whole.
+float gauss3(vec2 q) { return (hash(q) + hash(q * 1.37 + 11.3) + hash(q.yx * 0.71 + 5.1) - 1.5) * 2.0; }
+float gridNoise(vec2 q, float salt) {
+    vec2 i = floor(q), t = q - i; t = t * t * (3.0 - 2.0 * t);
+    return mix(mix(gauss3(i + salt), gauss3(i + vec2(1.0, 0.0) + salt), t.x), mix(gauss3(i + vec2(0.0, 1.0) + salt), gauss3(i + 1.0 + salt), t.x), t.y) * 1.6;
+}
+vec3 filmGrain(vec2 fu, vec2 FR, vec3 s) {
+    float L = max(FR.x, FR.y), Lc = 4500.0;
+    vec2 px = floor(fu * FR) + uSeed;
+    vec3 n;
+    if (L > Lc) {                                    // finer than the grain: interpolated grain cells
+        vec2 q = fu * FR * (Lc / L);
+        n = vec3(gridNoise(q, 0.0), gridNoise(q, 37.0), gridNoise(q, 71.0));
+    } else n = vec3(gauss3(px), gauss3(px + 17.0), gauss3(px + 43.0));
+    vec3 g = 0.866 * vec3(n.x) + 0.5 * vec3(n.y, n.z, 0.5 * (n.y + n.z)) * vec3(1.0, 1.0, 1.3);
+    float sigma = uGrain * 0.07 * min(L, Lc) / 4000.0;
+    float l = clamp(dot(s, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    return g * sigma * pow(clamp(4.0 * l * (1.0 - l), 0.0, 1.0), 0.7);
+}
+
 vec3 lutOf(sampler2D L, vec3 c) {
     c = clamp(c, 0.0, 1.0);
     float b = c.b * 31.0; float b0 = floor(b); float b1 = min(b0 + 1.0, 31.0);
@@ -110,42 +195,77 @@ vec3 lutOf(sampler2D L, vec3 c) {
 }
 vec3 lut(vec3 c) { return lutOf(uLut, c); }
 
-// Colour Chrome: lower the luminance of saturated colours while keeping their chroma (Fortia-style depth).
+// Colour Chrome (Fujifilm): saturated colours get darker, deeper tones while their chroma stays - fitted to Fujifilm's
+// own on/off samples in CIELAB: Color Chrome Effect Strong dL* = -0.2 max(0, C* - 10) (1 - L*/100) (reds, oranges,
+// yellows, greens; blues untouched), Weak half; Color Chrome FX Blue Strong dL* = -0.35 max(0, C* - 5) for blue hues
+// (h 230-310), Weak half (~ -20% / -35% of Y on a saturated sky). Lightness changes, a* b* stay. [c] sRGB-encoded.
 vec3 colorChrome(vec3 c) {
-    float mx = max(max(c.r, c.g), c.b), mn = min(min(c.r, c.g), c.b);
-    float sat = mx > 1e-4 ? (mx - mn) / mx : 0.0;
-    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
-    float blue = smoothstep(0.04, 0.25, c.b - max(c.r, c.g));
-    float k = 0.12 * uChrome * smoothstep(0.35, 0.8, sat) + 0.14 * uChromeBlue * blue * smoothstep(0.2, 0.6, sat);
-    return c - vec3(l * k);          // shifts luminance only: the chroma vector (c - l) is unchanged
+    vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
+    vec3 xyz = mat3(0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505) * lin;
+    vec3 t = xyz / vec3(0.9505, 1.0, 1.089);
+    vec3 f = mix(t / 0.12842 + 0.13793, pow(max(t, vec3(0.0)), vec3(1.0 / 3.0)), step(0.008856, t));
+    float L = 116.0 * f.y - 16.0, A = 500.0 * (f.x - f.y), B = 200.0 * (f.y - f.z);
+    float C = length(vec2(A, B));
+    float h = degrees(atan(B, A)); if (h < 0.0) h += 360.0;
+    float blue = smoothstep(215.0, 235.0, h) * (1.0 - smoothstep(300.0, 320.0, h));
+    float dL = -uChrome * 0.2 * max(0.0, C - 10.0) * (1.0 - L / 100.0) * (1.0 - blue)
+               - uChromeBlue * 0.35 * max(0.0, C - 5.0) * blue;
+    if (dL > -1e-3 || L <= 0.0) return c;
+    float Ln = max(L + dL, 0.0);
+    float fy = (Ln + 16.0) / 116.0;
+    float Y = fy > 0.2069 ? fy * fy * fy : (fy - 0.13793) * 0.12842;
+    lin *= Y / max(xyz.y, 1e-6);                  // same chromaticity, lower luminance
+    return mix(lin * 12.92, 1.055 * pow(max(lin, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, lin));
 }
 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     if (uFlipY > 0.5) uv.y = 1.0 - uv.y;
-    // radial distortion (barrel/pincushion), scaled so the frame stays filled
+    vec4 F = frameRect(); vec2 FR = frameRes(); float fa = FR.x / FR.y;
+    vec2 fu = toFrame(uv);
+    // radial distortion (barrel/pincushion), scaled so the frame stays filled; in frame coordinates
     if (abs(uDistort) > 1e-4) {
-        vec2 d = (uv - 0.5) * vec2(uRes.x / uRes.y, 1.0);
-        float r2 = dot(d, d) / dot(vec2(0.5 * uRes.x / uRes.y, 0.5), vec2(0.5 * uRes.x / uRes.y, 0.5));
-        uv = 0.5 + (uv - 0.5) * (1.0 + uDistort * r2) / (1.0 + max(uDistort, 0.0));
+        vec2 d = (fu - 0.5) * vec2(fa, 1.0);
+        float r2 = dot(d, d) / dot(vec2(0.5 * fa, 0.5), vec2(0.5 * fa, 0.5));
+        // one radial coefficient that reproduces the published SMIA TV figure on this frame: k = 1.03 (A^2+1)/A^2 * D
+        // (1.44 D for 3:2, 1.56 D for 4:3; solved for Imatest's 98% box)
+        float A = max(fa, 1.0 / fa);
+        float k = uDistort * 1.03 * (A * A + 1.0) / (A * A);
+        fu = 0.5 + (fu - 0.5) * (1.0 + k * r2) / (1.0 + max(k, 0.0));
+        uv = (fu - F.xy) / F.zw;
     }
     float coc = texture(uSrc, uv).a;
-    vec2 cpos = uv - 0.5;
-    vec2 dr = cpos * uLateral * 0.006;
+    vec2 cpos = fu - 0.5;
+    // lateral CA as Imatest / LensTip measure it: red-blue separation in % of the distance from the centre; LATERAL 1 =
+    // 0.3% (worse than the worst lenses measured, ~0.2%; good lenses 0.02-0.05%)
+    vec2 dr = cpos * uLateral * 0.0015 / F.zw;
     vec4 sf = smoothFetch(uv, coc);
     vec3 col = sf.rgb; float keep = sf.a;
     if (abs(uLateral) > 1e-3) {
         col.r = smoothFetch(uv + dr, texture(uSrc, uv + dr).a).r;
         col.b = smoothFetch(uv - dr, texture(uSrc, uv - dr).a).b;
     }
-    col += uBloomAmt * 0.5 * texture(uBloom, uv).rgb;
-    col += uFlareAmt * texture(uFlare, uv).rgb;
-    col += uHaze * (0.025 + 0.35 * texture(uBloom, uv).rgb);          // veiling glare lifts shadows
-    col *= mix(vec3(1.0), vec3(1.05, 1.0, 0.9), uWarm);
-    vec2 f = cpos * vec2(uRes.x / uRes.y, 1.0) / (0.5 * length(vec2(uRes.x / uRes.y, 1.0)));
+    // BLOOM: lens glow - spherical aberration wide open sends a share of every point's light into a soft halo around it
+    // (Nikon 58/1.4 "quite a bit of glow" at f/1.4, much less by f/2: phillipreeve.net). Energy-conserving: a share of
+    // the picture is replaced by its blur (~1.5% / 4% of the frame, from the photo's own mip pyramid, the same relative
+    // size at any resolution), so bright areas bleed into dark ones and contrast drops; uBloomAmt fades as the lens is
+    // stopped down (LensMath). Lights carry more energy than an 8-bit photo holds: their bloom comes from the bright
+    // pass (colour of the light, above-white energy).
+    vec4 bl = texture(uBloom, fu);
+    float lw = log2(float(max(textureSize(uFrameSrc, 0).x, textureSize(uFrameSrc, 0).y)));
+    vec3 glow = 0.55 * textureLod(uFrameSrc, fu, lw - 6.0).rgb + 0.45 * textureLod(uFrameSrc, fu, lw - 4.6).rgb;
+    col = mix(col, glow, 0.3 * uBloomAmt) + uBloomAmt * 0.6 * bl.rgb;
+    col += uFlareAmt * (texture(uFlare, fu).rgb + lightsFx(fu, FR));
+    // HAZE: veiling glare (ISO 9358): stray light spread over the whole frame, a share of the scene's mean luminance -
+    // 0.2-2% for good lenses, up to ~10% for poor ones (HAZE 1 = 8%) - plus more near each light (lightsFx)
+    vec3 mean = textureLod(uFrameSrc, vec2(0.5), 16.0).rgb;
+    col += uHaze * 0.08 * vec3(dot(mean, vec3(0.2126, 0.7152, 0.0722))) * vec3(0.97, 1.0, 1.05);
+    // WARMTH: + a blue cut like yellowed (thoriated) glass, 1 = (1, 0.97, 0.8) ~ +40 mired; - the opposite
+    col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
+    vec2 f = cpos * vec2(fa, 1.0) / (0.5 * length(vec2(fa, 1.0)));
     float r2 = dot(f, f);
-    float cos4 = 1.0 / pow(1.0 + r2 * 0.45, 2.0);
-    col *= mix(1.0, cos4, uVignette);
+    // natural cos^4 falloff of the simulated lens and optical vignetting (corner EV, rising as r^3)
+    col *= exp2(-uVignette * r2 * sqrt(r2)) / ((1.0 + uVigNat * r2) * (1.0 + uVigNat * r2));
     vec3 s;
     if (uAbs > 0.5) {
         s = addGrain(toSrgb(col), keep);                    // the film curve does the highlight roll-off
@@ -157,9 +277,7 @@ void main() {
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }
-    float n = (hash(gl_FragCoord.xy + uSeed) + hash(gl_FragCoord.yx * 1.37 + uSeed) - 1.0);
-    float lum = dot(s, vec3(0.299, 0.587, 0.114));
-    s += n * uGrain * 0.09 * (0.35 + lum * (1.0 - lum) * 2.6);
+    if (uGrain > 0.001) s += filmGrain(fu, FR, s);
     float ea = edgeAlpha();
     o = vec4(clamp(s, 0.0, 1.0) * ea, ea);   // premultiplied
 }

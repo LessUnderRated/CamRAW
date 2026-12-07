@@ -132,7 +132,7 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   let lutT = null, baseT = null; const dir = p.abs ? 'filmsim/abs/' : 'filmsim/';   // p.abs: linear RAW develop (absolute LUTs, Provia base)
   if (p.sim) { const li = await loadImg(dir + p.sim + '.png'); lutT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
   if (p.abs) { const li = await loadImg('filmsim/abs/provia.png'); baseT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
-  const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
+  const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl, uFrameSrc: prep}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
   // p.noise: grain profile + tile from NoiseProfileTest.realPhoto (grain.json / grain.png), as GlRenderer.setNoise
   let nu = {uNoiseAmt: 0};
   if (p.noise) {
@@ -146,7 +146,7 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   pass(SH.final, fin, ft,
        {uAbs: p.abs ? 1 : 0, uSimAmt: p.sim ? (p.simAmt ?? 1) : 0, uChrome: p.chrome || 0, uChromeBlue: p.chromeBlue || 0,uRes: [W, H], uLateral: p.lateral, uBloomAmt: p.bloom,
        uFlareAmt: lens.focal > 0 ? 1 : 0, uHaze: p.haze || 0, uWarm: p.warm || 0, uDistort: L.distortK,
-       uVignette: L.vignette, uGrain: p.grain, uSeed: 3.1, ...nu});
+       uVignette: L.vignette, uVigNat: L.vigNat, uGrain: p.grain, uSeed: 3.1, ...nu});
   const px = new Uint8Array(W * H * 4); gl.readPixels(0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, px);
   const ms = performance.now() - t0;
   const oc = document.createElement('canvas'); oc.width = W; oc.height = H; const ctx = oc.getContext('2d');
