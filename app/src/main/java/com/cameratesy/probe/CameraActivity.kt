@@ -1744,6 +1744,18 @@ class CameraActivity : Activity() {
             dng.writeByteBuffer(bos, android.util.Size(inp.w, inp.h), buf, 0)
         }
         var bytes = bos.toByteArray()
+        // the centre's mean level per CFA position (black-subtracted, 0..1), to cross-check a reading of the DNG
+        val cm = DoubleArray(4); val cn = IntArray(4)
+        run {
+            val x0 = inp.w * 2 / 5; val x1 = inp.w * 3 / 5; val y0 = inp.h * 2 / 5; val y1 = inp.h * 3 / 5
+            for (y in y0 until y1 step 3) for (x in x0 until x1 step 3) {
+                val p = (y and 1) * 2 + (x and 1)
+                cm[p] += ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) / (inp.white - inp.black[p]); cn[p]++
+            }
+        }
+        AppLog.log(this, String.format(Locale.US, "DNG centre 20%% mean (0..1 per CFA position) %s · EV_capture %.2f · %s",
+            (0 until 4).joinToString("/") { "%.4f".format(Locale.US, cm[it] / maxOf(1, cn[it])) }, evCap,
+            "exp %.3f ms ISO %d".format(Locale.US, (res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6, res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)))
         var tags = ""
         if (shot != null && !evCap.isNaN()) try {
             val order = if (bytes[0] == 'I'.code.toByte()) java.nio.ByteOrder.LITTLE_ENDIAN else java.nio.ByteOrder.BIG_ENDIAN

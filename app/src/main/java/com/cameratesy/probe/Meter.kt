@@ -162,6 +162,7 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         val t0 = System.nanoTime()
         frames++
         val f = frameOf(img, res, src)
+        dump(src, res, f)
         if (kind == Kind.CAL) { calFrame(f, src); return }
         val cal = cal(src.key)
         val g = LightMeter.grid(f, cal)
@@ -191,6 +192,42 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         state = State(g, r, metered, evSet, evRender, sol, sp, src.key, false, r.note, g.evFrame, cal.yTarget, spotCells)
         if ((System.nanoTime() - t0) > 60_000_000L) log(String.format(Locale.US, "meter pass %.1f ms", (System.nanoTime() - t0) / 1e6))
         onUpdate?.invoke()
+    }
+
+    private val dumped = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    /**
+     * For calibrating from a photo: once per lens, the camera facts the meter rests on; once per lens and ISO step (1/3
+     * stop), that frame's black / white, noise profile (S, O: shot-noise and read-noise terms of the 0..1 signal; 1/S
+     * is about the electrons at full scale) and shading / WB state.
+     */
+    private fun dump(src: Source, res0: CaptureResult, f: LightMeter.Frame) {
+        val c = src.chars
+        val res = src.phys?.let { (res0 as? android.hardware.camera2.TotalCaptureResult)?.physicalCameraResults?.get(it) } ?: res0
+        if (dumped.add(src.key)) {
+            val fm = c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+            val fm2 = c.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX2)
+            fun m(x: android.hardware.camera2.params.ColorSpaceTransform?) = x?.let { t -> (0 until 9).joinToString(" ") { "%.4f".format(Locale.US, t.getElement(it % 3, it / 3).toFloat()) } } ?: "none"
+            log(String.format(Locale.US, "meter lens %s · RAW %dx%d · focal %s mm · sensor %s mm · pixel array %s · f/%s · ISO %s (analog max %s) · exposure %s ns · " +
+                "post-RAW boost %s · white %s · black pattern %s · shading applied %s · CFA %s · illuminants %s/%s · forward matrix 1 [%s] · 2 [%s] · OIS %s",
+                src.key, f.w, f.h, c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.joinToString(), c.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE),
+                c.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE), c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.joinToString(),
+                c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE), c.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY),
+                c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE), c.get(CameraCharacteristics.CONTROL_POST_RAW_SENSITIVITY_BOOST_RANGE),
+                c.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL), c.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN),
+                c.get(CameraCharacteristics.SENSOR_INFO_LENS_SHADING_APPLIED), c.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
+                c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT1), c.get(CameraCharacteristics.SENSOR_REFERENCE_ILLUMINANT2), m(fm), m(fm2),
+                c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.joinToString()))
+        }
+        val step = Math.round(log2(f.iso / 100f) * 3f)
+        if (dumped.add("${src.key}@$step")) {
+            val np = res.get(CaptureResult.SENSOR_NOISE_PROFILE)?.joinToString(" ") { String.format(Locale.US, "(%.3e, %.3e)", it.first, it.second) } ?: "none"
+            val sm = res.get(CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP)
+            log(String.format(Locale.US, "meter frame %s · ISO %d · %.3f ms · f/%.2f · EV %.2f · black %s · white %.0f · noise profile %s · shading map %s · neutral %s · WB %s · yW %s",
+                src.key, f.iso, f.expNs / 1e6, f.fNumber, f.evFrame, f.black.joinToString("/") { "%.1f".format(Locale.US, it) }, f.white, np,
+                sm?.let { "${it.columnCount}x${it.rowCount}" } ?: "none", res.get(CaptureResult.SENSOR_NEUTRAL_COLOR_POINT)?.joinToString(),
+                f.wb.joinToString("/") { "%.3f".format(Locale.US, it) }, f.yW.joinToString("/") { "%.4f".format(Locale.US, it) }))
+        }
     }
 
     /** No RAW stream: the phone's own AE reading (the processed image's average, post-RAW boost included). */
