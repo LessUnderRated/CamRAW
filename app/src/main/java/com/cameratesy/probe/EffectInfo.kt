@@ -13,7 +13,7 @@ import kotlin.math.sqrt
  * where on the photo it shows - the photo is zoomed there and re-rendered at full resolution while the slider moves.
  */
 object EffectInfo {
-    enum class Where { WHOLE, LIGHT, FIELD_LIGHT, BRIGHTEST, SUBJECT_EDGE, CORNER_EDGE, SATURATED, BLUE, FLAT_MID }
+    enum class Where { WHOLE, LIGHT, FIELD_LIGHT, BRIGHTEST, GHOST, SUBJECT_EDGE, CORNER_EDGE, SATURATED, BLUE, FLAT_MID }
 
     class Info(val text: String, val where: Where)
 
@@ -45,6 +45,8 @@ object EffectInfo {
         "COATING" to Info("Multicoated glass reflects ~0.2% per surface: faint green, magenta or amber ghosts. A single coat reflects ~1%, several times brighter and purple-tinted (Zeiss: MgF2 reflects red and blue).", Where.WHOLE),
         "SUNSTAR" to Info("Diffraction at the straight edges of the aperture blades: a spike at right angles to each edge - as many spikes as blades for even counts, twice as many for odd. They are absent wide open, get longer and crisper as the lens is stopped down (f/8-f/16), and their tips are faintly coloured (red reaches further).\n\nZoomed on the brightest light.", Where.BRIGHTEST),
         "STREAK" to Info("Anamorphic streak: the cylindrical elements of an anamorphic lens stretch the flare of a bright light into a thin horizontal (here blue) line across the frame.", Where.WHOLE),
+        "HOOD" to Info("A lens hood only blocks light from outside the picture: with a light inside the frame flare is the same with or without one. Off, light from the scene around the frame - half of a lens' veiling glare by the ISO 18844 test geometry - washes over the shadows, more when the surroundings are bright (sky, sun just out of frame); on, about 30% of it gets through. No published measurement of a hood exists, so those shares are estimates; the effect scales with HAZE.\n\nZoomed out: it lifts the whole frame's shadows.", Where.WHOLE),
+        "FILTER" to Info("A UV / protective filter. Digital sensors already block UV, so it adds nothing to the picture - but its two flat glass faces add reflections. Light from each bright point bounces off the sensor (~20%), back out through the lens, off the filter and back in: a copy of every light, rotated 180° through the frame centre (\"always diagonally opposite\"). Sharp when focused far, a soft disc up close. Strength = sensor x filter reflectance: multi-coated (~0.4% per face) a faint green dot, single-coated (~1.5%) magenta, uncoated cheap glass (4%) almost as bright as the light. It also adds veiling glare (Imatest: +0.17% with a single-coated filter). The ghost's energy follows HIGHLIGHTS.\n\nZoomed where the brightest light's ghost lands.", Where.GHOST),
         "HAZE" to Info("Veiling glare (ISO 9358): stray light scattered inside the lens lifts the shadows over the whole frame, in proportion to how much light the scene has, and most around bright lights. Good lenses 0.2-2%, poor or uncoated ones up to ~10%; 1 = 8%.", Where.WHOLE),
         "DISTORTION" to Info("Barrel (+) or pincushion (-) distortion, in % as LensTip and OpticalLimits publish it (SMIA TV distortion, measured with Imatest): straight lines near the edges bow outward or inward. Lens presets use their measured values.", Where.WHOLE),
         "FIELD" to Info("Off-axis softness (coma, field curvature) wide open: sharpness falls toward the corners. 1 = a very soft vintage corner (0.12% of the frame of extra blur); good modern lenses add only 0.01-0.03% (LensTip MTF centre vs edge). Improves as the lens is stopped down.\n\nZoomed on detail near a corner.", Where.CORNER_EDGE),
@@ -84,6 +86,7 @@ object EffectInfo {
     private fun noteOf(where: Where, flag: Float): String = if (flag < 0.5f) "" else when (where) {
         Where.LIGHT, Where.FIELD_LIGHT -> "No out-of-focus light in this photo - the shape shows best on small bright lights (street lights, reflections) in the blurred background."
         Where.BRIGHTEST -> "No bright light source found - this effect comes from small, very bright lights (sun, lamps)."
+        Where.GHOST -> "No bright light source found - filter ghosts are copies of bright lights (lamps, the sun, the moon)."
         Where.BLUE -> "No saturated blue in this photo (sky, water) - FX Blue acts only on blues."
         Where.SATURATED -> "No strongly saturated colours in this photo - Color Chrome acts on saturated reds, oranges, yellows and greens."
         else -> ""
@@ -132,8 +135,13 @@ object EffectInfo {
                 }
             }
             Where.BRIGHTEST -> {
-                val pick = lights.maxByOrNull { it.area * it.peak }
+                val pick = lights.maxByOrNull { it.area }
                 if (pick != null) out(square(pick.x, pick.y, (pick.radius * 14f).coerceIn(0.14f, 0.45f)))
+                else out(square(0.5f, 0.5f, 0.5f), true)
+            }
+            Where.GHOST -> {      // the filter ghost of the brightest light: point-mirrored through the centre
+                val pick = lights.maxByOrNull { it.area }
+                if (pick != null) out(square(1f - pick.x, 1f - pick.y, (pick.radius * 14f).coerceIn(0.14f, 0.45f)))
                 else out(square(0.5f, 0.5f, 0.5f), true)
             }
             Where.SUBJECT_EDGE -> {

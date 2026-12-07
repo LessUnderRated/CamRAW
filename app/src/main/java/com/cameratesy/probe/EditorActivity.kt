@@ -536,6 +536,8 @@ class EditorActivity : Activity() {
             Ctl("SUNSTAR", get = { it.stars }, set = { p, v -> p.stars = v }, fmt = { String.format(Locale.US, "%.2f · stronger stopped down", it) }),
             Ctl("STREAK", get = { it.streak }, set = { p, v -> p.streak = v }),
             Ctl("HAZE", get = { it.haze }, set = { p, v -> p.haze = v }),
+            Ctl("HOOD", options = listOf("OFF", "ON"), getOpt = { it.hood }, setOpt = { p, i -> p.hood = i }),
+            Ctl("FILTER", options = listOf("NONE", "MC UV", "SC UV", "CHEAP UV"), getOpt = { it.filter }, setOpt = { p, i -> p.filter = i }),
         )
         "OPTICS" -> listOf(
             Ctl("DISTORTION", -3f, 3f, 0f, listOf("-3%", "pin", "0", "barrel", "+3%"), { it.distort }, { p, v -> p.distort = v },

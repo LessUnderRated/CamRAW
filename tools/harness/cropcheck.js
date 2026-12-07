@@ -8,6 +8,7 @@ const cases = [
   ['corner-cat', 'lights', {cat: 1, swirl: 0.5, vignette: 1, highlights: 1, distort: 2, lateral: 1}, [0.0, 0.0, 0.3, 0.3]],
   ['grid-corner', 'grid', {distort: -3, lateral: 1, field: 1, vignette: 1}, [0.65, 0.6, 0.35, 0.4]],
   ['sun', 'sun', {flare: 1, ghosts: 5, bloom: 1, haze: 0.5, streak: 0.5}, [0.15, 0.1, 0.3, 0.3]],
+  ['night-filter', 'night', {filter: 3, highlights: 0.36, fNumber: 5.6, haze: 0.5, hood: 0}, [0.1, 0.7, 0.3, 0.3]],
 ];
 (async () => {
   const b = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });

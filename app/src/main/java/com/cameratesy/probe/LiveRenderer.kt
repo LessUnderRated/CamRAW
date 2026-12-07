@@ -210,7 +210,7 @@ class LiveRenderer(
             check(ok[0] != 0) { "shader $name: ${glGetShaderInfoLog(s)}" }; return s
         }
         val vs = sh(GL_VERTEX_SHADER, asset("fullscreen.vert"), "vert")
-        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient", "flare")) {
+        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient", "flare", "stats")) {
             val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
             progs[n] = p
@@ -472,7 +472,7 @@ class LiveRenderer(
         val rad = ceil(L.maxCoc / 8f).toInt() + 1
         pass("dilate", t2.fbo, tw, th, listOf("uSrc" to t1.id), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(1f, 0f), "uRadius" to rad))
         pass("dilate", t1.fbo, tw, th, listOf("uSrc" to t2.id), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(0f, 1f), "uRadius" to rad))
-        val bok = target("bokeh", RW, RH, GL_RGBA16F, GL_LINEAR)
+        val bok = target("bokeh", RW, RH, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)   // mipmapped for the FILTER ghost
         pass("bokeh", bok.fbo, RW, RH, listOf("uSrc" to prep.id, "uTileMax" to t1.id), mapOf(
             "uRes" to res, "uTaps" to 64, "uSeed" to 1.7f, "uBlades" to pp.blades, "uRot" to Math.toRadians(pp.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp,
@@ -480,6 +480,7 @@ class LiveRenderer(
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
+        glBindTexture(GL_TEXTURE_2D, bok.id); glGenerateMipmap(GL_TEXTURE_2D)
         pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
         // soft copies (bloom, ghosts) and the lens glow on a buffer 360 px on the long side, as GlRenderer: their blur is
         // then the same share of the frame as in the editor and the saved photo (on the quarter-res 180 x 240 buffer it
@@ -494,6 +495,8 @@ class LiveRenderer(
         pass("blur", ga.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_A))
         pass("blur", b2.fbo, sw, sh, listOf("uSrc" to ga.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
         pass("blur", gb.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
+        val stats = target("stats", 1, 1, GL_RGBA16F, GL_NEAREST)
+        pass("stats", stats.fbo, 1, 1, listOf("uSrc" to gb.id), emptyMap())
         // light sources for the flare: a small read-back every 4th frame (they move slowly; the read-back stalls the GPU)
         if (flareFx(pp) && (liveSrcAge++ % 4 == 0)) liveSources = try {
             glBindFramebuffer(GL_FRAMEBUFFER, b1.fbo)
@@ -504,11 +507,11 @@ class LiveRenderer(
         val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("flare", fl.fbo, bw, bh, emptyList(), GlRenderer.flareUniforms(l, pp, L, bres, RW.toFloat() / RH, liveSources))
         val v = viewTarget()
-        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id, "uGlowA" to ga.id, "uGlowB" to gb.id), mapOf(
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id, "uGlowA" to ga.id, "uGlowB" to gb.id, "uFrameBok" to bok.id, "uFrameBright" to b1.id, "uStats" to stats.id), mapOf(
             "uSimAmt" to (if (pp.sim > 0) pp.simAmt else 0f), "uChrome" to pp.chrome, "uChromeBlue" to pp.chromeBlue,
             "uFlareAmt" to (if (l.isNative) 0f else 1f), "uHaze" to pp.haze, "uWarm" to pp.warm, "uDistort" to L.distortK,
             "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to L.bloom,
-            "uVignette" to L.vignette, "uVigNat" to L.vigNat, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f) + GlRenderer.lightUniforms(pp, L, liveSources))
+            "uVignette" to L.vignette, "uVigNat" to L.vigNat, "uGrain" to 0f, "uSeed" to 3.1f, "uFlipY" to 0f) + GlRenderer.lightUniforms(pp, L, liveSources) + GlRenderer.accessoryUniforms(pp, L))
         present(v)
     }
 

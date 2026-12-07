@@ -18,12 +18,14 @@ import kotlin.math.sqrt
 class UArr(val n: Int, val v: FloatArray)
 
 object FlareSources {
-    /** Position (uv of the frame, y down as the image rows), radius (fraction of the long side), area (share of the
+    /** Position (uv of the frame texture), radius (fraction of the long side), area (share of the
      *  frame), colour (brightest channel 1) and peak strength. */
     class Src(val x: Float, val y: Float, val radius: Float, val area: Float, val r: Float, val g: Float, val b: Float, val peak: Float)
 
-    /** [rgba]: the bright pass read back (w x h, rows bottom-up as GL returns them when [glRows]). */
-    fun find(rgba: FloatArray, w: Int, h: Int, max: Int = 6, glRows: Boolean = true): List<Src> {
+    /** [rgba]: the bright pass read back (w x h, rows as glReadPixels returns them). Positions come out in the texture's
+     *  own (u, v) - what the shaders compare them with. That is the image's top-down y in the editor (Bitmaps upload
+     *  row 0 = top) and bottom-up in the live camera texture; flipping here put every editor light at the wrong height. */
+    fun find(rgba: FloatArray, w: Int, h: Int, max: Int = 6): List<Src> {
         val n = w * h
         val lab = IntArray(n)
         val out = ArrayList<Src>()
@@ -45,14 +47,15 @@ object FlareSources {
                 if (y < h - 1) { val j = i + w; if (lab[j] == 0 && rgba[j * 4 + 3] >= THRESH) { lab[j] = next; stack[sp++] = j } }
             }
             next++
-            val cx = (sx / sw).toFloat() / w; var cy = (sy / sw).toFloat() / h
-            if (glRows) cy = 1f - cy
+            val cx = (sx / sw).toFloat() / w; val cy = (sy / sw).toFloat() / h
             val m = max(1e-6, max(sr, max(sg, sb)))
-            val area = cnt.toFloat() / n
-            out += Src(cx, cy, sqrt(cnt / PI.toFloat()) / max(w, h), area,
+            // area: summed coverage (alpha = share of each texel the light covers), resolution-independent
+            val cov = sw.toFloat()
+            val area = cov / n
+            out += Src(cx, cy, sqrt(cov / PI.toFloat()) / max(w, h), area,
                 (sr / m).toFloat().coerceIn(0.05f, 1f), (sg / m).toFloat().coerceIn(0.05f, 1f), (sb / m).toFloat().coerceIn(0.05f, 1f), peak)
         }
-        return out.sortedByDescending { it.area * it.peak }.take(max)
+        return out.sortedByDescending { it.area }.take(max)
     }
 
     /** Uniform arrays for the shaders: uSrc[i] = (x, y, radius, energy), uSrcCol[i] = rgb. */
@@ -60,8 +63,9 @@ object FlareSources {
         val a = FloatArray(maxN * 4); val c = FloatArray(maxN * 3)
         src.take(maxN).forEachIndexed { i, s ->
             a[i * 4] = s.x; a[i * 4 + 1] = s.y; a[i * 4 + 2] = max(s.radius, 0.002f)
-            // energy: grows with the source's area (relative to a 1%-of-the-long-side light), saturating for huge blobs
-            a[i * 4 + 3] = min(40f, (s.radius / 0.01f).let { it * it }) * s.peak
+            // energy: grows with the source's area (relative to a 1%-of-the-long-side light), saturating for huge blobs; the
+            // area already sums each texel's coverage, so a partly covered texel isn't counted twice through the peak
+            a[i * 4 + 3] = min(40f, (s.radius / 0.01f).let { it * it })
             c[i * 3] = s.r; c[i * 3 + 1] = s.g; c[i * 3 + 2] = s.b
         }
         return Triple(min(src.size, maxN), a, c)

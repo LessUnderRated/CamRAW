@@ -43,8 +43,33 @@ class EffectInfoTest {
         val edge = centre(roi(EffectInfo.Where.CORNER_EDGE)); assertTrue("corner edge ${edge.toList()}", edge[0] > 0.7f && edge[1] > 0.7f)
         val subj = roi(EffectInfo.Where.SUBJECT_EDGE)
         assertTrue("subject edge ${subj.toList()}", inside(subj, 0.4f, centre(subj)[1]) || inside(subj, 0.6f, centre(subj)[1]) || inside(subj, centre(subj)[0], 0.35f) || inside(subj, centre(subj)[0], 0.65f))
+        // the filter ghost of the brightest light lands point-mirrored through the centre
+        val one = listOf(FlareSources.Src(0.8f, 0.2f, 0.01f, 3e-4f, 1f, 1f, 1f, 1f))
+        assertTrue("ghost", inside(roi(EffectInfo.Where.GHOST, one), 0.2f, 0.8f))
+        assertTrue("note without lights (filter)", roi(EffectInfo.Where.GHOST, emptyList())[4] > 0.5f)
         // no lights at all: falls back and says so
         assertTrue("note without lights", roi(EffectInfo.Where.LIGHT, emptyList())[4] > 0.5f)
         assertTrue("note without lights (sunstar)", roi(EffectInfo.Where.BRIGHTEST, emptyList())[4] > 0.5f)
+    }
+
+    /** Filter / hood numbers as documented in Accessory (sources there). */
+    @Test fun accessoryNumbers() {
+        assertTrue(Accessory.ghost(0) == 0f && Accessory.veil(0) == 0f)
+        // sensor 20% x two faces: multi-coated 0.4% -> 0.16%, single-coated 1.5% -> 0.6%, uncoated 4% -> 1.6% of a light
+        assertTrue(kotlin.math.abs(Accessory.ghost(1) - 0.0016f) < 1e-5f)
+        assertTrue(kotlin.math.abs(Accessory.ghost(2) - 0.006f) < 1e-5f)
+        assertTrue(kotlin.math.abs(Accessory.ghost(3) - 0.016f) < 1e-5f)
+        // Imatest: single-coated UV filter +0.17% veiling glare
+        assertTrue(kotlin.math.abs(Accessory.veil(2) - 0.0017f) < 1e-6f)
+        for (f in 0..3) { val t = Accessory.tint(f); val y = 0.2126f * t[0] + 0.7152f * t[1] + 0.0722f * t[2]; assertTrue("tint $f luma $y", y in 0.95f..1.02f) }
+    }
+
+    /** Light positions stay in the texture's own row order (the shaders compare them with texture coordinates). */
+    @Test fun sourcesKeepRowOrder() {
+        val w = 40; val h = 20; val px = FloatArray(w * h * 4)
+        for (y in 3..5) for (x in 30..32) { val i = (y * w + x) * 4; px[i] = 1f; px[i + 1] = 1f; px[i + 2] = 1f; px[i + 3] = 1f }
+        val s = FlareSources.find(px, w, h).single()
+        assertTrue("x ${s.x}", kotlin.math.abs(s.x - 31.5f / w) < 1e-3f)
+        assertTrue("y ${s.y} (row 4.5 of 20)", kotlin.math.abs(s.y - 4.5f / h) < 1e-3f)
     }
 }

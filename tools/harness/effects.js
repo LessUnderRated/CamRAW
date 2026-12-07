@@ -74,6 +74,13 @@ const T = [
   ['zswirl', 'lights', 'planar50', 'swirl', [0, 0.5, 1], {highlights: 1}],
   ['zastig', 'lights', 'planar50', 'astig', [0, 0.5, 1], {highlights: 1}],
   ['zdisp', 'lights', 'planar50', 'disp', [0, 0.5, 1], {highlights: 1}],
+  // FILTER ghosts at night (focused far: sharp) and up close (f/1.4 at 1.5 m: soft); HOOD on the real photo and the sun
+  ['filter', 'night', 'planar50', 'filter', [0, 1, 3], {fNumber: 5.6, highlights: 0.36}],
+  ['filter2', 'night', 'planar50', 'filter', [1, 2, 3], {fNumber: 5.6, highlights: 0.36}],
+  ['filter-hl', 'night', 'planar50', 'highlights', [0, 0.36, 1], {fNumber: 5.6, filter: 2}],
+  ['filter-wide', 'lights', 'planar50', 'filter', [0, 2, 3], {fNumber: 1.4}],
+  ['hood', 'sun', 'planar50', 'hood', [1, 0, 0], {haze: 1}],
+  ['p-hood', 'photo', 'rf85', 'hood', [1, 0, 0], {haze: 1, fNumber: 1.2}],
   // depth controls on a real photo + its Depth Pro 2 map (PHOTO_DIR: photo.jpg, depth.bin, meta.json), focus on the fountain
   ['p-edges', 'photo', 'rf85', 'edges', [0.25, 1, 3], {fNumber: 1.2}],
   ['p-smooth', 'photo', 'rf85', 'smooth', [0.5, 1, 2], {fNumber: 1.2}],

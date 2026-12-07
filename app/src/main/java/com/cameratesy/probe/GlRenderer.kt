@@ -75,7 +75,7 @@ class GlRenderer(private val ctx: Context) {
 
     private fun compileAll() {
         val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
-        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "flare")) {
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "flare", "stats")) {
             val p = glCreateProgram()
             glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
@@ -158,7 +158,7 @@ class GlRenderer(private val ctx: Context) {
             when (v) {
                 is Int -> glUniform1i(loc, v)
                 is Float -> glUniform1f(loc, v)
-                is FloatArray -> when (v.size) { 2 -> glUniform2f(loc, v[0], v[1]); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); else -> glUniform1fv(loc, v.size, v, 0) }
+                is FloatArray -> when (v.size) { 2 -> glUniform2f(loc, v[0], v[1]); 3 -> glUniform3f(loc, v[0], v[1], v[2]); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); else -> glUniform1fv(loc, v.size, v, 0) }
                 is UArr -> if (v.n == 4) glUniform4fv(loc, v.v.size / 4, v.v, 0) else glUniform3fv(loc, v.v.size / 3, v.v, 0)
                 else -> error("uniform $n type")
             }
@@ -297,7 +297,8 @@ class GlRenderer(private val ctx: Context) {
         pass("dilate", t2, listOf("uSrc" to t1), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(1f, 0f), "uRadius" to rad))
         pass("dilate", t1, listOf("uSrc" to t2), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(0f, 1f), "uRadius" to rad))
 
-        val bok = target(key + "bokeh", w, hh, GL_RGBA16F, GL_LINEAR)
+        // the whole frame's bokeh is mipmapped: the FILTER ghost reads it, mirrored and defocused, also for crops
+        val bok = target(key + "bokeh", w, hh, GL_RGBA16F, if (ownFlare) GL_LINEAR_MIPMAP_LINEAR else GL_LINEAR)
         pass("bokeh", bok, listOf("uSrc" to prep, "uTileMax" to t1), mapOf(
             "uRes" to res, "uTaps" to taps, "uSeed" to 1.7f, "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to p.swirl, "uRim" to p.rim, "uDisp" to L.disp,
@@ -311,29 +312,32 @@ class GlRenderer(private val ctx: Context) {
             val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
             val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
             val bres = floatArrayOf(bw.toFloat(), bh.toFloat()); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
+            glBindTexture(GL_TEXTURE_2D, bok.id); glGenerateMipmap(GL_TEXTURE_2D)
             pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
             glBindTexture(GL_TEXTURE_2D, b1.id); glGenerateMipmap(GL_TEXTURE_2D)
             val lod = kotlin.math.log2(max(1f, bw.toFloat() / sw))
             pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod, "uStep" to 1f))
             pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
             // the lens glow (BLOOM): the frame itself blurred on the same fixed buffer, sigma 1% and 2.5% of the long side
-            glowPasses(prep, max(w, hh), b2, target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR), target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR), sres)
+            val gB = target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR)
+            glowPasses(prep, max(w, hh), b2, target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR), gB, sres)
+            pass("stats", target("stats", 1, 1, GL_RGBA16F, GL_NEAREST), listOf("uSrc" to gB), emptyMap())
             // the light sources: connected bright regions of the bright pass (small read-back)
             sources = try { FlareSources.find(readFloats(b1, bw, bh), bw, bh) } catch (_: Throwable) { emptyList() }
             val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
             pass("flare", fl, emptyList(), flareUniforms(lens, p, L, bres, w.toFloat() / hh, sources))
         }
         val b3 = targets["bloom3"]!!; val fl = targets["flare"]!!; val framePrep = targets["prep"]!!
-        val ga = targets["glowA"]!!; val gb = targets["glowB"]!!
+        val ga = targets["glowA"]!!; val gb = targets["glowB"]!!; val frameBok = targets["bokeh"]!!; val frameBright = targets["bloom1"]!!
 
         val fin = target(key + "final", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
             "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
-            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb), mapOf(
+            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb, "uFrameBok" to frameBok, "uFrameBright" to frameBright, "uStats" to targets["stats"]!!), mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources), rows)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources), rows)
         return fin
     }
 
@@ -370,6 +374,10 @@ class GlRenderer(private val ctx: Context) {
     }
 
     companion object {
+        /** HOOD and FILTER (see [Accessory]): filter ghost share, colour, defocus (2K, frame px) and veil; hood flag. */
+        fun accessoryUniforms(p: LensParams, L: LensMath.U): Map<String, Any> = mapOf(
+            "uFilterR" to Accessory.ghost(p.filter), "uFilterTint" to Accessory.tint(p.filter), "uFilterVeil" to Accessory.veil(p.filter),
+            "uGhostBlur" to minOf(2f * L.cocK, L.maxCoc), "uHood" to p.hood.toFloat(), "uLightGain" to 59f * p.highlights)
         /** blur.frag tap spacing for the glow on the 360 px buffer (sigma = 4 * step texels): 1% of the long side, then
          *  a second Gaussian on top of it to 2.5% (sqrt(9^2 - 3.6^2) = 8.25 texels). */
         const val GLOW_STEP_A = 0.9f

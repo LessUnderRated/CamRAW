@@ -4,6 +4,15 @@ precision highp float;
 uniform sampler2D uBokeh;
 uniform sampler2D uSrc;      // for CoC (denoise mask)
 uniform sampler2D uBloom;
+uniform sampler2D uStats;        // 1x1: whole-frame mean luminance (r) and border mean (g)
+uniform sampler2D uFrameBok;     // whole-frame bokeh output (linear, mipmapped): what the filter mirrors back
+uniform sampler2D uFrameBright;  // whole-frame bright pass: alpha = point-source map (clipped lights)
+uniform float uFilterR;          // FILTER ghost: share of each light mirrored back (sensor x filter reflectance), 0 = none
+uniform vec3 uFilterTint;        // residual-reflection colour of the filter coating
+uniform float uFilterVeil;       // FILTER veiling glare, share of the mean scene luminance
+uniform float uGhostBlur;        // ghost defocus radius in frame px: 2 x CoC at infinity
+uniform float uHood;             // 1 hood on, 0 off
+uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (59 x highlights)
 uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
 uniform vec2 uRes;
 uniform float uLateral;      // -1..1 lateral chromatic aberration
@@ -56,7 +65,7 @@ uniform vec2 uFrameRes;
 vec4 frameRect() { return uFrame.z > 0.0 ? uFrame : vec4(0.0, 0.0, 1.0, 1.0); }
 vec2 frameRes() { return uFrameRes.x > 0.0 ? uFrameRes : uRes; }
 vec2 toFrame(vec2 uv) { vec4 F = frameRect(); return F.xy + uv * F.zw; }
-// The whole frame's prep (mean luminance for HAZE, glow for BLOOM); the same texture as uSrc unless rendering a crop.
+// The whole frame's prep; the same texture as uSrc unless rendering a crop. (HAZE's light level: uStats; BLOOM's glow: uGlowA/B.)
 uniform sampler2D uFrameSrc;
 
 // Soft transparent edges when drawing to the camera screen (window origin is bottom-left).
@@ -76,7 +85,7 @@ float hash(vec2 p) { p = fract(p * vec2(443.897, 441.423)); p += dot(p, p.yx + 1
 // over that scale, only with neighbours at the same blur, so in-focus edges next to the background stay put.
 // Returns rgb and (alpha) the share of the photo's grain variance left after the gather and this smoothing.
 vec4 smoothFetch(vec2 uv, float coc) {
-    vec4 c0 = texture(uBokeh, uv);
+    vec4 c0 = textureLod(uBokeh, uv, 0.0);      // base level: the whole-frame bokeh is mipmapped for the FILTER ghost
     vec3 c = c0.rgb;
     float a = abs(coc);
     if (a < 1.5) return c0;
@@ -87,7 +96,7 @@ vec4 smoothFetch(vec2 uv, float coc) {
         float ang = float(i) * 2.39996;
         vec2 q = uv + vec2(cos(ang), sin(ang)) * rad * sqrt(t) / uRes;
         float cn = texture(uSrc, q).a;
-        vec3 cq = texture(uBokeh, q).rgb;
+        vec3 cq = textureLod(uBokeh, q, 0.0).rgb;
         // only similar colours: the blotches are faint, the edge of a bright bokeh disc is not (real discs are hard-edged,
         // 10-90% edge ~3-6% of the radius on LensTip crops)
         vec3 dc = cq - c; float sc = 0.08 * (dot(c, vec3(0.333)) + 0.03);
@@ -221,6 +230,27 @@ vec3 colorChrome(vec3 c) {
     return mix(l2 * 12.92, 1.055 * pow(l2, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l2));
 }
 
+// Light energy at frame point g for the filter ghost: the rendered (linear) image, and for clipped point lights - stored
+// as white, really 5-11 stops brighter - the energy HIGHLIGHTS puts back (up to ~60x), whether in focus or not.
+vec3 ghostSrc(vec2 g, float lod) {
+    vec3 b = textureLod(uFrameBok, g, lod).rgb;
+    float hot = textureLod(uFrameBright, g, max(lod - 2.0, 0.0)).a;
+    return max(b, min(b, vec3(1.0)) * (1.0 + uLightGain * hot));
+}
+// FILTER ghost: point-mirrored through the frame centre, defocused by 2K (a disc: centre + ring of 8 prefiltered taps)
+vec3 filterGhost(vec2 fu, vec2 FR) {
+    vec2 g = 1.0 - fu;
+    vec2 ts = vec2(textureSize(uFrameBok, 0));
+    float r = uGhostBlur * ts.x / FR.x;                 // in frame-bokeh texels
+    float lod = clamp(log2(max(0.5 * r, 1.0)), 0.0, 8.0);
+    vec3 acc = ghostSrc(g, r > 1.5 ? lod : 0.0); float n = 1.0;
+    if (r > 1.5) for (int i = 0; i < 8; i++) {
+        float a = float(i) * 0.7854;
+        acc += ghostSrc(g + 0.66 * r * vec2(cos(a), sin(a)) / ts, lod); n += 1.0;
+    }
+    return uFilterR * uFilterTint * acc / n;
+}
+
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     if (uFlipY > 0.5) uv.y = 1.0 - uv.y;
@@ -260,10 +290,15 @@ void main() {
     vec3 glow = 0.55 * texture(uGlowA, fu).rgb + 0.45 * texture(uGlowB, fu).rgb;
     col = mix(col, glow, 0.3 * uBloomAmt) + uBloomAmt * 0.6 * bl.rgb;
     col += uFlareAmt * (texture(uFlare, fu).rgb + lightsFx(fu, FR));
+    if (uFilterR > 0.0) col += uFlareAmt * filterGhost(fu, FR);
     // HAZE: veiling glare (ISO 9358): stray light spread over the whole frame, a share of the scene's mean luminance -
     // 0.2-2% for good lenses, up to ~10% for poor ones (HAZE 1 = 8%) - plus more near each light (lightsFx)
-    vec3 mean = textureLod(uFrameSrc, vec2(0.5), 16.0).rgb;
-    col += uHaze * 0.08 * vec3(dot(mean, vec3(0.2126, 0.7152, 0.0722))) * vec3(0.97, 1.0, 1.05);
+    // Half of that light comes from outside the frame (ISO 18844's white field is 1.41x the frame width), lit like the
+    // frame's border; a HOOD keeps 30% of it (an estimate - see Accessory). A FILTER adds its own (Imatest: +0.17%).
+    vec2 st = texture(uStats, vec2(0.5)).rg;      // mean luminance of the frame and of its border (stats.frag)
+    float Lm = st.x, Lb = st.y;
+    float veil = uHaze * 0.08 * (0.5 * Lm + 0.5 * Lb * (uHood > 0.5 ? 0.3 : 1.0)) + uFlareAmt * uFilterVeil * Lm;
+    col += veil * vec3(0.97, 1.0, 1.05);
     // WARMTH: + a blue cut like yellowed (thoriated) glass, 1 = (1, 0.97, 0.8) ~ +40 mired; - the opposite
     col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
     vec2 f = cpos * vec2(fa, 1.0) / (0.5 * length(vec2(fa, 1.0)));

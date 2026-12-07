@@ -19,6 +19,7 @@ data class Lens(
     val streak: Float = 0f, val haze: Float = 0f, val warm: Float = 0f, val distort: Float = 0f, val field: Float = 0f,
     val astig: Float = 0f, val onion: Float = 0f, val apod: Float = 0f, val squeeze: Float = 1f,
     val sim: Int = 0, val simAmt: Float = 0f, val chrome: Float = 0f, val chromeBlue: Float = 0f,   // maker colour look (FilmSim index, 0 = none) and its default intensity
+    val hood: Boolean = true,          // ships with a hood (lenses.json "hood": false for those that don't)
 ) {
     val eq35 get() = if (isNative) 0f else focal * 36f / sensorW
     val isNative get() = focal <= 0f
@@ -43,7 +44,7 @@ data class Lens(
                     f("highlights"), f("bloom"), f("vignette"), f("grain"), o.optDouble("minFocus", 0.0).toFloat(),
                     g(o, "flare"), g(o, "ghosts"), g(o, "halo"), g(o, "coat"), g(o, "stars"), g(o, "streak"), g(o, "haze"),
                     g(o, "warm"), g(o, "distort"), g(o, "field"), g(o, "astig"), g(o, "onion"), g(o, "apod"), g(o, "squeeze", 1f),
-                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"), g(o, "chrome"), g(o, "chromeBlue"))
+                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"), g(o, "chrome"), g(o, "chromeBlue"), o.optBoolean("hood", true))
             }
         }
     }
@@ -75,6 +76,8 @@ data class LensParams(
     var sim: Int = 0, var simAmt: Float = 0f, var chrome: Float = 0f, var chromeBlue: Float = 0f,
     var phoneLook: Float = 0f,     // RAW: 0 = the develop, 1 = the phone JPEG's large-scale colour/brightness (PhoneLook)
     var colorMatch: Float = 1f,    // RAW: how much of the phone JPEG's colour the develop takes (0 camera matrix only, 1 matched)
+    var hood: Int = 1,             // lens hood: 1 on, 0 off (blocks stray light from outside the frame)
+    var filter: Int = 0,           // filter on the lens: 0 none, 1 multi-coated UV, 2 single-coated UV, 3 uncoated UV
 ) {
     fun applyLens(l: Lens) {
         fNumber = if (l.isNative) 2f else l.maxF
@@ -83,6 +86,7 @@ data class LensParams(
         flare = l.flare; ghosts = l.ghosts; halo = l.halo; coat = l.coat; stars = l.stars; streak = l.streak
         haze = l.haze; warm = l.warm; distort = l.distort; field = l.field; astig = l.astig; onion = l.onion
         apod = l.apod; squeeze = l.squeeze; sim = l.sim; simAmt = l.simAmt; chrome = l.chrome; chromeBlue = l.chromeBlue
+        hood = if (l.hood) 1 else 0; filter = 0
         strength = 1f; exposure = 0f
     }
     /** Film grain added on top (0..1) and share of the photo's own grain kept in the blur (0..1), from the one GRAIN control. */
@@ -98,7 +102,42 @@ fun LensParams.copyFrom(s: LensParams) {
     disp = s.disp; lateral = s.lateral; highlights = s.highlights; bloom = s.bloom; vignette = s.vignette; grain = s.grain
     flare = s.flare; ghosts = s.ghosts; halo = s.halo; coat = s.coat; stars = s.stars; streak = s.streak; haze = s.haze
     warm = s.warm; distort = s.distort; field = s.field; astig = s.astig; onion = s.onion; apod = s.apod; squeeze = s.squeeze; sim = s.sim; simAmt = s.simAmt; chrome = s.chrome; chromeBlue = s.chromeBlue
-    colorMatch = s.colorMatch; phoneLook = s.phoneLook
+    colorMatch = s.colorMatch; phoneLook = s.phoneLook; hood = s.hood; filter = s.filter
+}
+
+/**
+ * HOOD and FILTER (UV / protective filter), from measurements where they exist.
+ *
+ * Filter ghost: a bright point focused on the sensor is partly reflected by it, leaves the lens again and is mirrored
+ * back by the flat filter, so a copy of every bright light forms point-mirrored through the frame centre (forum reports:
+ * "always diagonally opposite the light"). Its strength is sensor reflectance x filter reflectance: sensor ~20% (as
+ * stray-light models take a detector surface, CSST mock observations, arXiv 2511.06956; bounded by 1 - QE), filter per
+ * surface 4% uncoated, ~1.5% single-coated (B+W: under 2%; MgF2 ~1%), ~0.4% multi-coated (B+W MRC under 0.5%,
+ * Lensrentals 0.3%), two surfaces. Its defocus: the returning beam converges as if from an object "beyond infinity"
+ * (vergence -1/S instead of +1/S), CoC = 2 K - sharp when focused far, a soft disc up close.
+ *
+ * Filter veiling glare: Imatest measured a single-coated UV filter on a Canon 24-70 at f/8 raising veiling glare from
+ * 0.391% to 0.564% (RAW): +0.17% of the scene's mean luminance, scaled here by the filter's reflectance.
+ *
+ * Hood: blocks light from outside the frame only (a light inside the frame flares the same with or without one,
+ * Pentax Forums tests). ISO 9358 veiling glare (HAZE) is measured with light from all around; ISO 18844 uses a white
+ * field 1.41x the frame width, i.e. about half of it outside the frame. Taken here: half of HAZE's global veil comes
+ * from outside the frame, lit like the frame's border, and a hood keeps 30% of that. No published measurement of a
+ * hood's effect was found, so those two shares are estimates from the test geometry.
+ */
+object Accessory {
+    private val SURFACE_R = floatArrayOf(0f, 0.004f, 0.015f, 0.04f)
+    const val SENSOR_R = 0.2f
+    /** residual reflection colour (luma 1): multicoat green, single MgF2 layer magenta (reflects red and blue), bare glass neutral */
+    private val TINT = arrayOf(floatArrayOf(1f, 1f, 1f), floatArrayOf(0.62f, 1.13f, 0.72f), floatArrayOf(1.25f, 0.85f, 1.3f), floatArrayOf(1f, 1f, 1f))
+    const val OUT_SHARE = 0.5f
+    const val HOOD_KEEP = 0.3f
+    fun filterR(f: Int) = 2f * SURFACE_R[f.coerceIn(0, 3)]
+    /** share of a light that comes back as the filter ghost */
+    fun ghost(f: Int) = SENSOR_R * filterR(f)
+    /** added veiling glare, share of the mean scene luminance (Imatest: +0.17% for a single-coated filter) */
+    fun veil(f: Int) = 0.0017f * filterR(f) / 0.03f
+    fun tint(f: Int) = TINT[f.coerceIn(0, 3)]
 }
 
 /** Mirror of tools/harness/lensmath.js — keep identical. */

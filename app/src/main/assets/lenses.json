@@ -164,7 +164,7 @@
    "chromeBlue": 0
   },
   {
-   "id": "canon22",
+   "id": "canon22", "hood": false,
    "label": "Canon STM",
    "maker": "Canon",
    "name": "EF-M 22 STM",
@@ -492,7 +492,7 @@
    "chromeBlue": 0
   },
   {
-   "id": "x100vi",
+   "id": "x100vi", "hood": false,
    "label": "X100VI",
    "maker": "Fujifilm",
    "name": "X100VI 23 f/2",
@@ -574,7 +574,7 @@
    "chromeBlue": 0
   },
   {
-   "id": "helios44",
+   "id": "helios44", "hood": false,
    "label": "Helios 44-2",
    "maker": "KMZ",
    "name": "Helios 44-2",
@@ -778,7 +778,7 @@
    "chromeBlue": 0
   },
   {
-   "id": "trioplan100",
+   "id": "trioplan100", "hood": false,
    "label": "Trioplan 100",
    "maker": "Meyer-Optik",
    "name": "Trioplan 100",
