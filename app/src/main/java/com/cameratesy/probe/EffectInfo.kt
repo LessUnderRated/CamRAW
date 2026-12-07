@@ -34,8 +34,8 @@ object EffectInfo {
         "SQUEEZE" to Info("Front anamorphic squeeze: defocused discs become tall ovals with aspect = squeeze (2x = 2:1); the blades and cat's eye are inside the oval.\n\nZoomed on an out-of-focus light.", Where.LIGHT),
         "SIMULATION" to Info("Fujifilm film simulation, as a 3D colour look-up table built from abpy's FujifilmCameraProfiles (applied to the linear RAW develop when the photo is RAW).", Where.WHOLE),
         "INTENSITY" to Info("How much of the film simulation is applied.", Where.WHOLE),
-        "COLOR CHROME" to Info("Fujifilm Color Chrome Effect: highly saturated reds, oranges, yellows and greens get deeper, darker tones while keeping their colour. Fitted to Fujifilm's own on/off samples in CIELAB: Strong darkens by 0.2 (C* - 10)(1 - L*/100) L*, less for bright colours; Weak is half.\n\nZoomed on the most saturated area.", Where.SATURATED),
-        "CHROME BLUE" to Info("Color Chrome FX Blue: darkens saturated blues only, like a polariser on a sky - about -35% luminance on a saturated sky at Strong (fit to Fujifilm and fujixweekly samples), half at Weak.\n\nZoomed on the most saturated blue.", Where.BLUE),
+        "COLOR CHROME" to Info("Fujifilm Color Chrome Effect: highly saturated reds, oranges, yellows and greens get deeper, darker tones while keeping their colour. Fitted to Fujifilm X100V in-camera on/off pairs in CIELAB: Strong darkens lightness by 0.30 (C* - 10)(1 - L*/100) L*, less for bright colours, hue and chroma kept; Weak is half (1.6 dE from Fuji's own output).\n\nZoomed on the most saturated area.", Where.SATURATED),
+        "CHROME BLUE" to Info("Color Chrome FX Blue: darkens saturated blues only, like a polariser on a sky - lightness -0.40 (C* - 5) L* at Strong, hue and chroma kept (fitted to Fujifilm X100V in-camera on/off pairs: 1.6 dE from Fuji's own output), half at Weak.\n\nZoomed on the most saturated blue.", Where.BLUE),
         "GRAIN" to Info("Below the middle: how much of the photo's own sensor noise is put back where it is blurred (a real lens blurs before the sensor, so the noise is the same everywhere). Above the middle: film grain on top. Full = Tri-X 400 (datasheet RMS granularity 17): sized for a 35 mm frame and scaled to the output, so preview and saved photo match; strongest in mid-tones, none in pure black or white, mostly common to the three colours.\n\nZoomed close on a flat mid-tone area.", Where.FLAT_MID),
         "COLOR MATCH" to Info("RAW shots: the develop's colour is fitted to the phone's own JPEG of the same frame. Lower values take strongly changed colours back toward the camera's colour matrix alone.", Where.WHOLE),
         "PHONE LOOK" to Info("RAW shots: blends toward the phone JPEG's large-scale look (its colour and brightness, as on the camera screen) while the detail stays from the RAW develop.", Where.WHOLE),
@@ -71,18 +71,36 @@ object EffectInfo {
      * pv's long side) at a uv position; [lights] the renderer's light sources (frame uv); [focus] the focus point.
      */
     fun roi(where: Where, pv: Bitmap, coc: (Float, Float) -> Float, lights: List<FlareSources.Src>, focus: FloatArray): Roi {
-        val w = pv.width; val h = pv.height; val L = max(w, h).toFloat()
-        fun square(cx: Float, cy: Float, side: Float): RectF {        // side: share of the long side
-            val rw = (side * L / w).coerceAtMost(1f); val rh = (side * L / h).coerceAtMost(1f)
-            val x0 = (cx - rw / 2).coerceIn(0f, 1f - rw); val y0 = (cy - rh / 2).coerceIn(0f, 1f - rh)
-            return RectF(x0, y0, x0 + rw, y0 + rh)
-        }
         if (where == Where.WHOLE) return Roi(RectF(0f, 0f, 1f, 1f))
-        // a small analysis copy
-        val s = 160f / L; val aw = max(8, (w * s).toInt()); val ah = max(8, (h * s).toInt())
+        val L = max(pv.width, pv.height).toFloat()
+        val s = 160f / L; val aw = max(8, (pv.width * s).toInt()); val ah = max(8, (pv.height * s).toInt())
         val sm = Bitmap.createScaledBitmap(pv, aw, ah, true)
         val px = IntArray(aw * ah); sm.getPixels(px, 0, aw, 0, 0, aw, ah)
         if (sm !== pv) sm.recycle()
+        val r = roi(where, pv.width, pv.height, px, aw, ah, coc, lights, focus)
+        return Roi(RectF(r[0], r[1], r[2], r[3]), noteOf(where, r[4]))
+    }
+
+    private fun noteOf(where: Where, flag: Float): String = if (flag < 0.5f) "" else when (where) {
+        Where.LIGHT, Where.FIELD_LIGHT -> "No out-of-focus light in this photo - the shape shows best on small bright lights (street lights, reflections) in the blurred background."
+        Where.BRIGHTEST -> "No bright light source found - this effect comes from small, very bright lights (sun, lamps)."
+        Where.BLUE -> "No saturated blue in this photo (sky, water) - FX Blue acts only on blues."
+        Where.SATURATED -> "No strongly saturated colours in this photo - Color Chrome acts on saturated reds, oranges, yellows and greens."
+        else -> ""
+    }
+
+    /**
+     * The same on plain pixels (testable): image [w] x [h], analysed through [px] (ARGB, [aw] x [ah]). Returns
+     * (left, top, right, bottom, 1 if the photo lacks what the effect needs).
+     */
+    fun roi(where: Where, w: Int, h: Int, px: IntArray, aw: Int, ah: Int, coc: (Float, Float) -> Float, lights: List<FlareSources.Src>, focus: FloatArray): FloatArray {
+        val L = max(w, h).toFloat()
+        fun out(r: FloatArray, missing: Boolean = false) = floatArrayOf(r[0], r[1], r[2], r[3], if (missing) 1f else 0f)
+        fun square(cx: Float, cy: Float, side: Float): FloatArray {    // side: share of the long side
+            val rw = (side * L / w).coerceAtMost(1f); val rh = (side * L / h).coerceAtMost(1f)
+            val x0 = (cx - rw / 2).coerceIn(0f, 1f - rw); val y0 = (cy - rh / 2).coerceIn(0f, 1f - rh)
+            return floatArrayOf(x0, y0, x0 + rw, y0 + rh)
+        }
         fun ch(i: Int, k: Int) = ((px[i] shr (16 - 8 * k)) and 255) / 255f
         fun lum(i: Int) = 0.2126f * ch(i, 0) + 0.7152f * ch(i, 1) + 0.0722f * ch(i, 2)
         fun grad(x: Int, y: Int): Float {
@@ -105,18 +123,18 @@ object EffectInfo {
                 val pick = lights.maxByOrNull { l -> coc(l.x, l.y) * (if (where == Where.FIELD_LIGHT) sqrt(r2(l.x, l.y)) + 0.05f else 1f) }
                 if (pick != null && coc(pick.x, pick.y) > 2f) {
                     val c = coc(pick.x, pick.y)
-                    Roi(square(pick.x, pick.y, (7f * c / L).coerceIn(0.1f, 0.45f)))
+                    out(square(pick.x, pick.y, (7f * c / L).coerceIn(0.1f, 0.45f)))
                 } else {
                     // no blurred light: the most blurred textured area (or off-centre for field effects)
                     val (_, at) = best { x, y -> val u = (x + 0.5f) / aw; val v = (y + 0.5f) / ah
                         coc(u, v) * (0.02f + grad(x, y)) * (if (where == Where.FIELD_LIGHT) r2(u, v) else 1f) }
-                    Roi(square(at[0], at[1], 0.3f), "No out-of-focus light in this photo - the shape shows best on small bright lights (street lights, reflections) in the blurred background.")
+                    out(square(at[0], at[1], 0.3f), true)
                 }
             }
             Where.BRIGHTEST -> {
                 val pick = lights.maxByOrNull { it.area * it.peak }
-                if (pick != null) Roi(square(pick.x, pick.y, (pick.radius * 14f).coerceIn(0.14f, 0.45f)))
-                else Roi(square(0.5f, 0.5f, 0.5f), "No bright light source found - this effect comes from small, very bright lights (sun, lamps).")
+                if (pick != null) out(square(pick.x, pick.y, (pick.radius * 14f).coerceIn(0.14f, 0.45f)))
+                else out(square(0.5f, 0.5f, 0.5f), true)
             }
             Where.SUBJECT_EDGE -> {
                 val (_, at) = best { x, y ->
@@ -125,12 +143,12 @@ object EffectInfo {
                     val near = 1f / (1f + 6f * hypot(u - focus[0], v - focus[1]))
                     dc * near * (0.05f + grad(x, y))
                 }
-                Roi(square(at[0], at[1], 0.32f))
+                out(square(at[0], at[1], 0.32f))
             }
             Where.CORNER_EDGE -> {
                 val (_, at) = best { x, y -> val u = (x + 0.5f) / aw; val v = (y + 0.5f) / ah
                     grad(x, y) * r2(u, v) * r2(u, v) / (1f + coc(u, v)) }
-                Roi(square(at[0], at[1], 0.16f))
+                out(square(at[0], at[1], 0.16f))
             }
             Where.SATURATED, Where.BLUE -> {
                 val (bs, at) = best { x, y ->
@@ -139,14 +157,14 @@ object EffectInfo {
                     val blue = b > r && b > g && b - max(r, g) > 0.05f
                     if (where == Where.BLUE) (if (blue) sat * sat else 0f) else (if (!blue) sat * sat * (1f - 0.6f * mx) else 0f)
                 }
-                if (bs < 0.5f) Roi(square(0.5f, 0.5f, 0.5f), if (where == Where.BLUE) "No saturated blue in this photo (sky, water) - FX Blue acts only on blues." else "No strongly saturated colours in this photo - Color Chrome acts on saturated reds, oranges, yellows and greens.")
-                else Roi(square(at[0], at[1], 0.3f))
+                if (bs < 0.5f) out(square(0.5f, 0.5f, 0.5f), true)
+                else out(square(at[0], at[1], 0.3f))
             }
             Where.FLAT_MID -> {
                 val (_, at) = best { x, y -> val l = lum(y * aw + x); if (l in 0.3f..0.7f) 1f / (0.02f + grad(x, y)) * (1f - abs(l - 0.5f)) else 0f }
-                Roi(square(at[0], at[1], 0.12f))
+                out(square(at[0], at[1], 0.12f))
             }
-            Where.WHOLE -> Roi(RectF(0f, 0f, 1f, 1f))
+            Where.WHOLE -> out(floatArrayOf(0f, 0f, 1f, 1f))
         }
     }
 }

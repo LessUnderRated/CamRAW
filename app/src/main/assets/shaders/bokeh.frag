@@ -108,6 +108,7 @@ void main() {
     // Each tap stands for ~tapArea pixels: read colour pre-averaged over that footprint so small
     // bright sources (street lights) are never missed -> clean, energy-correct bokeh balls.
     float lod = clamp(log2(sqrt(tapArea)) - 0.5, 0.0, 5.0);
+    float r1 = R * sqrt(1.0 / float(uTaps));             // outer radius of spiral tap 1's share
     ivec2 lim = ivec2(uRes) - 1;
     vec3 kc = vec3(-0.5, 1.0, -0.5) * uDisp;
 
@@ -142,13 +143,18 @@ void main() {
         vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / 0.0064);
         vec3 prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
         prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
-        // onion rings: diamond-turning marks on aspherical moulds - many fine, nearly even rings, +-5% at full strength
-        prof *= 1.0 + uOnion * 0.05 * big * sin(rn * 59.7 + 1.7 * sin(rn * 23.0));
+        // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
+        // reads its light pre-averaged over ~0.06 R, which erased finer rings (9.5 per radius measured +-0.9%). Amplitude
+        // set so the rendered disc measures ~2.7% rms / 10% p-p at full strength, as real onion-ring discs do
+        prof *= 1.0 + uOnion * 0.10 * big * sin(rn * 40.0 + 1.7 * sin(rn * 15.0));
         prof *= exp(-uApodA * big * rn * rn * rn * rn);                      // apodization (radial ND)
         vec3 area = PI * rc * rc;
         // each spiral tap stands for tapArea pixels, the centre tap for the pixel itself: weighted alike it counted a
         // defocused light twice near its own position (a bright speck in the middle of every disc)
-        vec3 w = cov * prof / area * (i == 0 ? 1.0 : tapArea);
+        // ...but spiral tap 1 stands for the whole disc of radius R sqrt(1/N) round this pixel, the pixel included: once the
+        // pixel's own blur covers that disc the centre tap counts the pixel twice (+25% speck in every f/4 disc, measured)
+        float w0 = 1.0 - smoothstep(r1, r1 + 1.0, abs(c));
+        vec3 w = cov * prof / area * (i == 0 ? w0 : tapArea);
 
         if (c < cp - 1.0) {
             fgC += s.rgb * w;

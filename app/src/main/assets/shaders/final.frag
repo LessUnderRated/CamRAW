@@ -4,6 +4,7 @@ precision highp float;
 uniform sampler2D uBokeh;
 uniform sampler2D uSrc;      // for CoC (denoise mask)
 uniform sampler2D uBloom;
+uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
 uniform vec2 uRes;
 uniform float uLateral;      // -1..1 lateral chromatic aberration
 uniform float uBloomAmt;     // 0..1
@@ -195,27 +196,29 @@ vec3 lutOf(sampler2D L, vec3 c) {
 }
 vec3 lut(vec3 c) { return lutOf(uLut, c); }
 
-// Colour Chrome (Fujifilm): saturated colours get darker, deeper tones while their chroma stays - fitted to Fujifilm's
-// own on/off samples in CIELAB: Color Chrome Effect Strong dL* = -0.2 max(0, C* - 10) (1 - L*/100) (reds, oranges,
-// yellows, greens; blues untouched), Weak half; Color Chrome FX Blue Strong dL* = -0.35 max(0, C* - 5) for blue hues
-// (h 230-310), Weak half (~ -20% / -35% of Y on a saturated sky). Lightness changes, a* b* stay. [c] sRGB-encoded.
+// Colour Chrome (Fujifilm): saturated colours get darker, deeper tones while their colour stays. Lightness-only change
+// in CIELAB (a*, b* kept, as Fuji keeps chroma), coefficients fitted to Fujifilm X100V in-camera on/off pairs (same
+// frame): Color Chrome Effect Strong dL* = -0.30 max(0, C* - 10) (1 - L*/100) (reds, oranges, yellows, greens; blues
+// untouched), Weak half -> 1.6 dE from Fuji's output where it changed (3.3 without); Color Chrome FX Blue Strong
+// dL* = -0.40 max(0, C* - 5) for blue hues (h 230-310), Weak half -> 1.6 dE (6.3 without). [c] sRGB-encoded.
 vec3 colorChrome(vec3 c) {
     vec3 lin = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c));
     vec3 xyz = mat3(0.4124, 0.2126, 0.0193, 0.3576, 0.7152, 0.1192, 0.1805, 0.0722, 0.9505) * lin;
-    vec3 t = xyz / vec3(0.9505, 1.0, 1.089);
+    vec3 W = vec3(0.9505, 1.0, 1.089);
+    vec3 t = xyz / W;
     vec3 f = mix(t / 0.12842 + 0.13793, pow(max(t, vec3(0.0)), vec3(1.0 / 3.0)), step(0.008856, t));
     float L = 116.0 * f.y - 16.0, A = 500.0 * (f.x - f.y), B = 200.0 * (f.y - f.z);
     float C = length(vec2(A, B));
     float h = degrees(atan(B, A)); if (h < 0.0) h += 360.0;
     float blue = smoothstep(215.0, 235.0, h) * (1.0 - smoothstep(300.0, 320.0, h));
-    float dL = -uChrome * 0.2 * max(0.0, C - 10.0) * (1.0 - L / 100.0) * (1.0 - blue)
-               - uChromeBlue * 0.35 * max(0.0, C - 5.0) * blue;
-    if (dL > -1e-3 || L <= 0.0) return c;
-    float Ln = max(L + dL, 0.0);
-    float fy = (Ln + 16.0) / 116.0;
-    float Y = fy > 0.2069 ? fy * fy * fy : (fy - 0.13793) * 0.12842;
-    lin *= Y / max(xyz.y, 1e-6);                  // same chromaticity, lower luminance
-    return mix(lin * 12.92, 1.055 * pow(max(lin, vec3(0.0)), vec3(1.0 / 2.4)) - 0.055, step(0.0031308, lin));
+    float dL = -uChrome * 0.30 * max(0.0, C - 10.0) * (1.0 - L / 100.0) * (1.0 - blue)
+               - uChromeBlue * 0.40 * max(0.0, C - 5.0) * blue;
+    if (dL > -1e-3) return c;
+    float fy = (max(L + dL, 0.0) + 16.0) / 116.0;
+    vec3 fn = vec3(fy + A / 500.0, fy, fy - B / 200.0);
+    vec3 xn = mix((fn - 0.13793) * 0.12842, fn * fn * fn, step(0.2069, fn)) * W;
+    vec3 l2 = max(mat3(3.2406, -0.9689, 0.0557, -1.5372, 1.8758, -0.2040, -0.4986, 0.0415, 1.0570) * xn, vec3(0.0));
+    return mix(l2 * 12.92, 1.055 * pow(l2, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l2));
 }
 
 void main() {
@@ -247,13 +250,14 @@ void main() {
     }
     // BLOOM: lens glow - spherical aberration wide open sends a share of every point's light into a soft halo around it
     // (Nikon 58/1.4 "quite a bit of glow" at f/1.4, much less by f/2: phillipreeve.net). Energy-conserving: a share of
-    // the picture is replaced by its blur (~1.5% / 4% of the frame, from the photo's own mip pyramid, the same relative
-    // size at any resolution), so bright areas bleed into dark ones and contrast drops; uBloomAmt fades as the lens is
+    // the picture is replaced by its blur (Gaussians of sigma 1% and 2.5% of the frame, made on the fixed 360 px soft
+    // buffers: the same share of the frame at any resolution - read from the mip pyramid at a fractional level the kernel
+    // changed shape with the output size, the preview glowing ~2x wider than the export), so bright areas bleed into
+    // dark ones and contrast drops; uBloomAmt fades as the lens is
     // stopped down (LensMath). Lights carry more energy than an 8-bit photo holds: their bloom comes from the bright
     // pass (colour of the light, above-white energy).
     vec4 bl = texture(uBloom, fu);
-    float lw = log2(float(max(textureSize(uFrameSrc, 0).x, textureSize(uFrameSrc, 0).y)));
-    vec3 glow = 0.55 * textureLod(uFrameSrc, fu, lw - 6.0).rgb + 0.45 * textureLod(uFrameSrc, fu, lw - 4.6).rgb;
+    vec3 glow = 0.55 * texture(uGlowA, fu).rgb + 0.45 * texture(uGlowB, fu).rgb;
     col = mix(col, glow, 0.3 * uBloomAmt) + uBloomAmt * 0.6 * bl.rgb;
     col += uFlareAmt * (texture(uFlare, fu).rgb + lightsFx(fu, FR));
     // HAZE: veiling glare (ISO 9358): stray light spread over the whole frame, a share of the scene's mean luminance -

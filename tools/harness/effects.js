@@ -40,6 +40,17 @@ const T = [
   ['chrome', 'chart', 'planar50', 'chrome', [0, 0.5, 1]],
   ['chromeblue', 'chart', 'planar50', 'chromeBlue', [0, 0.5, 1]],
   ['range', 'lights', 'planar50', 'range', [0, 0.5, 1]],
+  ['strength2', 'lights', 'planar50', 'strength', [0, 1, 2]],
+  ['exposure2', 'chart', 'planar50', 'exposure', [-1, 0, 1]],
+  ['range2', 'lights', 'planar50', 'range', [0, 0.5, 1], {highlights: 1}],
+  ['d-swirl', 'disc', 'planar50', 'swirl', [0, 0.5, 1], {highlights: 1}],
+  ['d-disp', 'lights', 'planar50', 'disp', [0, 0.5, 1], {highlights: 1}],
+  ['d-squeeze', 'disc', 'planar50', 'squeeze', [1, 1.5, 2], {highlights: 1, cat: 1}],
+  ['d-round', 'disc', 'planar50', 'round', [0, 0.5, 1], {highlights: 1, blades: 7, fNumber: 2.8}],
+  ['d-roundopen', 'disc', 'planar50', 'fNumber', [1.4, 2.0, 2.8], {highlights: 1, blades: 7, round: 0}],
+  ['d-onion', 'disc', 'planar50', 'onion', [0, 0.5, 1], {highlights: 1}],
+  ['d-blades', 'disc', 'planar50', 'blades', [5, 6, 9], {highlights: 1, round: 0, fNumber: 4}],
+  ['d-bladesf', 'discf', 'planar50', 'blades', [5, 6, 9], {highlights: 1, round: 0, fNumber: 4}],
   // single discs, LensTip style (wide open / 1 stop / 2 stops down), behind and in front of focus
   ['d-sony50', 'disc', 'planar50', 'fNumber', [1.4, 2.0, 2.8], {blades: 7, round: 0.3, cat: 1, highlights: 1, rim: 0.3, onion: 0}],
   ['d-sigma50', 'disc', 'planar50', 'fNumber', [1.4, 2.0, 2.8], {blades: 11, round: 0.8, cat: 1, highlights: 1, rim: 0.2, onion: 1}],
@@ -63,12 +74,19 @@ const T = [
   ['zswirl', 'lights', 'planar50', 'swirl', [0, 0.5, 1], {highlights: 1}],
   ['zastig', 'lights', 'planar50', 'astig', [0, 0.5, 1], {highlights: 1}],
   ['zdisp', 'lights', 'planar50', 'disp', [0, 0.5, 1], {highlights: 1}],
+  // depth controls on a real photo + its Depth Pro 2 map (PHOTO_DIR: photo.jpg, depth.bin, meta.json), focus on the fountain
+  ['p-edges', 'photo', 'rf85', 'edges', [0.25, 1, 3], {fNumber: 1.2}],
+  ['p-smooth', 'photo', 'rf85', 'smooth', [0.5, 1, 2], {fNumber: 1.2}],
+  ['p-farclip', 'photo', 'rf85', 'farClip', [20, 60, 1000], {fNumber: 1.2}],
+  ['p-focalcal', 'photo', 'rf85', 'depthScale', [0.7, 1, 1.3], {fNumber: 1.2}],
+  ['p-mapping', 'photo', 'rf85', 'mapping', [0, 1, 2], {fNumber: 1.2}],
 ];
 (async () => {
   const b = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   const pg = await b.newPage(); pg.on('pageerror', e => console.log('ERR', e.message));
   await pg.goto('http://localhost:8767/tools/harness/effects.html');
   console.log('shaders', await pg.evaluate(() => init()));
+  if (process.env.PHOTO_DIR) console.log(await pg.evaluate(d => loadPhoto(d), '/' + path.relative(root, process.env.PHOTO_DIR)));
   const only = process.argv[4] ? process.argv[4].split(',') : null;
   for (const [name, sc, lens, key, vals, extra] of T) {
     if (only && !only.includes(name)) continue;

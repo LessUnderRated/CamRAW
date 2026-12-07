@@ -314,24 +314,37 @@ class GlRenderer(private val ctx: Context) {
             pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
             glBindTexture(GL_TEXTURE_2D, b1.id); glGenerateMipmap(GL_TEXTURE_2D)
             val lod = kotlin.math.log2(max(1f, bw.toFloat() / sw))
-            pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod))
-            pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f))
+            pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod, "uStep" to 1f))
+            pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
+            // the lens glow (BLOOM): the frame itself blurred on the same fixed buffer, sigma 1% and 2.5% of the long side
+            glowPasses(prep, max(w, hh), b2, target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR), target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR), sres)
             // the light sources: connected bright regions of the bright pass (small read-back)
             sources = try { FlareSources.find(readFloats(b1, bw, bh), bw, bh) } catch (_: Throwable) { emptyList() }
             val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
             pass("flare", fl, emptyList(), flareUniforms(lens, p, L, bres, w.toFloat() / hh, sources))
         }
         val b3 = targets["bloom3"]!!; val fl = targets["flare"]!!; val framePrep = targets["prep"]!!
+        val ga = targets["glowA"]!!; val gb = targets["glowB"]!!
 
         val fin = target(key + "final", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
             "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
-            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep), mapOf(
+            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb), mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
             "uGrain" to p.filmGrain, "uSeed" to 3.1f) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources), rows)
         return fin
+    }
+
+    /** BLOOM's glow: [src] (mipmapped, long side [srcLong] px) blurred into [a] (sigma 1% of the long side) and [b] (2.5%)
+     *  on the fixed-size soft buffers ([tmp], [a], [b] all [sres], long side 360). */
+    private fun glowPasses(src: Tex, srcLong: Int, tmp: Tex, a: Tex, b: Tex, sres: FloatArray) {
+        val lod = kotlin.math.log2(max(1f, srcLong / max(sres[0], sres[1])))
+        pass("blur", tmp, listOf("uSrc" to src), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod, "uStep" to GLOW_STEP_A))
+        pass("blur", a, listOf("uSrc" to tmp), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GLOW_STEP_A))
+        pass("blur", tmp, listOf("uSrc" to a), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to GLOW_STEP_B))
+        pass("blur", b, listOf("uSrc" to tmp), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GLOW_STEP_B))
     }
 
     /** Correlation area of the photo's luma grain in render pixels (the bokeh pass's grain bookkeeping). */
@@ -357,6 +370,10 @@ class GlRenderer(private val ctx: Context) {
     }
 
     companion object {
+        /** blur.frag tap spacing for the glow on the 360 px buffer (sigma = 4 * step texels): 1% of the long side, then
+         *  a second Gaussian on top of it to 2.5% (sqrt(9^2 - 3.6^2) = 8.25 texels). */
+        const val GLOW_STEP_A = 0.9f
+        const val GLOW_STEP_B = 2.06f
         private const val GRAIN_N = 512
         /** The bokeh pass' lens-shape uniforms from [LensMath.U]. */
         fun bokehShape(L: LensMath.U): Map<String, Any> = mapOf("uCatN" to L.catN, "uAstigPx" to L.astigPx, "uApodA" to L.apodA,

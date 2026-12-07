@@ -478,12 +478,22 @@ class LiveRenderer(
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp,
             "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze) + GlRenderer.bokehShape(L))
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
-        val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR); val b2 = target("bloom2", bw, bh, GL_RGBA16F, GL_LINEAR)
+        val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
         pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
-        val b3 = target("bloom3", bw, bh, GL_RGBA16F, GL_LINEAR)
-        pass("blur", b2.fbo, bw, bh, listOf("uSrc" to b1.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(1f, 0f)))
-        pass("blur", b3.fbo, bw, bh, listOf("uSrc" to b2.id), mapOf("uRes" to bres, "uDir" to floatArrayOf(0f, 1f)))
+        // soft copies (bloom, ghosts) and the lens glow on a buffer 360 px on the long side, as GlRenderer: their blur is
+        // then the same share of the frame as in the editor and the saved photo (on the quarter-res 180 x 240 buffer it
+        // was 1.5x wider)
+        val sk = 360f / max(RW, RH); val sw = Math.round(RW * sk); val sh = Math.round(RH * sk); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
+        val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
+        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to b1.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to 1f))
+        pass("blur", b3.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
+        val ga = target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR); val gb = target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR)
+        val glod = kotlin.math.log2(max(1f, max(RW, RH) / 360f))
+        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to prep.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to glod, "uStep" to GlRenderer.GLOW_STEP_A))
+        pass("blur", ga.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_A))
+        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to ga.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
+        pass("blur", gb.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
         // light sources for the flare: a small read-back every 4th frame (they move slowly; the read-back stalls the GPU)
         if (flareFx(pp) && (liveSrcAge++ % 4 == 0)) liveSources = try {
             glBindFramebuffer(GL_FRAMEBUFFER, b1.fbo)
@@ -494,7 +504,7 @@ class LiveRenderer(
         val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
         pass("flare", fl.fbo, bw, bh, emptyList(), GlRenderer.flareUniforms(l, pp, L, bres, RW.toFloat() / RH, liveSources))
         val v = viewTarget()
-        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id), mapOf(
+        pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uFlare" to fl.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id, "uGlowA" to ga.id, "uGlowB" to gb.id), mapOf(
             "uSimAmt" to (if (pp.sim > 0) pp.simAmt else 0f), "uChrome" to pp.chrome, "uChromeBlue" to pp.chromeBlue,
             "uFlareAmt" to (if (l.isNative) 0f else 1f), "uHaze" to pp.haze, "uWarm" to pp.warm, "uDistort" to L.distortK,
             "uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uLateral" to pp.lateral, "uBloomAmt" to L.bloom,

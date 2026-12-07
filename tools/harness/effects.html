@@ -110,6 +110,10 @@ function scene(kind, W, H) {
     g.fillStyle = '#1a1d14'; for (let i = 0; i < 9; i++) g.fillRect((380 + i * 38) * k, (220 - (i * 23) % 70) * k, 18 * k, (130 + (i * 23) % 70) * k);  // posts
     setD((x, y) => y > 0.6 * H ? 6 : 200);
     focus = 6;
+  } else if (kind === 'photo') {
+    // a real photo with its Depth Pro 2 map (640x480 inverse depth, D = uDK / inv): depth edges as the app gets them
+    g.drawImage(PHOTO.im, 0, 0, W, H);
+    return {cv, inv: PHOTO.inv, dw: PHOTO.dw, dh: PHOTO.dh, dk: PHOTO.dk, focusUv: [0.21, 0.72]};
   } else if (kind === 'chart') {
     const sky = g.createLinearGradient(0, 0, W, 0); sky.addColorStop(0, '#2f6fb7'); sky.addColorStop(1, '#a9cdef'); g.fillStyle = sky; g.fillRect(0, 0, W, 120 * k);
     const pc = ['#735244', '#c29682', '#627a9d', '#576c43', '#8580b1', '#67bdaa', '#d67e2c', '#505ba6', '#c15a63', '#5e3c6c', '#9dbc40', '#e0a32e',
@@ -120,6 +124,12 @@ function scene(kind, W, H) {
   return {cv, inv, focus};
 }
 
+async function loadPhoto(dir) {
+  const m = await (await fetch(dir + '/meta.json')).json();
+  const im = new Image(); im.src = dir + '/photo.jpg'; await im.decode();
+  window.PHOTO = {im, inv: new Float32Array(await (await fetch(dir + '/depth.bin')).arrayBuffer()), dw: m.dw, dh: m.dh, dk: m.uDK};
+  return 'photo ' + m.dw + 'x' + m.dh;
+}
 // ---------------- the render, mirroring GlRenderer.render() ----------------
 const PARAMS0 = {fNumber: 2, mapping: 0, strength: 1, blades: 0, round: 1, rot: 0, cat: 0, swirl: 0, rim: 0, disp: 0, lateral: 0,
   depthScale: 1, farClip: 1000, range: 0, edges: 1, smooth: 1, exposure: 0, highlights: 0, bloom: 0, vignette: 0, grain: 1,
@@ -129,23 +139,30 @@ function setup(kind, W, lensId, over) {
   const H = Math.round(W * 3 / 4);
   const S = scene(kind, W, H);
   const lens = LENSES.find(l => l.id === lensId);
-  const p = Object.assign({}, PARAMS0, {fNumber: lens.maxF}, over, {focusD: S.focus});
+  const dw = S.dw || DW, dh = S.dh || DH, dk = S.dk || 1;
+  const p = Object.assign({}, PARAMS0, {fNumber: lens.maxF}, over);
+  if (S.focusUv) {             // tapped focus: median of the 5x5 low-res window, scaled by FOCAL CAL
+    const fx = Math.round(S.focusUv[0] * (dw - 1)), fy = Math.round(S.focusUv[1] * (dh - 1)), v = [];
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) v.push(S.inv[Math.min(dh - 1, Math.max(0, fy + j)) * dw + Math.min(dw - 1, Math.max(0, fx + i))]);
+    v.sort((a, b) => a - b); p.focusD = Math.min(dk * p.depthScale / Math.max(v[12], 1e-6), p.farClip);
+  } else p.focusD = S.focus;
+  p.uDK = dk * p.depthScale;
   gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-  const gv = document.createElement('canvas'); gv.width = DW; gv.height = DH; gv.getContext('2d').drawImage(S.cv, 0, 0, DW, DH);
-  const guide = tex(DW, DH, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gv, gl.LINEAR);
-  const depth = tex(DW, DH, gl.R16F, gl.RED, gl.FLOAT, S.inv, gl.LINEAR);
-  return {S, W, H, lens, p, guide, depth};
+  const gv = document.createElement('canvas'); gv.width = dw; gv.height = dh; gv.getContext('2d').drawImage(S.cv, 0, 0, dw, dh);
+  const guide = tex(dw, dh, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, gv, gl.LINEAR);
+  const depth = tex(dw, dh, gl.R16F, gl.RED, gl.FLOAT, S.inv, gl.LINEAR);
+  return {S, W, H, lens, p, guide, depth, dw, dh};
 }
 // mirrors GlRenderer.pipeline(): texture row 0 = image top row = uv.y 0 (as GLUtils uploads a Bitmap)
 async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
-  const {lens, p, guide, depth} = C;
+  const {lens, p, guide, depth, dw, dh} = C;
   const w = imgCv.width, h = imgCv.height, res = [w, h];
   const img = tex(w, h, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, imgCv, gl.LINEAR);
   const L = lensUniforms(lens, p, 24, Math.round(Math.max(frameRes[0], frameRes[1])));
   const fu = {uFrame: frame || [0, 0, 1, 1], uFrameRes: frameRes};
   const prep = target(key + 'prep', w, h, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR);
   pass('prep', prep, [['uImage', img], ['uDepth', depth], ['uDepth2', depth], ['uGuide', guide], ['uPhoneDiff', img], ['uPhoneGuide', img]], Object.assign({
-    uRes: res, uDepthRes: [DW, DH], uDK: p.depthScale, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
+    uRes: res, uDepthRes: [dw, dh], uDK: p.uDK, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
     uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc,
     uHighlights: p.highlights, uExposure: p.exposure, uMatchInv: [1,0,0,0,1,0,0,0,1], uMatchAmt: 0, uPhoneAmt: 0, uPhoneRes: [1, 1], uPhoneCrop: 1}, fu));
   gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
@@ -165,8 +182,14 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
     const b1 = target('b1', bw, bh, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR), b2 = target('b2', sw, sh, gl.RGBA16F, gl.LINEAR), b3 = target('b3', sw, sh, gl.RGBA16F, gl.LINEAR);
     pass('bright', b1, [['uSrc', bok], ['uSharp', prep]], {uRes: bres});
     gl.bindTexture(gl.TEXTURE_2D, b1.t); gl.generateMipmap(gl.TEXTURE_2D);
-    pass('blur', b2, [['uSrc', b1]], {uRes: sres, uDir: [1, 0], uLod: Math.log2(Math.max(1, bw / sw))});
-    pass('blur', b3, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0});
+    pass('blur', b2, [['uSrc', b1]], {uRes: sres, uDir: [1, 0], uLod: Math.log2(Math.max(1, bw / sw)), uStep: 1});
+    pass('blur', b3, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 1});
+    // lens glow (GlRenderer.glowPasses): the frame blurred on the 360 px buffer, sigma 1% and 2.5% of the long side
+    const ga = target('ga', sw, sh, gl.RGBA16F, gl.LINEAR), gb = target('gb', sw, sh, gl.RGBA16F, gl.LINEAR);
+    pass('blur', b2, [['uSrc', prep]], {uRes: sres, uDir: [1, 0], uLod: Math.log2(Math.max(1, Math.max(w, h) / 360)), uStep: 0.9});
+    pass('blur', ga, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 0.9});
+    pass('blur', b2, [['uSrc', ga]], {uRes: sres, uDir: [1, 0], uLod: 0, uStep: 2.06});
+    pass('blur', gb, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 2.06});
     gl.bindFramebuffer(gl.FRAMEBUFFER, b1.fb); const fb = new Float32Array(bw * bh * 4); gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.FLOAT, fb);
     window.SOURCES = findSources(fb, bw, bh);
     const su = sourceUniforms(window.SOURCES), gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber);
@@ -176,7 +199,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
   }
   const fin = target(key + 'fin', w, h, gl.RGBA8, gl.NEAREST);
   const lut = p.sim ? await lutTex(A + 'filmsim/' + p.sim + '.png') : img;
-  pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uFlare', targets.fl], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep]], Object.assign({
+  pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uFlare', targets.fl], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep], ['uGlowA', targets.ga], ['uGlowB', targets.gb]], Object.assign({
     uAbs: 0, uSimAmt: p.sim ? p.simAmt : 0, uChrome: p.chrome, uChromeBlue: p.chromeBlue, uFlareAmt: 1, uHaze: p.haze, uWarm: p.warm,
     uDistort: L.distortK, uRes: res, uLateral: p.lateral, uBloomAmt: L.bloom, uVignette: L.vignette, uVigNat: L.vigNat, uGrain: Math.min(1, Math.max(0, p.grain - 1)), uSeed: 3.1,
     uNoiseAmt: 0}, fu, (() => { const su = sourceUniforms(window.SOURCES || []); const nb = Math.round(p.blades);
