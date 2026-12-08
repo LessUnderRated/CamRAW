@@ -3,7 +3,7 @@ const { chromium } = require('playwright');
 const http = require('http'), fs = require('fs'), path = require('path');
 const root = path.resolve(__dirname, '../..'); const out = process.argv[2]; const W = +(process.argv[3] || 720);
 const srv = http.createServer((q, r) => { const f = path.join(root, decodeURIComponent(q.url.split('?')[0]));
-  fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); } else { r.writeHead(200); r.end(d); } }); }).listen(8767);
+  fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); } else { r.writeHead(200); r.end(d); } }); }).listen(+(process.env.PORT || 8767));
 // [name, scene, lens, param, values, extra base params]
 const T = [
   ['aperture', 'lights', 'planar50', 'fNumber', [1.4, 2.8, 8]],
@@ -95,9 +95,18 @@ const T = [
 (async () => {
   const b = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   const pg = await b.newPage(); pg.on('pageerror', e => console.log('ERR', e.message));
-  await pg.goto('http://localhost:8767/tools/harness/effects.html');
+  await pg.goto(`http://localhost:${+(process.env.PORT || 8767)}/tools/harness/effects.html`);
   console.log('shaders', await pg.evaluate(() => init()));
   if (process.env.PHOTO_DIR) console.log(await pg.evaluate(d => loadPhoto(d), '/' + path.relative(root, process.env.PHOTO_DIR)));
+  // SPEC=file.json: render [{name, scene, lens, over: {param: value}}] instead of the test table (preset tuning)
+  if (process.env.SPEC) {
+    for (const j of JSON.parse(fs.readFileSync(process.env.SPEC, 'utf8'))) {
+      const r = await pg.evaluate(a => render(a.sc, a.W, a.lens, a.over, a.taps), {sc: j.scene, W, lens: j.lens, over: j.over || {}, taps: +(process.env.TAPS || 160)});
+      fs.writeFileSync(path.join(out, `${j.name}.png`), Buffer.from(r.url.split(',')[1], 'base64'));
+      console.log('rendered', j.name, r.err ? 'gl error ' + r.err : '');
+    }
+    await b.close(); srv.close(); return;
+  }
   const only = process.argv[4] ? process.argv[4].split(',') : null;
   for (const [name, sc, lens, key, vals, extra] of T) {
     if (only && !only.includes(name)) continue;
