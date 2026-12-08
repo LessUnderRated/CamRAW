@@ -104,7 +104,7 @@ class LiveRenderer(
             if (best >= 0) {
                 shownIdx = best
                 val p = params; val l = lens
-                try { render(best, enabled && l != null && (!l.isNative || p.view != 0), p, l) } catch (_: Throwable) {}
+                try { render(best, enabled && effectsOk && l != null && (!l.isNative || p.view != 0), p, l) } catch (_: Throwable) {}
             }
             h.postDelayed(this, 16)
         }
@@ -189,7 +189,7 @@ class LiveRenderer(
         winSurf = EGL14.eglCreateWindowSurface(dpy, cfgs[0], output, intArrayOf(EGL14.EGL_NONE), 0)
         EGL14.eglMakeCurrent(dpy, winSurf, winSurf, eglCtx)
         EGL14.eglSwapInterval(dpy, 0)
-        compile()
+        try { compile() } catch (t: Throwable) { CrashLog.record(ctx, t, "Viewfinder GL setup failed"); throw t }
         val t = IntArray(1); glGenTextures(1, t, 0); oesTex = t[0]
         glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTex)
         glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
@@ -203,6 +203,9 @@ class LiveRenderer(
 
     private fun asset(name: String) = ctx.assets.open("shaders/$name").bufferedReader().readText()
 
+    /** False when a lens-effect shader failed on this GPU: the viewfinder then runs as plain passthrough. */
+    @Volatile var effectsOk = true; private set
+
     private fun compile() {
         fun sh(type: Int, src: String, name: String): Int {
             val s = glCreateShader(type); glShaderSource(s, src); glCompileShader(s)
@@ -210,11 +213,35 @@ class LiveRenderer(
             check(ok[0] != 0) { "shader $name: ${glGetShaderInfoLog(s)}" }; return s
         }
         val vs = sh(GL_VERTEX_SHADER, asset("fullscreen.vert"), "vert")
-        for (n in listOf("copy_oes", "copy", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "compose", "ambient", "stats")) {
-            val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
-            val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
-            progs[n] = p
+        // each program on its own: a lens-effect shader the GPU's compiler rejects is logged (with the compiler's
+        // message) and turns the live effects off; only the passthrough programs the viewfinder needs are fatal
+        val essential = setOf("copy_oes", "copy", "compose", "ambient")
+        // a step still marked from the last run means the driver died natively inside it: skip the lens effects this time
+        // (kept off for this app version: retrying would crash every other start)
+        val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode } catch (_: Throwable) { 0L }
+        val sp = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE)
+        val died = CrashLog.lastGlStep(ctx)?.takeIf { it.startsWith("live shader") }
+        if (died != null) {
+            CrashLog.record(ctx, IllegalStateException("the GPU driver crashed while compiling: $died"), "Live lens effects turned off for this version")
+            CrashLog.glStep(ctx, null); sp.edit().putLong("effectsOffVersion", ver).commit()
         }
+        if (sp.getLong("effectsOffVersion", -1L) == ver) effectsOk = false
+        for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats")) {
+            if (!effectsOk && n !in essential) continue
+            CrashLog.glStep(ctx, "live shader $n (version code $ver)")
+            try {
+                val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
+                val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
+                progs[n] = p
+            } catch (t: Throwable) {
+                CrashLog.record(ctx, t, "Live shader '$n' failed on this GPU (${glGetString(GL_RENDERER)} / ${glGetString(GL_VERSION)})")
+                if (n in essential) { CrashLog.glStep(ctx, null); throw t }
+                effectsOk = false
+            }
+        }
+        CrashLog.glStep(ctx, null)
+        if (!effectsOk) IllegalStateException("lens effects are off on this GPU for this version - see the crash log").let { e ->
+            errorListener?.invoke(e) ?: run { pendingErr = e } }
         val vao = IntArray(1); glGenVertexArrays(1, vao, 0); glBindVertexArray(vao[0])
     }
 
@@ -258,7 +285,10 @@ class LiveRenderer(
     private val thumbBuf = ByteBuffer.allocateDirect(LensSwitchSmoother.TW * LensSwitchSmoother.TH * 4).order(ByteOrder.nativeOrder())
     private val thumbBytes = ByteArray(LensSwitchSmoother.TW * LensSwitchSmoother.TH * 4)
 
+    @Volatile private var pendingErr: Throwable? = null
+    /** Told of live-preview errors; one raised before it was set (shader setup runs as the renderer is created) is passed on when it is. */
     @Volatile var errorListener: ((Throwable) -> Unit)? = null
+        set(v) { field = v; pendingErr?.let { e -> pendingErr = null; v?.invoke(e) } }
 
     private fun onFrame() {
         if (released) return
@@ -327,7 +357,7 @@ class LiveRenderer(
         if (sw == Sw.PREROLL) { lastOldNs = now; return }      // banked for the play-out; the tick draws
         // 2) kick depth on the newest frame when the NPU is free
         val p = params; val l = lens
-        val needDepth = enabled && l != null && (!l.isNative || p.view != 0)
+        val needDepth = enabled && effectsOk && l != null && (!l.isNative || p.view != 0)
         if (needDepth && !depthBusy && now >= nextDepthNs && DepthEngine.warmUp(ctx).isDone) requestDepth(slot, now)
         // 3) draw the delayed, depth-interpolated frame
         draw(now, needDepth, p, l)

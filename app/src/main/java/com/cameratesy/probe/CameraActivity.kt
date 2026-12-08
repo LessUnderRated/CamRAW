@@ -247,8 +247,12 @@ class CameraActivity : Activity() {
         meter.onUpdate = { meterUpdated() }
         buildUi()
         DepthEngine.warmUp(this)
-        CrashLog.showIfAny(this)
+        // a crash log from the last run is shown BEFORE the viewfinder starts, so a crash at start can't hide it
+        if (CrashLog.has(this)) { holdLive = true; CrashLog.showIfAny(this) { holdLive = false; pendingSurface?.let { (st, w, h) -> pendingSurface = null; startLive(st, w, h) } } }
     }
+
+    private var holdLive = false
+    private var pendingSurface: Triple<SurfaceTexture, Int, Int>? = null
 
     private fun copyInto(src: LensParams, dst: LensParams) {
         dst.fNumber = src.fNumber; dst.mapping = src.mapping; dst.strength = src.strength; dst.range = src.range
@@ -338,9 +342,9 @@ class CameraActivity : Activity() {
         // the viewfinder layer (reticle, tap / pinch, meter) over the live picture - v0.68 to v0.70 lost this line
         root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-            override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { startLive(st, ww, hh) }
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { if (holdLive) pendingSurface = Triple(st, ww, hh) else startLive(st, ww, hh) }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) { live?.resize(ww, hh) }
-            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { stopLive(); return true }
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean { pendingSurface = null; stopLive(); return true }
             // the cover over a camera switch goes once the new camera's frames are really on screen
             override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
         }

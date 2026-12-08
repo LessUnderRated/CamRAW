@@ -7,6 +7,7 @@ class LensApp : Application() {
     override fun onCreate() {
         super.onCreate()
         CrashLog.install(this)
+        CrashLog.checkLastExit(this)          // native crashes / ANRs of the last run, which no Java handler sees
         DepthEngine.warmUp(this)
     }
 }
