@@ -66,7 +66,12 @@ function scene(kind, W, H) {
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H; const g = cv.getContext('2d');
   const inv = new Float32Array(DW * DH); const k = W / 720;           // drawing scale: same scene at any resolution
   const setD = (fn) => { for (let y = 0; y < DH; y++) for (let x = 0; x < DW; x++) inv[y * DW + x] = 1 / fn((x + 0.5) / DW * W, (y + 0.5) / DH * H); };
-  const dot = (x, y, r, col) => { g.fillStyle = col; g.beginPath(); g.arc(x * k, y * k, r * k, 0, 7); g.fill(); };
+  // a light: its disc, plus the pixel it is centred on at full value - a real point light far brighter than white
+  // saturates the pixel it falls on however small it is, while canvas antialiasing spread a sub-pixel light over 2-4
+  // partly-covered pixels, none clipped, so whether it counted as a light depended on where it fell (the f/1 disc test
+  // lost its centre light at 1080 px wide but not at 1000)
+  const dot = (x, y, r, col) => { g.fillStyle = col; g.beginPath(); g.arc(x * k, y * k, r * k, 0, 7); g.fill();
+    g.fillRect(Math.floor(x * k), Math.floor(y * k), 1, 1); };
   let focus = 1.5;
   if (kind === 'lights') {
     // dark background far away with a grid of small lights over the whole field; a card in focus; lights in front
