@@ -335,6 +335,8 @@ class CameraActivity : Activity() {
         dock.addView(meterBar, LinearLayout.LayoutParams(MATCH_PARENT, (56 * dp).toInt()))
         dock.addView(meterRow, LinearLayout.LayoutParams(MATCH_PARENT, (30 * dp).toInt()).apply { topMargin = (8 * dp).toInt() })
         box.addView(dock, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (10 * dp).toInt() })
+        // the viewfinder layer (reticle, tap / pinch, meter) over the live picture - v0.68 to v0.70 lost this line
+        root.addView(box, FrameLayout.LayoutParams(w, w * 4 / 3, Gravity.TOP).apply { topMargin = (36 * dp).toInt() })
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, ww: Int, hh: Int) { startLive(st, ww, hh) }
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, ww: Int, hh: Int) { live?.resize(ww, hh) }
@@ -433,6 +435,7 @@ class CameraActivity : Activity() {
         shakeGlow = ShakeGlow(this)
         root.addView(shakeGlow, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
+        if (box.parent !== root) AppLog.log(this, "UI: the viewfinder layer is not on screen (no reticle, focus taps or meter)")
         highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr(); meterForMode()
         refreshBackdrop()
     }
