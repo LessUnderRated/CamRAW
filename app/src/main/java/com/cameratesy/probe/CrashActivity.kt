@@ -27,6 +27,7 @@ class CrashActivity : Activity() {
         super.onCreate(savedInstanceState)
         val dp = resources.displayMetrics.density
         val text = CrashLog.text(this).ifEmpty { "(no log)" }
+        CrashLog.clear(this)           // shown once, however this screen is left (Back included); Downloads keeps a copy
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(14, 14, 16))
             setPadding((14 * dp).toInt(), (40 * dp).toInt(), (14 * dp).toInt(), (14 * dp).toInt())

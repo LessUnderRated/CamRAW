@@ -32,7 +32,7 @@ object CrashLog {
         val app = ctx.applicationContext
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
-            try { record(app, e, "CRASH on thread '${t.name}'") } catch (_: Throwable) {}
+            try { record(app, e, "CRASH on thread '${t.name}'", crashed = true) } catch (_: Throwable) {}
             // show it right away, from the separate ":crash" process, instead of the system's "keeps stopping" box
             val shown = try {
                 app.startActivity(Intent(app, CrashActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)); true
@@ -43,9 +43,14 @@ object CrashLog {
     }
 
     fun text(ctx: Context): String = try { file(ctx).readText().takeLast(60_000) } catch (_: Throwable) { "" }
-    fun clear(ctx: Context) { file(ctx).delete() }
+    fun clear(ctx: Context) { file(ctx).delete(); marker(ctx).delete() }
+    /** Exists only after a real crash (not after errors the app caught and carried on from): what opens the crash screen. */
+    private fun marker(ctx: Context) = File(ctx.filesDir, "crashed")
 
-    fun record(ctx: Context, e: Throwable, what: String) {
+    /** Appends [e] to the log; [crashed] = the app really died (uncaught, or Android's exit record), which makes the
+     *  crash screen open at the next start. Caught errors are only logged. */
+    fun record(ctx: Context, e: Throwable, what: String, crashed: Boolean = false) {
+        if (crashed) try { marker(ctx).createNewFile() } catch (_: Throwable) {}
         val sw = StringWriter(); e.printStackTrace(PrintWriter(sw))
         val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).versionName } catch (_: Throwable) { "?" }
         val head = "CamRaw $ver · ${Build.MODEL} · Android ${Build.VERSION.RELEASE} · " +
@@ -70,7 +75,7 @@ object CrashLog {
         uri?.let { u -> cr.openOutputStream(u, "wt")?.use { it.write(text.toByteArray()) } }
     }
 
-    fun has(ctx: Context) = file(ctx).exists()
+    fun has(ctx: Context) = marker(ctx).exists()
 
     /** How the last run ended, from Android's own record (ApplicationExitInfo): a native crash (e.g. inside a GPU
      *  driver), an ANR or a Java crash is written to the log, each once. */
@@ -87,7 +92,7 @@ object CrashLog {
             val kind = when (e.reason) {
                 ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE CRASH (signal ${e.status})"
                 ApplicationExitInfo.REASON_ANR -> "ANR (app froze)"
-                ApplicationExitInfo.REASON_CRASH -> if (file(ctx).exists()) return else "CRASH"
+                ApplicationExitInfo.REASON_CRASH -> if (marker(ctx).exists()) return else "CRASH"
                 ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION FAILURE"
                 // kills count only while the app was on screen: in the background the system ends apps all the time
                 ApplicationExitInfo.REASON_SIGNALED -> if (onScreen) "KILLED BY SIGNAL ${e.status} while on screen" else return
@@ -105,7 +110,7 @@ object CrashLog {
                 ?: ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).getString("step", null)
             val what = "Last run ended: $kind at $stamp - ${e.description ?: "no description"}" +
                 (if (gl != null) "\nIn the middle of: $gl" else "") + (trace?.let { "\n$it" } ?: "")
-            record(ctx, RuntimeException(what), "PREVIOUS RUN")
+            record(ctx, RuntimeException(what), "PREVIOUS RUN", crashed = true)
         } catch (_: Throwable) {}
     }
 
