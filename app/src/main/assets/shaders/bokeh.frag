@@ -78,12 +78,18 @@ float shapeR(vec2 u, vec2 q, float c) {
         float er = sr * (uAstigPx > 0.0 ? aT : 1.0), et = uAstigPx > 0.0 ? aS : 1.0;
         r *= inversesqrt((ur * ur) / (er * er) + (ut * ut) / (et * et));
         if (uCat > 0.0) {
+            // Two element rims clip the off-axis beam. Rims and their offsets are fixed in the lens, so in units of the
+            // pupil both grow as N / N0 and a cut of depth (Rc - off) clears at N / N0 = 1 / (Rc - off): two equal cuts
+            // left the eye in ~1 stop, while real lenses keep it to f/2.8-4 (Otus 55, GM 135 still 0.87 at f/2.8, XF23 /
+            // XF33 0.84-0.87 at f/2: OpticalLimits disc fields, cameralabs). That needs one rim cutting deeper than the
+            // other: offsets 1.7x and 0.3x (corner aspect 0.71 / 0.78 / 0.91 / round at f/1.4 / 2 / 2.8 / 4 for a cat-1 f/1.4 lens; 1.8x over-clipped the XF lenses at f/2, 1.55x cleared the Otus by f/2.8) - wide open the summed width (so the eye's aspect) is as before, stopped down
+            // the shallow cut clears first and the deep one lingers as a one-sided (lemon / D) cut, as real corners show.
             float catN = max(uCatN, 1.0); float Rc = 1.06 * catN;
-            vec2 cc = rd * (uCat * 0.46 * ql * catN);
-            float uc = dot(u, cc);
-            float d1 = uc * uc - dot(cc, cc) + Rc * Rc;
-            r = min(r, uc + sqrt(max(d1, 0.0)));          // circle at +cc
-            r = min(r, -uc + sqrt(max(d1, 0.0)));         // circle at -cc (same discriminant)
+            float off = uCat * 0.46 * ql * catN;
+            float uc = dot(u, rd);
+            float oA = 1.7 * off, oB = 0.3 * off;
+            r = min(r, -uc * oA + sqrt(max(uc * uc * oA * oA - oA * oA + Rc * Rc, 0.0)));   // rim at -rd: cuts the outer side
+            r = min(r, uc * oB + sqrt(max(uc * uc * oB * oB - oB * oB + Rc * Rc, 0.0)));    // rim at +rd: the inner side
         }
     }
     if (uSqueeze > 1.001) r *= inversesqrt(u.x * u.x * uSqueeze * uSqueeze + u.y * u.y);   // oval (taller than wide)

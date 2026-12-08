@@ -31,6 +31,32 @@ function target(key, w, h, ifmt, filter) {
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0);
   return targets[key] = T;
 }
+/** The mip chain of T, each level the exact mean of the area it covers (mip.frag), any size. glGenerateMipmap only
+ *  allocates the levels. A level can't be rendered into while the texture is sampled (GL needs the attached level inside
+ *  [base, max], and sampling the attached level is a feedback loop), so each level is made in a scratch texture with T
+ *  limited to the level above, then blitted into place. GlRenderer.mips does the same. */
+let mipFb = null;
+function mips(T) {
+  gl.bindTexture(gl.TEXTURE_2D, T.t); gl.generateMipmap(gl.TEXTURE_2D);
+  const sw = Math.max(1, T.w >> 1), sh = Math.max(1, T.h >> 1);
+  const scr = target('mipScratch' + sw + 'x' + sh, sw, sh, gl.RGBA16F, gl.NEAREST);
+  if (!mipFb) mipFb = gl.createFramebuffer();
+  const prog = SH.mip;
+  let w = T.w, h = T.h, k = 0;
+  while (w > 1 || h > 1) {
+    const nw = Math.max(1, w >> 1), nh = Math.max(1, h >> 1);
+    gl.useProgram(prog); gl.bindFramebuffer(gl.FRAMEBUFFER, scr.fb); gl.viewport(0, 0, nw, nh);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, T.t); gl.uniform1i(gl.getUniformLocation(prog, 'uSrc'), 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, k); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, k);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_BASE_LEVEL, 0); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAX_LEVEL, 1000);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, scr.fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, mipFb);
+    gl.framebufferTexture2D(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, k + 1);
+    gl.blitFramebuffer(0, 0, nw, nh, 0, 0, nw, nh, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    w = nw; h = nh; k++;
+  }
+}
 function pass(name, out, texs, u) {
   const prog = SH[name]; gl.useProgram(prog); gl.bindFramebuffer(gl.FRAMEBUFFER, out.fb); gl.viewport(0, 0, out.w, out.h);
   texs.forEach(([n, T], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, T.t); gl.uniform1i(gl.getUniformLocation(prog, n), i); });
@@ -53,7 +79,7 @@ async function init() {
   const c = document.createElement('canvas'); gl = c.getContext('webgl2');
   gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear');
   const vs = await txt(A + 'shaders/fullscreen.vert');
-  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'glow', 'stats'])
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'glow', 'stats', 'mip'])
     try { SH[n] = compile(vs, await txt(A + 'shaders/' + n + '.frag'), n); } catch (e) { if (n !== 'glow') throw e; }
   LENSES = (await (await fetch(A + 'lenses.json')).json()).lenses;
   return Object.keys(SH).join(',');
@@ -202,7 +228,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
     uRes: res, uDepthRes: [dw, dh], uDK: p.uDK, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
     uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc,
     uHighlights: p.highlights, uExposure: p.exposure, uMatchInv: [1,0,0,0,1,0,0,0,1], uMatchAmt: 0, uPhoneAmt: 0, uPhoneRes: [1, 1], uPhoneCrop: 1}, fu));
-  gl.bindTexture(gl.TEXTURE_2D, prep.t); gl.generateMipmap(gl.TEXTURE_2D);
+  mips(prep);
   const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
   const t1 = target(key + 't1', tw, th, gl.R16F, gl.NEAREST), t2 = target(key + 't2', tw, th, gl.R16F, gl.NEAREST);
   pass('tilemax', t1, [['uSrc', prep]], {uSrcRes: res});
@@ -217,9 +243,9 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
     const bw = Math.ceil(w / 4), bh = Math.ceil(h / 4), bres = [bw, bh];
     const sk = 360 / Math.max(w, h), sw = Math.max(1, Math.round(w * sk)), sh = Math.max(1, Math.round(h * sk)), sres = [sw, sh];
     const b1 = target('b1', bw, bh, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR), b2 = target('b2', sw, sh, gl.RGBA16F, gl.LINEAR), b3 = target('b3', sw, sh, gl.RGBA16F, gl.LINEAR);
-    gl.bindTexture(gl.TEXTURE_2D, bok.t); gl.generateMipmap(gl.TEXTURE_2D);
+    mips(bok);
     pass('bright', b1, [['uSrc', bok], ['uSharp', prep]], {uRes: bres});
-    gl.bindTexture(gl.TEXTURE_2D, b1.t); gl.generateMipmap(gl.TEXTURE_2D);
+    mips(b1);
     pass('blur', b2, [['uSrc', b1]], {uRes: sres, uDir: [1, 0], uLod: Math.log2(Math.max(1, bw / sw)), uStep: 1});
     pass('blur', b3, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 1});
     // lens glow (GlRenderer.glowPasses): the frame blurred on the 360 px buffer, sigma 1% and 2.5% of the long side
@@ -242,7 +268,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
       return {uLightN: su.n, uLight: {v4: su.a}, uLightCol: {v3: su.c}, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen,
         uStarRot: p.rot * Math.PI / 180 + ((nb >= 4 && nb % 2 === 0) ? Math.PI / nb : 0), uStreak: p.streak}; })(),
       // ghosts per pixel in the final pass (GlRenderer.ghostUniforms)
-      (() => { const gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber);
+      (() => { const gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber, 10, lens.haloColor || null);
         return {uGhostN: gt.n, uGhost: {v4: gt.g}, uGhostCol: {v3: gt.c}, uGhostAmt: p.flare * (1 + 3 * p.coat), uHaloAmt: 1 + 3 * p.coat,
           uGhostShape: [p.blades, p.rot * Math.PI / 180, L.round, L.fade]}; })()));
   const px = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);

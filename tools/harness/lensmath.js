@@ -25,7 +25,7 @@ function lensUniforms(lens, p, phoneEq, longSide) {
            fieldPx, diffPx, starAmt, starN, starLen: 0.04 + 0.08 * shut, distortK: (p.distort || 0) / 100,
            bloom: native ? 0 : (p.bloom || 0) * (0.15 + 0.85 * fade), fade, catN: nRatio,
            astigPx: native ? 0 : (p.astig || 0) * 0.0015 * longSide / nRatio, apodA: (p.apod || 0) * 3.9 / (nRatio * nRatio),
-           diffRim: 0.3 * shut, saC0: 0.015 * longSide };
+           diffRim: 0.3 * shut, saC0: 0.015 * longSide * (1 + 8 * Math.max(0, Math.abs(p.rim || 0) - 0.5) ** 2) };   // LensMath: grows with the SA
 }
 // FlareSources.find: connected regions of the bright pass alpha (row 0 = image top)
 function findSources(rgba, w, h, max = 6) {
@@ -56,7 +56,7 @@ function sourceUniforms(src, maxN = 6) {
   return {n: Math.min(src.length, maxN), a, c};
 }
 function javaHash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0; return h; }
-function ghostTable(lensId, count, halo, coat, fNumber, maxN = 10) {
+function ghostTable(lensId, count, halo, coat, fNumber, maxN = 10, haloColor = null) {
   const M64 = (1n << 64n) - 1n;
   let seed = (BigInt.asUintN(64, BigInt(javaHash(lensId))) ^ 0x5DEECE66Dn) & M64;
   const rnd = () => { seed = (seed * 6364136223846793005n + 1442695040888963407n) & M64; const v = Number((seed >> 33n) & 0xFFFFFFn); return v / 0xFFFFFF; };
@@ -76,7 +76,8 @@ function ghostTable(lensId, count, halo, coat, fNumber, maxN = 10) {
   }
   if (halo > 0.001 && k < maxN) {
     g[k * 4] = 0.35 + 0.3 * rnd(); g[k * 4 + 1] = Math.min(0.45, Math.max(0.12, 0.28 * Math.min(stop, 1.5))); g[k * 4 + 2] = halo * 2.5; g[k * 4 + 3] = 1;
-    c[k * 3] = 0.85; c[k * 3 + 1] = 0.92; c[k * 3 + 2] = 1; k++;
+    const hc = haloColor || [0.85, 0.92, 1];   // Lens.haloColor
+    c[k * 3] = hc[0]; c[k * 3 + 1] = hc[1]; c[k * 3 + 2] = hc[2]; k++;
   }
   return {n: k, g, c};
 }

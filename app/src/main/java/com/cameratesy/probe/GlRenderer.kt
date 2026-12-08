@@ -75,7 +75,7 @@ class GlRenderer(private val ctx: Context) {
 
     private fun compileAll() {
         val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
-        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats")) {
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats", "mip")) {
             val p = glCreateProgram()
             glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
@@ -288,7 +288,7 @@ class GlRenderer(private val ctx: Context) {
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure + p.meterShift,
             "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
             "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop) + fu)
-        glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
+        mips(prep)
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()
         val t1 = target(key + "tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target(key + "tile2", tw, th, GL_R16F, GL_NEAREST)
@@ -312,9 +312,9 @@ class GlRenderer(private val ctx: Context) {
             val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
             val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
             val bres = floatArrayOf(bw.toFloat(), bh.toFloat()); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
-            glBindTexture(GL_TEXTURE_2D, bok.id); glGenerateMipmap(GL_TEXTURE_2D)
+            mips(bok)
             pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
-            glBindTexture(GL_TEXTURE_2D, b1.id); glGenerateMipmap(GL_TEXTURE_2D)
+            mips(b1)
             val lod = kotlin.math.log2(max(1f, bw.toFloat() / sw))
             pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod, "uStep" to 1f))
             pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
@@ -340,6 +340,38 @@ class GlRenderer(private val ctx: Context) {
             "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L), rows)
         return fin
     }
+
+    /**
+     * The mip chain of [t] (RGBA16F), each level the exact mean of the area it covers (mip.frag), at any size.
+     * glGenerateMipmap halves odd sizes by dropping or resampling rows / columns, so a single bright pixel (a light
+     * boosted ~70x for its bokeh disc) could be missing from the coarse levels the gather reads large discs from: a big
+     * out-of-focus light kept 5% of its energy at 1080 x 810 and all of it at 1024 x 768. glGenerateMipmap here only
+     * allocates the levels; a level can't be rendered while the texture is sampled (the attached level must lie in
+     * [base, max], and sampling it would be a feedback loop), so each is made in a scratch texture with [t] limited to
+     * the level above, then blitted into place.
+     */
+    private fun mips(t: Tex) {
+        glBindTexture(GL_TEXTURE_2D, t.id); glGenerateMipmap(GL_TEXTURE_2D)
+        val sw = max(1, t.w / 2); val sh = max(1, t.h / 2)
+        val scr = target("mipScratch${sw}x$sh", sw, sh, GL_RGBA16F, GL_NEAREST)     // one per size: prep, bokeh and bright pass differ
+        if (mipFb == 0) { val f = IntArray(1); glGenFramebuffers(1, f, 0); mipFb = f[0] }
+        val p = progs["mip"]!!
+        var w = t.w; var h = t.h; var k = 0
+        while (w > 1 || h > 1) {
+            val nw = max(1, w / 2); val nh = max(1, h / 2)
+            glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, scr.fbo); glViewport(0, 0, nw, nh)
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t.id); glUniform1i(glGetUniformLocation(p, "uSrc"), 0)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, k); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, k)
+            glDrawArrays(GL_TRIANGLES, 0, 3)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, scr.fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mipFb)
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, k + 1)
+            glBlitFramebuffer(0, 0, nw, nh, 0, 0, nw, nh, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+            glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            w = nw; h = nh; k++
+        }
+    }
+    private var mipFb = 0
 
     /** BLOOM's glow: [src] (mipmapped, long side [srcLong] px) blurred into [a] (sigma 1% of the long side) and [b] (2.5%)
      *  on the fixed-size soft buffers ([tmp], [a], [b] all [sres], long side 360). */
@@ -390,7 +422,7 @@ class GlRenderer(private val ctx: Context) {
         /** The lens' ghosts and halo, drawn per pixel for each light in final.frag (ghostsFx). Coating: a single-layer
          *  coat reflects several times more than a multicoat (Zeiss), and purple. */
         fun ghostUniforms(lens: Lens, p: LensParams, L: LensMath.U): Map<String, Any> {
-            val (gn, ga, gc) = FlareSources.ghosts(lens.id, Math.round(p.ghosts), p.halo, p.coat, p.fNumber)
+            val (gn, ga, gc) = FlareSources.ghosts(lens.id, Math.round(p.ghosts), p.halo, p.coat, p.fNumber, haloColor = lens.haloColor)
             return mapOf("uGhostN" to gn, "uGhost" to UArr(4, ga), "uGhostCol" to UArr(3, gc),
                 "uGhostAmt" to p.flare * (1f + 3f * p.coat), "uHaloAmt" to (1f + 3f * p.coat),
                 "uGhostShape" to floatArrayOf(p.blades, Math.toRadians(p.rot.toDouble()).toFloat(), L.round, L.fade))

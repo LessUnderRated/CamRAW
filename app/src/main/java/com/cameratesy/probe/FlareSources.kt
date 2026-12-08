@@ -81,7 +81,7 @@ object FlareSources {
      * reflection - multicoat green / magenta / amber / blue, single coat mostly magenta-purple (Zeiss: MgF2 reflects
      * red and blue). Returns (uGhost[i] = m, size, weight, ring) and uGhostCol[i].
      */
-    fun ghosts(lensId: String, count: Int, halo: Float, coat: Float, fNumber: Float, maxN: Int = 10): Triple<Int, FloatArray, FloatArray> {
+    fun ghosts(lensId: String, count: Int, halo: Float, coat: Float, fNumber: Float, maxN: Int = 10, haloColor: FloatArray? = null): Triple<Int, FloatArray, FloatArray> {
         var seed = lensId.hashCode().toLong() xor 0x5DEECE66DL
         fun rnd(): Float { seed = (seed * 6364136223846793005L + 1442695040888963407L); return ((seed ushr 33) and 0xFFFFFF).toFloat() / 0xFFFFFF }
         val g = FloatArray(maxN * 4); val c = FloatArray(maxN * 3)
@@ -102,7 +102,8 @@ object FlareSources {
         if (halo > 0.001f && k < maxN) {
             // a strongly defocused ghost seen as a large thin ring (an arc where the frame cuts it)
             g[k * 4] = 0.35f + 0.3f * rnd(); g[k * 4 + 1] = (0.28f * min(stop, 1.5f)).coerceIn(0.12f, 0.45f); g[k * 4 + 2] = halo * 2.5f; g[k * 4 + 3] = 1f
-            c[k * 3] = 0.85f; c[k * 3 + 1] = 0.92f; c[k * 3 + 2] = 1f; k++
+            val hc = haloColor ?: floatArrayOf(0.85f, 0.92f, 1f)
+            c[k * 3] = hc[0]; c[k * 3 + 1] = hc[1]; c[k * 3 + 2] = hc[2]; k++
         }
         return Triple(k, g, c)
     }

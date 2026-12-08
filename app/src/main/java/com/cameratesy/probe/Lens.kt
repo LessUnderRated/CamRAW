@@ -20,6 +20,9 @@ data class Lens(
     val astig: Float = 0f, val onion: Float = 0f, val apod: Float = 0f, val squeeze: Float = 1f,
     val sim: Int = 0, val simAmt: Float = 0f, val chrome: Float = 0f, val chromeBlue: Float = 0f,   // maker colour look (FilmSim index, 0 = none) and its default intensity
     val hood: Boolean = true,          // ships with a hood (lenses.json "hood": false for those that don't)
+    /** HALO ring colour (linear RGB, brightest 1) where a lens has its own, e.g. the Pentax 67 105's red-orange ring;
+     *  null = the usual faint bluish white */
+    val haloColor: FloatArray? = null,
 ) {
     val eq35 get() = if (isNative) 0f else focal * 36f / sensorW
     val isNative get() = focal <= 0f
@@ -44,7 +47,8 @@ data class Lens(
                     f("highlights"), f("bloom"), f("vignette"), f("grain"), o.optDouble("minFocus", 0.0).toFloat(),
                     g(o, "flare"), g(o, "ghosts"), g(o, "halo"), g(o, "coat"), g(o, "stars"), g(o, "streak"), g(o, "haze"),
                     g(o, "warm"), g(o, "distort"), g(o, "field"), g(o, "astig"), g(o, "onion"), g(o, "apod"), g(o, "squeeze", 1f),
-                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"), g(o, "chrome"), g(o, "chromeBlue"), o.optBoolean("hood", true))
+                    FilmSim.index(o.optString("sim", "")), g(o, "simAmt"), g(o, "chrome"), g(o, "chromeBlue"), o.optBoolean("hood", true),
+                    o.optJSONArray("haloColor")?.let { a -> FloatArray(3) { a.getDouble(it).toFloat() } })
             }
         }
     }
@@ -207,7 +211,11 @@ object LensMath {
             fieldPx, diffPx, starAmt, starN, 0.04f + 0.08f * shut, p.distort / 100f, vigNat,
             if (lens.isNative) 0f else p.bloom * (0.15f + 0.85f * fade), fade,
             nRatio, if (lens.isNative) 0f else p.astig * 0.0015f * longSide / nRatio,
-            p.apod * 3.9f / (nRatio * nRatio), 0.3f * shut, 0.015f * longSide)
+            p.apod * 3.9f / (nRatio * nRatio), 0.3f * shut,
+            // the SA rim halves at a blur that grows with the amount of spherical aberration: unchanged up to RIM 0.5,
+            // 3x at RIM 1 - soap-bubble lenses (Trioplan: rim ~2.2x the disc inside on large discs, 35mmc / phillipreeve
+            // samples) kept only ~1.05-1.3x with one fixed 1.5%
+            0.015f * longSide * (1f + 8f * max(0f, abs(p.rim) - 0.5f).let { it * it }))
     }
 
     /** Standard full-stop-ish aperture scale from the lens' max aperture down to f/16. */

@@ -227,7 +227,7 @@ class LiveRenderer(
             CrashLog.glStep(ctx, null); sp.edit().putLong("effectsOffVersion", ver).commit()
         }
         if (sp.getLong("effectsOffVersion", -1L) == ver || Shared.safeMode) effectsOk = false
-        for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats")) {
+        for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats", "mip")) {
             if (!effectsOk && n !in essential) continue
             CrashLog.glStep(ctx, "live shader $n (version code $ver)")
             try {
@@ -425,6 +425,31 @@ class LiveRenderer(
 
     private var ambFlip = false
 
+    /** The mip chain with each level the exact mean of the area it covers (see GlRenderer.mips: glGenerateMipmap lost
+     *  big out-of-focus lights at odd sizes); glGenerateMipmap alone if the mip shader didn't compile on this GPU. */
+    private fun mips(t: Tex) {
+        glBindTexture(GL_TEXTURE_2D, t.id); glGenerateMipmap(GL_TEXTURE_2D)
+        val p = progs["mip"] ?: return
+        val sw = max(1, t.w / 2); val sh = max(1, t.h / 2)
+        val scr = target("mipScratch${sw}x$sh", sw, sh, GL_RGBA16F, GL_NEAREST)
+        if (mipFb == 0) { val f = IntArray(1); glGenFramebuffers(1, f, 0); mipFb = f[0] }
+        var w = t.w; var h = t.h; var k = 0
+        while (w > 1 || h > 1) {
+            val nw = max(1, w / 2); val nh = max(1, h / 2)
+            glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, scr.fbo); glViewport(0, 0, nw, nh)
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t.id); glUniform1i(glGetUniformLocation(p, "uSrc"), 0)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, k); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, k)
+            glDrawArrays(GL_TRIANGLES, 0, 3)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, scr.fbo); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mipFb)
+            glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.id, k + 1)
+            glBlitFramebuffer(0, 0, nw, nh, 0, 0, nw, nh, GL_COLOR_BUFFER_BIT, GL_NEAREST)
+            glBindFramebuffer(GL_FRAMEBUFFER, 0)
+            w = nw; h = nh; k++
+        }
+    }
+    private var mipFb = 0
+
     private fun present(view: Tex) {
         glBindTexture(GL_TEXTURE_2D, view.id); glGenerateMipmap(GL_TEXTURE_2D)
         // ambient colour field: 16x24 dominant colours, temporally smoothed (ping-pong)
@@ -500,7 +525,7 @@ class LiveRenderer(
             "uHighlights" to pp.highlights, "uExposure" to pp.exposure, "uEdge" to 80f * pp.edges, "uSpatial" to 0.7f / (pp.smooth * pp.smooth),
             "uStride" to maxOf(1f, pp.smooth * 1.5f), "uFarClip" to pp.farClip, "uRange" to pp.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx))
-        glBindTexture(GL_TEXTURE_2D, prep.id); glGenerateMipmap(GL_TEXTURE_2D)
+        mips(prep)
         val tw = ceil(RW / 8.0).toInt(); val th = ceil(RH / 8.0).toInt()
         val t1 = target("tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target("tile2", tw, th, GL_R16F, GL_NEAREST)
         pass("tilemax", t1.fbo, tw, th, listOf("uSrc" to prep.id), mapOf("uSrcRes" to res))
@@ -515,7 +540,7 @@ class LiveRenderer(
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
-        glBindTexture(GL_TEXTURE_2D, bok.id); glGenerateMipmap(GL_TEXTURE_2D)
+        mips(bok)
         pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
         // soft copies (bloom, ghosts) and the lens glow on a buffer 360 px on the long side, as GlRenderer: their blur is
         // then the same share of the frame as in the editor and the saved photo (on the quarter-res 180 x 240 buffer it
