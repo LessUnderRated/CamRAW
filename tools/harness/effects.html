@@ -112,6 +112,17 @@ function scene(kind, W, H) {
     for (let i = 0; i < 4; i++) dot(60 + i * 45, 470, 2.2, '#fff');
     setD((x, y) => (x >= 250 * k && x < 470 * k && y >= 170 * k && y < 370 * k) ? 0.6 : (y > 430 * k && x < 250 * k ? 0.33 : 12));
     focus = 0.6;
+  } else if (kind === 'screen') {
+    // a dark room lit by a bright monitor with picture content, small bright UI dots along its top, an LED in the room
+    g.fillStyle = '#07080a'; g.fillRect(0, 0, W, H);
+    const gr = g.createLinearGradient(80 * k, 0, 640 * k, 0); gr.addColorStop(0, '#d8c8b0'); gr.addColorStop(0.5, '#ffffff'); gr.addColorStop(1, '#e8d0c0');
+    g.fillStyle = gr; g.fillRect(80 * k, 150 * k, 560 * k, 260 * k);
+    g.fillStyle = '#ff5a1e'; g.fillRect(300 * k, 170 * k, 160 * k, 120 * k);
+    g.fillStyle = '#3a2418'; g.fillRect(150 * k, 300 * k, 120 * k, 80 * k);
+    for (let i = 0; i < 9; i++) dot(110 + i * 62, 135, 2.2, '#fff');
+    dot(620, 470, 1.6, '#cfe2ff');
+    setD((x, y) => (y > 120 * k && y < 420 * k) ? 0.9 : 3);
+    focus = 0.9;
   } else if (kind === 'disc') {
     // LensTip-style: point lights far behind focus, one at the centre, one near the top-right corner
     g.fillStyle = '#05060a'; g.fillRect(0, 0, W, H);

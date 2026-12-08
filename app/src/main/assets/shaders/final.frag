@@ -183,18 +183,21 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
             }
         }
         if (uStreak > 0.001) {
-            // ANAMORPHIC STREAK (SIRUI 50/1.8 1.33x, Fstoppers stills): a saturated blue band ~1.5% of the frame thick
-            // (flat-topped, soft edges) at the light's height (linear RGB ~0, 0.4, 1), over a thin bright core that fades
-            // within a few % of the frame
-            // brightest at the light, fading and thinning toward the frame's left and right edges (to ~1/5 at a frame
-            // width away) - a band of constant strength edge to edge read as a line drawn across the picture
+            // ANAMORPHIC STREAK (SIRUI 50/1.8 1.33x, Fstoppers stills): from a small intense light, a saturated blue band
+            // ~1.5% of the frame thick (flat-topped, soft edges) at the light's height (linear RGB ~0, 0.4, 1) over a thin
+            // bright core. The streak is the light's own image smeared sideways, so a LARGE bright area (a screen, a
+            // window) gives a band as tall as itself with its light spread over that height - a broad faint glow, never a
+            // hairline: drawing every source as a thin line put crisp lines across screens and windows
+            // brightest at the light, fading and thinning toward the frame's left and right edges (~1/5 a frame away)
             float xr = abs(v.x) / (0.3 * L);
             float along = 1.0 / (1.0 + xr * xr);
-            float hw = 0.0075 * L * (0.3 + 0.7 * along);                   // half of the band's FWHM, tapering
+            float h0 = 0.0075 * L;
+            float hs = max(h0, rs);                                        // the band is at least as tall as the light
+            float hw = hs * (0.3 + 0.7 * along);                           // half of the band's FWHM, tapering
             float yb = abs(v.y) / hw;
-            float band = exp(-yb * yb * yb);                               // flat top, soft edges
-            float th = max(0.7, L / 1800.0);
-            float core = exp(-v.y * v.y / (th * th)) / pow(1.0 + abs(v.x) / (0.03 * L), 1.3);
+            float band = exp(-yb * yb * yb) * (h0 / hs);                   // flat top, soft edges; energy over the height
+            float t0 = max(0.7, L / 1800.0), th = max(t0, rs);
+            float core = exp(-v.y * v.y / (th * th)) * (t0 / th) / pow(1.0 + abs(v.x) / (0.03 * L), 2.0);
             float Es = sqrt(min(E, 16.0) / 4.0);
             // only strong lights throw the band (stage lights, the sun); small background lights don't (Fujilove night
             // samples: oval bokeh, no streaks) - they keep the faint core
