@@ -65,6 +65,9 @@ class CameraActivity : Activity() {
         /** RAW: share of the picture that may be saturated on the sensor before the frame is shot again darker */
         const val RAW_CLIP_OK = 0.003f
         const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
+        /** METER: one RAW frame with its light map; metering is chosen in the editor afterwards. The live meter runs only here. */
+        const val MODE_METER = 3
+        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER")
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
         const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6
         /** HDR burst at most this many frames (the GPU merge takes up to 8) */
@@ -167,6 +170,7 @@ class CameraActivity : Activity() {
     private var aeTick = 0
     // the meter's controls on the camera screen's own: EV pill, a row of pills, and - with the meter open - the arc dial
     private lateinit var meterBar: MeterBar
+    private lateinit var meterDock: LinearLayout
     private lateinit var meterRow: LinearLayout
     private val meterChips = LinkedHashMap<String, TextView>()
     private var meterMode = false                          // the dial and its corner buttons belong to the meter
@@ -327,6 +331,7 @@ class CameraActivity : Activity() {
         chip("setup", "SETUP") { meterSetup() }
         meterRow = chips.apply { visibility = View.GONE }
         val dock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        meterDock = dock
         dock.addView(meterBar, LinearLayout.LayoutParams(MATCH_PARENT, (56 * dp).toInt()))
         dock.addView(meterRow, LinearLayout.LayoutParams(MATCH_PARENT, (30 * dp).toInt()).apply { topMargin = (8 * dp).toInt() })
         box.addView(dock, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (10 * dp).toInt() })
@@ -414,8 +419,9 @@ class CameraActivity : Activity() {
             setOnClickListener { takePicture() }
         }
         val probe = pill("HDR", 13f) {
-            mode = (mode + 1) % 3; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr()
-            toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data")[mode])
+            mode = (mode + 1) % 4; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
+            toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
+                "METER · one RAW frame with its light map: choose the metering afterwards (editor, LIGHT tab)")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -427,7 +433,7 @@ class CameraActivity : Activity() {
         shakeGlow = ShakeGlow(this)
         root.addView(shakeGlow, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(root)
-        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr(); styleMeter()
+        highlightZoom(); bindDial(); styleLive(); styleView(); styleLensBtn(); styleHdr(); meterForMode()
         refreshBackdrop()
     }
 
@@ -512,6 +518,15 @@ class CameraActivity : Activity() {
         d.bind(); dial.invalidate()
     }
 
+    /** The live meter belongs to METER mode: on there (its pill shows), off - no RAW meter frames - in the other modes. */
+    private fun meterForMode() {
+        val on = mode == MODE_METER
+        if (!on && meterMode) toggleMeter(false)
+        if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN } }
+        meterDock.visibility = if (on) View.VISIBLE else View.GONE
+        styleMeter(); meterView.refresh()
+    }
+
     /** Open / close the meter: its settings take over the dial and the corner buttons, its pills show on the viewfinder. */
     private fun toggleMeter(open: Boolean = !meterMode) {
         if (open && !meter.enabled) { meter.enabled = true; camH.post { repeat() } }
@@ -550,7 +565,6 @@ class CameraActivity : Activity() {
             }
             .setPositiveButton("Done", null)
             .setNeutralButton("Calibrate…") { _, _ -> calibrationDialog() }
-            .setNegativeButton("Meter off") { _, _ -> meter.enabled = false; meter.locked = false; meter.drive = false; toggleMeter(false); camH.post { repeat() } }
             .show()
     }
 
@@ -740,7 +754,7 @@ class CameraActivity : Activity() {
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
-        val rawMode = (mode == MODE_RAW || mode == MODE_HDR) && camId !in rawRefused
+        val rawMode = (mode == MODE_RAW || mode == MODE_HDR || mode == MODE_METER) && camId !in rawRefused
         rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
@@ -783,7 +797,7 @@ class CameraActivity : Activity() {
                 toast("Camera session failed")
             }
         }
-        AppLog.log(this, "Session · mode ${listOf("HDR", "1×", "RAW")[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
+        AppLog.log(this, "Session · mode ${MODE_NAMES[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -1080,7 +1094,7 @@ class CameraActivity : Activity() {
         if (targetFor(z).id != camId || (camId == logicalId && sessionKind(z) != confKind)) ui.postDelayed(reconfigure, 350)
     }
 
-    private fun rawModeOn() = mode == MODE_RAW || mode == MODE_HDR
+    private fun rawModeOn() = mode == MODE_RAW || mode == MODE_HDR || mode == MODE_METER
     /** The camera for zoom [z]: in the RAW modes the lens whose own 1x is the largest at or below [z]; else the logical. */
     private fun targetFor(z: Float): CamOpt {
         if (!rawModeOn()) return logicalOpt
@@ -1233,6 +1247,7 @@ class CameraActivity : Activity() {
     }
 
     private fun takePicture() {
+        Shared.meterShot = null
         if (burstSession) { takeBurst(); return }
         if (rawSession) { if (mode == MODE_HDR) waitSteady { takeRaw(true) } else takeRaw(false); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
@@ -1488,6 +1503,7 @@ class CameraActivity : Activity() {
         /** The RAW frame's own metadata: for the physical stream, that sub-camera's part of the result. */
         fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
+        val meterShotMode = mode == MODE_METER && !hdr
         // the meter's reading for this shot (DNG tags, RAW develop exposure); its RAW frames stop while the capture runs
         val shotMeter = if (meter.enabled) meter.shot() else null
         val meterDrives = driveExposure() != null
@@ -1637,6 +1653,13 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     val hl = (if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else "") +
                         (shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { String.format(Locale.US, " · metered %s EV %.1f", it.mode.label, it.evRender) } ?: "")
+                    // METER mode: the frame's light map goes with the shot, for metering in the editor
+                    if (meterShotMode && rres != null) try {
+                        val g = meterGridOf(inp, meta(rres), rch, phys ?: camId, crop)
+                        Shared.meterShot = Shared.MeterShot(g, out.ev, sensorOrientation, crop)
+                        AppLog.log(this, String.format(Locale.US, "METER shot: light map of the frame · EV_capture %.2f · matrix reads EV %.2f · developed at %+.2f EV · Y_target %.4f",
+                            g.evFrame, LightMeter.read(g, LightMeter.Mode.MATRIX).ev, out.ev, g.yTarget))
+                    } catch (t: Throwable) { AppLog.log(this, "METER shot: no light map (${t.message})") }
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
                         String.format(Locale.US, "%s %dx%d · %+.1f EV%s · %d ms", tag, out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
@@ -1918,6 +1941,31 @@ class CameraActivity : Activity() {
         return "Pictures/CamRaw/$name$tags"
     }
 
+    /**
+     * The light map of a captured RAW frame ([inp], with its own result): the meter's 128 x 96 grid of absolute EV100,
+     * as the live meter makes it. Cells outside the picture (zoom crop) are left out of the metering.
+     */
+    private fun meterGridOf(inp: RawDevelop.Input, res: CaptureResult, ch: CameraCharacteristics, key: String, crop: Float): LightMeter.Grid {
+        val fm = ch.get(CameraCharacteristics.SENSOR_FORWARD_MATRIX1)
+        val yW = fm?.let { m -> floatArrayOf(m.getElement(0, 1).toFloat(), m.getElement(1, 1).toFloat(), m.getElement(2, 1).toFloat()) }?.takeIf { it.sum() > 0.5f } ?: floatArrayOf(0.2126f, 0.7152f, 0.0722f)
+        val gG = maxOf(1e-3f, 0.5f * (inp.gains[1] + inp.gains[2]))
+        val w = inp.w; val data = inp.data
+        val f = LightMeter.Frame(w, inp.h, LightMeter.Px { x, y -> data[y * w + x].toInt() and 0xFFFF }, inp.cfa, inp.black, inp.white,
+            inp.shading, inp.mapW, inp.mapH, false, floatArrayOf(inp.gains[0] / gG, 1f, inp.gains[3] / gG), yW,
+            res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 1L, res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100,
+            res.get(CaptureResult.LENS_APERTURE) ?: ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.8f,
+            noise = res.get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() }?.map { it.second }?.average()?.toFloat() ?: 0f)
+        val g = LightMeter.grid(f, meter.cal(key))
+        if (crop > 1.01f) {
+            val lo = 0.5f - 0.5f / crop; val hi = 0.5f + 0.5f / crop
+            for (y in 0 until LightMeter.GH) for (x in 0 until LightMeter.GW) {
+                val u = (x + 0.5f) / LightMeter.GW; val v = (y + 0.5f) / LightMeter.GH
+                if (u < lo || u > hi || v < lo || v > hi) g.flags[y * LightMeter.GW + x] = LightMeter.NOISY
+            }
+        }
+        return g
+    }
+
     private fun rawData(img: Image): ShortArray {
         val w = img.width; val h = img.height; val pl = img.planes[0]
         val buf = pl.buffer.order(java.nio.ByteOrder.nativeOrder()); val rs = pl.rowStride
@@ -2075,7 +2123,7 @@ class CameraActivity : Activity() {
     }
 
     private fun styleHdr() {
-        hdrBtn.text = listOf("HDR", "1×", "RAW")[mode]
+        hdrBtn.text = MODE_NAMES[mode]
         (hdrBtn.background as? GradientDrawable)?.setColor(if (mode != MODE_SINGLE) accent else Color.argb(120, 0, 0, 0))
     }
 
@@ -2085,6 +2133,7 @@ class CameraActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let {
+            Shared.meterShot = null
             Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0); openEditor(it, 0f, null, true)
         }
     }

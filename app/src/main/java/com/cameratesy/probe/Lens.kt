@@ -78,6 +78,8 @@ data class LensParams(
     var colorMatch: Float = 1f,    // RAW: how much of the phone JPEG's colour the develop takes (0 camera matrix only, 1 matched)
     var hood: Int = 1,             // lens hood: 1 on, 0 off (blocks stray light from outside the frame)
     var filter: Int = 0,           // filter on the lens: 0 none, 1 multi-coated UV, 2 single-coated UV, 3 uncoated UV
+    var metering: Int = 0,         // METER-mode shots: 0 as developed (phone match), 1 matrix, 2 average, 3 centre, 4 spot, 5 highlights
+    var meterShift: Float = 0f,    // the exposure change that metering asks for (EV), on top of EXPOSURE
 ) {
     fun applyLens(l: Lens) {
         fNumber = if (l.isNative) 2f else l.maxF

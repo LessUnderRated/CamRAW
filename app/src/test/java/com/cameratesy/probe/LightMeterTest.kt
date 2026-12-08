@@ -188,5 +188,25 @@ class LightMeterTest {
         assertEquals(0.135f, LightMeter.yTargetFromNoise(1.6e-6f * 100, 100, 2.0f), 0.002f)
     }
 
+    /** METER mode: metering chosen after the shot - the gain from the light map puts what the mode reads at 0.18. */
+    @Test fun meteringAfterTheShot() {
+        // a face (150 cd/m^2) against a bright background (900), shot a stop darker than a meter would for the background
+        // (the face is then 3.6 stops under middle grey in the RAW - still above the noise floor)
+        val scene = { u: Float, v: Float -> if (u > 0.4f && u < 0.6f && v > 0.35f && v < 0.65f) 150f else 900f }
+        val t = 1.8 * 1.8 * 12.5 / (900 * 100) / 2.0
+        val g = LightMeter.grid(frame(scene, 1.8f, t, 100), cal)
+        fun rawY(lum: Float) = LightMeter.Y_TARGET_DEFAULT * lum * t.toFloat() * 100 / (LightMeter.K * 1.8f * 1.8f)
+        // spot on the face: its raw level times the gain is middle grey
+        val spot = LightMeter.read(g, LightMeter.Mode.SPOT, LightMeter.Where(0.5f, 0.5f, 3f))
+        assertEquals(0.18f, rawY(150f) * LightMeter.renderGain(spot.ev, g.evFrame, g.yTarget), 0.004f)
+        // average: dominated by the background, so the face comes out well under middle grey
+        val avg = LightMeter.read(g, LightMeter.Mode.AVERAGE)
+        val face = rawY(150f) * LightMeter.renderGain(avg.ev, g.evFrame, g.yTarget)
+        assertTrue("face at $face", face < 0.05f)
+        // the shift the editor applies is relative to how the shot was developed
+        val evDev = 1.0f
+        assertEquals(log2(0.18f / rawY(150f)) - evDev, log2(LightMeter.renderGain(spot.ev, g.evFrame, g.yTarget)) - evDev, 0.03f)
+    }
+
     data class Quad(val l: Float, val n: Float, val t: Double, val iso: Int)
 }

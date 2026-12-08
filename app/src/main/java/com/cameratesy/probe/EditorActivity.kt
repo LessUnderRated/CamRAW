@@ -171,6 +171,7 @@ class EditorActivity : Activity() {
             measureNoise(bmp)
             rebuild(bmp)
             setPill(p.note)
+            applyMetering()
             AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
         } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
         finally { merging = false; ui.post { requestRender(); overlay.invalidate() } }
@@ -253,6 +254,33 @@ class EditorActivity : Activity() {
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
         ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(shown) }
+    }
+
+    @Volatile private var meterRead = Float.NaN            // the scene EV the chosen metering reads (for the label)
+
+    /** METERING: the exposure shift that puts what the chosen mode reads at middle grey, from the shot's light map. */
+    private fun applyMetering() {
+        val ms = Shared.meterShot; val m = params.metering
+        if (ms == null || m == 0) { params.meterShift = 0f; meterRead = Float.NaN; return }
+        // the tapped point, in the uncropped picture, then in the sensor frame (the picture is rotated and centre-cropped)
+        val c = if (curCrop > 0f) curCrop else 1f
+        val nx = 0.5f + (focusUv[0] - 0.5f) / c; val ny = 0.5f + (focusUv[1] - 0.5f) / c
+        val (sx, sy) = when (ms.orientation) { 90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny }
+        val u = (0.5f + (sx - 0.5f) / ms.crop).coerceIn(0f, 1f); val v = (0.5f + (sy - 0.5f) / ms.crop).coerceIn(0f, 1f)
+        val mode = listOf(LightMeter.Mode.MATRIX, LightMeter.Mode.AVERAGE, LightMeter.Mode.CENTER, LightMeter.Mode.SPOT, LightMeter.Mode.ETTR)[(m - 1).coerceIn(0, 4)]
+        val r = LightMeter.read(ms.grid, mode, LightMeter.Where(u, v, 3f))
+        if (r.ev.isNaN()) { params.meterShift = 0f; meterRead = Float.NaN; return }
+        meterRead = r.ev
+        params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.grid.evFrame, ms.grid.yTarget)) - ms.evDev).coerceIn(-3f, 3f)
+    }
+
+    private fun meterNote(i: Int): String = when {
+        Shared.meterShot == null && merging -> "developing the RAW…"
+        Shared.meterShot == null -> "METER-mode shots only · switch the camera's mode pill to METER"
+        i == 0 -> "as developed · matched to the phone's exposure"
+        meterRead.isNaN() -> "no reading there (clipped or too dark)"
+        else -> String.format(Locale.US, "%s · scene EV %.1f · %+.1f EV%s", listOf("", "matrix", "average", "centre-weighted", "spot", "highlights kept")[i], meterRead, params.meterShift,
+            if (i == 4) " · tap the picture to place it" else "")
     }
 
     private fun renderLoop() {
@@ -547,6 +575,9 @@ class EditorActivity : Activity() {
             Ctl("WARMTH", -1f, 1f, 0f, listOf("cool", "", "0", "", "warm"), { it.warm }, { p, v -> p.warm = v }),
         )
         "LIGHT" -> listOf(
+            // METER-mode shots: metering chosen after the shot, from the capture's light map (Shared.meterShot)
+            Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
+                note = { meterNote(it) }),
             Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
             Ctl("BLOOM", get = { it.bloom }, set = { p, v -> p.bloom = v }),
@@ -893,6 +924,7 @@ class EditorActivity : Activity() {
             if (now - lastMoveFocus < 60) return
             lastMoveFocus = now
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
+            if (params.metering == 4) applyMetering()          // spot metering follows the tapped point
             requestRender()
         }
     }
