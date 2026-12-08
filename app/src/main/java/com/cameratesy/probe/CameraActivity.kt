@@ -171,6 +171,7 @@ class CameraActivity : Activity() {
     private var aeTick = 0
     // the meter's controls on the camera screen's own: EV pill, a row of pills, and - with the meter open - the arc dial
     private lateinit var meterBar: MeterBar
+    private var meterBtn: TextView? = null
     private lateinit var meterDock: LinearLayout
     private lateinit var meterRow: LinearLayout
     private val meterChips = LinkedHashMap<String, TextView>()
@@ -317,8 +318,8 @@ class CameraActivity : Activity() {
         box.addView(reticle, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         meterView = MeterView(this, meter, meterActions)
         box.addView(meterView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        // the meter's readout and tools sit at the bottom of the viewfinder, next to the dial: a small EV pill when
-        // closed; open, one card (EV, equivalent settings, histogram) over a row of pills
+        // the meter's card and tools sit at the bottom of the viewfinder while it is open (EV, equivalent settings,
+        // histogram over a row of pills); closed, its reading is on the meter button in the bottom row
         meterBar = MeterBar(this, meter, object : MeterBar.Host {
             override fun tap() = meterTap()
             override fun longPress() { if (meter.enabled) meterLock() }
@@ -344,6 +345,7 @@ class CameraActivity : Activity() {
         val dock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         meterDock = dock
         dock.addView(meterBar, LinearLayout.LayoutParams(MATCH_PARENT, (56 * dp).toInt()))
+        meterBar.visibility = View.GONE                   // the card shows only while the meter is open
         dock.addView(meterRow, LinearLayout.LayoutParams(MATCH_PARENT, (30 * dp).toInt()).apply { topMargin = (8 * dp).toInt() })
         box.addView(dock, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.BOTTOM).apply { bottomMargin = (10 * dp).toInt() })
         // the viewfinder layer (reticle, tap / pinch, meter) over the live picture - v0.68 to v0.70 lost this line
@@ -426,7 +428,12 @@ class CameraActivity : Activity() {
         bottom.addView(zoomRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val gallery = pill("Gallery", 13f) { pickFromGallery() }.apply { setOnLongClickListener { AppLog.show(this@CameraActivity); true } }
+        // the light meter's button where Gallery was: "METER" while idle (nothing measured), the reading while in use;
+        // long press: AE lock while metering, else the app log
+        val meterBtnV = pill("METER", 13f) { meterTap() }.apply {
+            setOnLongClickListener { if (meter.enabled) meterLock() else AppLog.show(this@CameraActivity); true }
+        }
+        meterBtn = meterBtnV
         val shutter = View(this).apply {
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE); setStroke((4 * dp).toInt(), Color.argb(160, 255, 255, 255)) }
             setOnClickListener { takePicture() }
@@ -438,7 +445,7 @@ class CameraActivity : Activity() {
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
-        row.addView(gallery, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
+        row.addView(meterBtnV, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
         row.addView(shutter, LinearLayout.LayoutParams((64 * dp).toInt(), (64 * dp).toInt()))
         row.addView(probe, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((28 * dp).toInt(), 0, (36 * dp).toInt(), 0) })
         bottom.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = (12 * dp).toInt() })
@@ -532,20 +539,27 @@ class CameraActivity : Activity() {
         d.bind(); dial.invalidate()
     }
 
-    /** The live meter belongs to METER mode: on there (its pill shows), off - no RAW meter frames - in the other modes. */
+    /** The live meter runs (RAW meter frames, readings, the readout) only while it is in use: always in METER mode; in
+     *  RAW and HDR while its card is open, or after you closed it while it still does something for the photo: an AE lock,
+     *  saved spots, or driving the exposure (only once opened this session - the saved AUTO-METER setting alone doesn't
+     *  start it). False colour / zebra are settings of its display, not a reason to run. Otherwise nothing is measured
+     *  or shown. Single JPEG: none. */
+    private fun meterInUse() = meterMode || meterOpening || meter.locked || meter.saved.isNotEmpty() || (meter.enabled && meter.drive)
+    private var meterOpening = false
+
     private fun meterForMode() {
-        // METER mode: always on. RAW and HDR: an option (the pill reads "METER" until tapped). Single JPEG: none.
         val offered = mode != MODE_SINGLE
-        val on = !Shared.safeMode && (mode == MODE_METER || (offered && meter.live))
+        val on = !Shared.safeMode && (mode == MODE_METER || (offered && meterInUse()))
         if (!on && meterMode) toggleMeter(false)
-        if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN; meter.drive = false }; camH.post { repeat() } }
+        if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN }; camH.post { repeat() } }
         meterDock.visibility = if (offered) View.VISIBLE else View.GONE
         styleMeter(); meterView.refresh()
     }
 
     /** The meter pill: off -> switches the live meter on (RAW / HDR); on -> opens / closes its card. */
     private fun meterTap() {
-        if (!meter.enabled) { meter.live = true; meterForMode(); toast("Live meter on · tap again for its controls, SETUP to switch it off") }
+        if (mode == MODE_SINGLE) { toast("The light meter works in RAW, HDR and METER modes"); return }
+        if (!meter.enabled) { meterOpening = true; meterForMode(); meterOpening = false; toggleMeter(true) }
         else toggleMeter()
     }
 
@@ -553,6 +567,8 @@ class CameraActivity : Activity() {
     private fun toggleMeter(open: Boolean = !meterMode) {
         meterMode = open && meter.enabled; meterView.open = meterMode; meterBar.open = meterMode
         meterRow.visibility = if (meterMode) View.VISIBLE else View.GONE
+        meterBar.visibility = if (meterMode) View.VISIBLE else View.GONE      // closed: its reading is on the meter button
+        if (!meterMode) meterForMode()                                          // closed and not in use: stop measuring
         if (meterMode && lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE }
         bindDial(); styleLive(); styleMeter(); meterView.refresh()
     }
@@ -568,6 +584,16 @@ class CameraActivity : Activity() {
     /** The readout and the pills' states (UI thread). */
     private fun styleMeter() {
         meterBar.invalidate()
+        meterBtn?.let { b ->
+            val st = meter.state
+            val t = if (!meter.enabled) "METER" else {
+                val ev = (if (meter.mode == LightMeter.Mode.SPOT) st?.spot?.ev else null) ?: st?.evMetered
+                "EV " + (if (ev == null || ev.isNaN()) "–" else LightMeter.fmtEv(ev)) + (if (meter.locked) " · L" else "")
+            }
+            if (b.text.toString() != t) b.text = t
+            b.setTextColor(if (meter.enabled) Color.WHITE else Color.argb(170, 255, 255, 255))
+            (b.background as GradientDrawable).setColor(if (meterMode) Color.argb(170, 40, 40, 44) else Color.argb(110, 0, 0, 0))
+        }
         fun fill(v: TextView, on: Boolean) = (v.background as GradientDrawable).setColor(if (on) accent else Color.argb(110, 0, 0, 0))
         meterChips["lock"]?.let { fill(it, meter.locked) }
         meterChips["fc"]?.let { fill(it, meter.falseColor) }
@@ -586,7 +612,6 @@ class CameraActivity : Activity() {
             }
             .setPositiveButton("Done", null)
             .setNeutralButton("Calibrate…") { _, _ -> calibrationDialog() }
-            .apply { if (mode != MODE_METER) setNegativeButton("Live meter off") { _, _ -> meter.live = false; meterForMode() } }
             .show()
     }
 
@@ -2154,7 +2179,6 @@ class CameraActivity : Activity() {
         (hdrBtn.background as? GradientDrawable)?.setColor(if (mode != MODE_SINGLE) accent else Color.argb(120, 0, 0, 0))
     }
 
-    private fun pickFromGallery() { startActivityForResult(Intent(MediaStore.ACTION_PICK_IMAGES).apply { type = "image/*" }, 7) }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

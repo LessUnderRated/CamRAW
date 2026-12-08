@@ -104,14 +104,11 @@ class MeterView(ctx: Context, private val meter: Meter, private val host: Host) 
         val pxPerCell = run { val a = cellToView(0f, 0f); val b = cellToView(1f, 0f); if (a == null || b == null) 0f else hypot(b[0] - a[0], b[1] - a[1]) }
         val spotMode = meter.mode == LightMeter.Mode.SPOT
         // the spot: accent with its reading in SPOT mode or with the meter open, a faint ring otherwise
-        cellToView(meter.spotU * LightMeter.GW, meter.spotV * LightMeter.GH)?.let { p ->
+        // the spot's ring only while the meter's card is open (its reading is on the meter button, not in the focus box)
+        if (open) cellToView(meter.spotU * LightMeter.GW, meter.spotV * LightMeter.GH)?.let { p ->
             val r = max(6 * dp, st.spotCells * pxPerCell)
-            ring.color = if (spotMode) accent else Color.argb(if (open) 200 else 90, 255, 255, 255)
+            ring.color = if (spotMode) accent else Color.argb(200, 255, 255, 255)
             c.drawCircle(p[0], p[1], r, ring)
-            if (spotMode) {
-                val ev = st.spot?.ev ?: g.at(meter.spotU, meter.spotV)
-                chip(c, p[0] + r + 6 * dp, p[1], String.format(Locale.US, "%.1f°  EV %s%s  %s", meter.spotDeg, LightMeter.fmtEv(ev), if (st.spot?.clipped == true) "+" else "", zoneName(LightMeter.zone(ev, st.evSet))))
-            }
         }
         for (s in meter.saved) cellToView(s.u * LightMeter.GW, s.v * LightMeter.GH)?.let { p ->
             ring.color = Color.argb(230, 255, 255, 255)
