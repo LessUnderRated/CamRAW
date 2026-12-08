@@ -39,7 +39,7 @@ uniform vec3 uLightCol[6];
 uniform float uStars;        // sunstar strength (LensMath: stopped down, straight blades)
 uniform float uStarN;        // spikes: blades if even, 2 x blades if odd
 uniform float uStarRot;      // spike angle (at right angles to the blade edges)
-uniform float uStarLen;      // visible spike length, share of the long side, for an energy-4 source
+uniform float uStarLen;      // spike scale per sqrt(light energy), share of the long side (LensMath STAR_K sqrt N)
 uniform float uStreak;       // anamorphic streak
 uniform float uDistort;      // published distortion / 100 (+ barrel, - pincushion), as SMIA TV distortion (Imatest, LensTip)
 uniform float uFlipY;   // 1 when drawing straight to the window
@@ -164,7 +164,10 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
         float E = uLight[s].w * vigAt(uLight[s].xy, FR); float rs = uLight[s].z * L; vec3 sc = uLight[s].w > 0.0 ? uLightCol[s] : vec3(0.0);
         float r = length(v);
         if (uStars > 0.001 && uStarN >= 2.0) {
-            vec3 len = uStarLen * L * sqrt(E / 4.0) * vec3(1.08, 1.0, 0.92);
+            // spike scale rho = STAR_K sqrt(N) (uStarLen) x sqrt(E): edge diffraction falls off as (rho / (a + rho))^2, so
+            // a spike is seen to ~8 rho (down to ~1% over the background) - for the sun ~30% of the frame at f/11, ~35% at f/16, as real
+            // sunstars; red diffracts farther than blue (longer tips, warm) - per channel ~ sqrt(lambda)
+            vec3 len = uStarLen * L * sqrt(E) * vec3(1.08, 1.0, 0.92);
             float w = max(0.6, L / 2400.0);
             int n = int(uStarN + 0.5);
             for (int k = 0; k < 22; k++) {
@@ -174,9 +177,9 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
                 float along = dot(v, dir);
                 if (along <= 0.0) continue;
                 float perp = abs(v.x * dir.y - v.y * dir.x);
-                float wid = w * (1.0 + 1.5 * along / len.g);
-                vec3 r0 = 0.12 * len;
-                acc += uStars * 0.9 * sc * exp(-perp * perp / (wid * wid)) / (1.0 + (along / r0) * (along / r0)) * smoothstep(0.3 * rs, rs, along);
+                float wid = w * (1.0 + 1.5 * len.g / (along + len.g));    // a ray is broad at the light, a hairline at its tip
+                vec3 tail = len / (along + len);
+                acc += uStars * 0.9 * sc * exp(-perp * perp / (wid * wid)) * tail * tail * smoothstep(0.3 * rs, rs, along);
             }
         }
         if (uStreak > 0.001) {
@@ -303,7 +306,10 @@ vec3 ghostsFx(vec2 fu, vec2 FR) {
                 float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, e);
                 shape = inside * (1.0 + 0.6 * uGhostShape.w * min(e, 1.0) * min(e, 1.0) * min(e, 1.0) * min(e, 1.0));
                 // the same light energy over the wider footprint when the light's image is a sizeable share of the ghost
-                k = uGhostAmt * 5e-6 / (R * R + a * a);
+                // the same light energy over the wider footprint when the light's image is a sizeable share of the ghost;
+                // a large clipped source (the sun) is far brighter than its area says - ghosts of the sun at f/11 are
+                // strong (RF85 / XF33 / XF50 samples) while a street lamp's stay faint: x (1 + E / 4)
+                k = uGhostAmt * 5e-6 / (R * R + a * a) * (1.0 + 0.25 * E);
             }
             // lateral colour at the rim: red a little outside, blue a little inside
             vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0 + soft, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 1.0 - soft, e)));

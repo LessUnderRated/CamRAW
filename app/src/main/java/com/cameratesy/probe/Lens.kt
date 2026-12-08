@@ -179,7 +179,11 @@ object LensMath {
         // Wide open many lenses are near round (curved blades, a pupil larger than the blade polygon), some already show
         // the polygon (Sony FE 50/1.8 at f/1.8): the blade shape comes in as the lens is stopped down
         val stopsR = if (lens.maxF <= 0f) 0f else 2f * log2(max(1f, p.fNumber / lens.maxF))
-        val round = p.round + (1f - p.round) * 0.7f * Math.pow(2.0, -Math.pow(stopsR.toDouble(), 1.5)).toFloat()
+        // Rounded blades are shaped to make a circle near wide open; ~2 stops down their arcs meet at ever sharper corners
+        // and the polygon shows (crisp 18-point stars from rounded 9-blade lenses at f/11-16: XF23 / XF33 / XF50, RF85,
+        // Otus 55 at f/8). Kept at least a quarter of the rounding.
+        val roundSD = p.round * (1f - (stopsR - 2f) / 3f).coerceIn(0.25f, 1f)
+        val round = roundSD + (1f - roundSD) * 0.7f * Math.pow(2.0, -Math.pow(stopsR.toDouble(), 1.5)).toFloat()
         // Off-axis softness (coma / field curvature) is worst wide open. FIELD 1 = 0.12% of the long side of extra blur at
         // the corner (a very soft vintage corner; good modern lenses add ~0.01-0.03%, from MTF50 centre vs edge at LensTip).
         val fieldPx = if (lens.isNative) 0f else p.field * (0.25f + 0.75f * open) * 0.0012f * longSide
@@ -202,13 +206,17 @@ object LensMath {
         val stopsDown = if (lens.maxF <= 0f) 0f else 2f * log2(max(1f, p.fNumber / lens.maxF))
         val fade = Math.pow(2.0, -Math.pow(stopsDown.toDouble(), 1.5)).toFloat()      // each stop removes about half
         val shut = 1f - fade
-        val starAmt = p.stars * shut * Math.sqrt(shut.toDouble()).toFloat() * (0.4f + 0.6f * (1f - p.round.coerceIn(0f, 1f)))
+        val starAmt = p.stars * shut * Math.sqrt(shut.toDouble()).toFloat() * (0.4f + 0.6f * (1f - roundSD.coerceIn(0f, 1f)))
+        // Spike length: edge diffraction falls off as 1/r^2, so a spike is seen out to ~sqrt(source energy x N) (the
+        // spike's own width grows with N): STAR_K * sqrt(N) here, x sqrt(E) per light in final.frag. Calibrated to real
+        // sunstars: ~25% of the frame at f/11 (XF50, RF85), 30-40% at f/16 (XF23, XF33) for the sun
+        val starLen = STAR_K * Math.sqrt(p.fNumber.toDouble()).toFloat()
         val nRatio = if (lens.maxF <= 0f) 1f else max(1f, p.fNumber / lens.maxF)
         // LoCA: a constant focus shift per colour, so the fringe is a fixed width (not a share of the blur), falling as 1/N:
         // DISPERSION 1 = 0.07% of the long side wide open (Zeiss 1.4/50 design: ~1-2.5 px on 4000 px at f/1.4)
         val dispPx = if (lens.isNative) 0f else p.disp * 0.0007f * longSide / nRatio
         return U(k, maxCoc, dispPx, round, p.cat, vigEv,
-            fieldPx, diffPx, starAmt, starN, 0.04f + 0.08f * shut, p.distort / 100f, vigNat,
+            fieldPx, diffPx, starAmt, starN, starLen, p.distort / 100f, vigNat,
             if (lens.isNative) 0f else p.bloom * (0.15f + 0.85f * fade), fade,
             nRatio, if (lens.isNative) 0f else p.astig * 0.0015f * longSide / nRatio,
             p.apod * 3.9f / (nRatio * nRatio), 0.3f * shut,
@@ -217,6 +225,9 @@ object LensMath {
             // samples) kept only ~1.05-1.3x with one fixed 1.5%
             0.015f * longSide * (1f + 8f * max(0f, abs(p.rim) - 0.5f).let { it * it }))
     }
+
+    /** Sunstar length coefficient (share of the long side per sqrt(N x light energy)), see starLen. */
+    const val STAR_K = 0.0023f
 
     /** Standard full-stop-ish aperture scale from the lens' max aperture down to f/16. */
     fun apertures(maxF: Float): List<Float> {

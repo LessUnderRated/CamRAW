@@ -13,16 +13,18 @@ function lensUniforms(lens, p, phoneEq, longSide) {
   const open = lens.maxF <= 0 ? 1 : Math.min(1, Math.max(0, 1 - Math.log2(p.fNumber / lens.maxF) / 1.5));
   const stops = lens.maxF <= 0 ? 0 : 2 * Math.log2(Math.max(1, p.fNumber / lens.maxF));
   const fade = Math.pow(2, -Math.pow(stops, 1.5)), shut = 1 - fade;
-  const round = p.round + (1 - p.round) * 0.7 * fade;
+  // LensMath: rounded blades turn polygonal ~2 stops down (keeps a quarter of the rounding)
+  const roundSD = p.round * Math.min(1, Math.max(0.25, 1 - (stops - 2) / 3));
+  const round = roundSD + (1 - roundSD) * 0.7 * fade;
   const fieldPx = native ? 0 : (p.field || 0) * (0.25 + 0.75 * open) * 0.0012 * longSide;
   const diffPx = native ? 0 : 0.87 * 0.00055 * p.fNumber / lens.sensorW * longSide;
   const vigEv = native ? 0 : (p.vignette || 0) * 4 * fade;
   const hd = 0.601 * lens.sensorW, vigNat = (native || !(p.vignette > 0)) ? 0 : Math.pow(hd / Math.max(lens.focal, 1), 2) * Math.min(1, p.vignette * 10);
   const n = Math.round(p.blades); const starN = n < 3 ? 0 : (n % 2 === 0 ? n : 2 * n);
-  const starAmt = (p.stars || 0) * shut * Math.sqrt(shut) * (0.4 + 0.6 * (1 - Math.min(1, Math.max(0, p.round))));
+  const starAmt = (p.stars || 0) * shut * Math.sqrt(shut) * (0.4 + 0.6 * (1 - Math.min(1, Math.max(0, roundSD))));
   const nRatio = lens.maxF <= 0 ? 1 : Math.max(1, p.fNumber / lens.maxF);
   return { cocK: K, maxCoc, disp: native ? 0 : (p.disp || 0) * 0.0007 * longSide / nRatio, round, cat: p.cat || 0, vignette: vigEv, vigNat,
-           fieldPx, diffPx, starAmt, starN, starLen: 0.04 + 0.08 * shut, distortK: (p.distort || 0) / 100,
+           fieldPx, diffPx, starAmt, starN, starLen: 0.0023 * Math.sqrt(p.fNumber), distortK: (p.distort || 0) / 100,
            bloom: native ? 0 : (p.bloom || 0) * (0.15 + 0.85 * fade), fade, catN: nRatio,
            astigPx: native ? 0 : (p.astig || 0) * 0.0015 * longSide / nRatio, apodA: (p.apod || 0) * 3.9 / (nRatio * nRatio),
            diffRim: 0.3 * shut, saC0: 0.015 * longSide * (1 + 8 * Math.max(0, Math.abs(p.rim || 0) - 0.5) ** 2) };   // LensMath: grows with the SA
@@ -56,6 +58,7 @@ function sourceUniforms(src, maxN = 6) {
   return {n: Math.min(src.length, maxN), a, c};
 }
 function javaHash(s) { let h = 0; for (let i = 0; i < s.length; i++) h = (Math.imul(31, h) + s.charCodeAt(i)) | 0; return h; }
+const smoothstepJ = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
 function ghostTable(lensId, count, halo, coat, fNumber, maxN = 10, haloColor = null) {
   const M64 = (1n << 64n) - 1n;
   let seed = (BigInt.asUintN(64, BigInt(javaHash(lensId))) ^ 0x5DEECE66Dn) & M64;
@@ -63,19 +66,19 @@ function ghostTable(lensId, count, halo, coat, fNumber, maxN = 10, haloColor = n
   const g = new Float32Array(maxN * 4), c = new Float32Array(maxN * 3);
   const multi = [[0.55, 1, 0.6], [1, 0.55, 0.95], [1, 0.78, 0.42], [0.55, 0.75, 1]];
   const single = [[0.9, 0.5, 1], [1, 0.6, 0.9], [0.75, 0.55, 1], [1, 0.75, 0.6]];
-  const stop = Math.min(3, Math.max(0.25, 2.8 / Math.max(fNumber, 0.7)));
+  const stop = Math.min(3, Math.max(0.08, 2.8 / Math.max(fNumber, 0.7)));
   let k = 0; const n = Math.min(8, Math.max(0, Math.round(count)));
   for (let i = 0; i < n; i++) {
     const m = i === 0 ? -1 + 0.06 * (rnd() - 0.5) : -1.7 + 2.9 * rnd();
-    const base = i === 0 ? 0.012 + 0.01 * rnd() : 0.02 * Math.pow(10, rnd());
+    const base = i === 0 ? 0.012 + 0.01 * rnd() : 0.03 * Math.pow(20, rnd());
     const w = i === 0 ? 1.6 : 0.4 + 0.8 * rnd();
     const ci = Math.min(3, Math.max(0, Math.floor(rnd() * 4)));
-    g[k * 4] = m; g[k * 4 + 1] = Math.min(0.4, Math.max(0.006, base * stop)); g[k * 4 + 2] = w; g[k * 4 + 3] = 0;
+    g[k * 4] = m; g[k * 4 + 1] = Math.min(1.0, Math.max(0.006, base * stop)); g[k * 4 + 2] = w; g[k * 4 + 3] = 0;
     for (let j = 0; j < 3; j++) c[k * 3 + j] = multi[ci][j] + coat * (single[ci][j] - multi[ci][j]);
     k++;
   }
   if (halo > 0.001 && k < maxN) {
-    g[k * 4] = 0.35 + 0.3 * rnd(); g[k * 4 + 1] = Math.min(0.45, Math.max(0.12, 0.28 * Math.min(stop, 1.5))); g[k * 4 + 2] = halo * 2.5; g[k * 4 + 3] = 1;
+    g[k * 4] = 0.35 + 0.3 * rnd(); g[k * 4 + 1] = Math.min(0.45, Math.max(0.12, 0.28 * Math.min(stop, 1.5))); g[k * 4 + 2] = halo * 2.5 * smoothstepJ(0.2, 0.6, stop); g[k * 4 + 3] = 1;
     const hc = haloColor || [0.85, 0.92, 1];   // Lens.haloColor
     c[k * 3] = hc[0]; c[k * 3 + 1] = hc[1]; c[k * 3 + 2] = hc[2]; k++;
   }

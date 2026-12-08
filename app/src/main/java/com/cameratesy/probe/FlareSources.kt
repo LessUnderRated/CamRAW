@@ -72,6 +72,7 @@ object FlareSources {
     }
 
     private const val THRESH = 0.35f
+    private fun smooth(a: Float, b: Float, x: Float): Float { val t = ((x - a) / (b - a)).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
 
     /**
      * The lens' ghosts: a fixed table per lens (seeded by its id), as each real lens has its own surface pairs. Each
@@ -87,21 +88,24 @@ object FlareSources {
         val g = FloatArray(maxN * 4); val c = FloatArray(maxN * 3)
         val multi = arrayOf(floatArrayOf(0.55f, 1f, 0.6f), floatArrayOf(1f, 0.55f, 0.95f), floatArrayOf(1f, 0.78f, 0.42f), floatArrayOf(0.55f, 0.75f, 1f))
         val single = arrayOf(floatArrayOf(0.9f, 0.5f, 1f), floatArrayOf(1f, 0.6f, 0.9f), floatArrayOf(0.75f, 0.55f, 1f), floatArrayOf(1f, 0.75f, 0.6f))
-        val stop = (2.8f / max(fNumber, 0.7f)).coerceIn(0.25f, 3f)
+        val stop = (2.8f / max(fNumber, 0.7f)).coerceIn(0.08f, 3f)
         var k = 0
         val n = count.coerceIn(0, 8)
         for (i in 0 until n) {
             val m = if (i == 0) -1f + 0.06f * (rnd() - 0.5f) else -1.7f + 2.9f * rnd()
-            val base = if (i == 0) 0.012f + 0.01f * rnd() else 0.02f * Math.pow(10.0, (rnd() * 1.0)).toFloat()   // 2..20% of the frame
+            // 3..60% of the frame at f/2.8: a ghost is a defocused image of the aperture, so it shrinks as 1/N and its
+            // light concentrates - real f/11 ghosts are still 15-20% of the frame (RF85, XF50: Admiring Light, Dustin
+            // Abbott), wide open the large ones are faint washes
+            val base = if (i == 0) 0.012f + 0.01f * rnd() else 0.03f * Math.pow(20.0, rnd().toDouble()).toFloat()
             val w = if (i == 0) 1.6f else 0.4f + 0.8f * rnd()
             val ci = (rnd() * 4).toInt().coerceIn(0, 3)
             val col = FloatArray(3) { multi[ci][it] + coat * (single[ci][it] - multi[ci][it]) }
-            g[k * 4] = m; g[k * 4 + 1] = (base * stop).coerceIn(0.006f, 0.4f); g[k * 4 + 2] = w; g[k * 4 + 3] = 0f
+            g[k * 4] = m; g[k * 4 + 1] = (base * stop).coerceIn(0.006f, 1f); g[k * 4 + 2] = w; g[k * 4 + 3] = 0f
             col.copyInto(c, k * 3); k++
         }
         if (halo > 0.001f && k < maxN) {
             // a strongly defocused ghost seen as a large thin ring (an arc where the frame cuts it)
-            g[k * 4] = 0.35f + 0.3f * rnd(); g[k * 4 + 1] = (0.28f * min(stop, 1.5f)).coerceIn(0.12f, 0.45f); g[k * 4 + 2] = halo * 2.5f; g[k * 4 + 3] = 1f
+            g[k * 4] = 0.35f + 0.3f * rnd(); g[k * 4 + 1] = (0.28f * min(stop, 1.5f)).coerceIn(0.12f, 0.45f); g[k * 4 + 2] = halo * 2.5f * smooth(0.2f, 0.6f, stop); g[k * 4 + 3] = 1f   // gone by ~f/11 (Canon 50/0.95: phillipreeve)
             val hc = haloColor ?: floatArrayOf(0.85f, 0.92f, 1f)
             c[k * 3] = hc[0]; c[k * 3 + 1] = hc[1]; c[k * 3 + 2] = hc[2]; k++
         }
