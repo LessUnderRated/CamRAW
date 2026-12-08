@@ -271,12 +271,12 @@ class EditorActivity : Activity() {
         val r = LightMeter.read(ms.grid, mode, LightMeter.Where(u, v, 3f))
         if (r.ev.isNaN()) { params.meterShift = 0f; meterRead = Float.NaN; return }
         meterRead = r.ev
-        params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.grid.evFrame, ms.grid.yTarget)) - ms.evDev).coerceIn(-3f, 3f)
+        params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.evCapture, ms.grid.yTarget)) - ms.evDev).coerceIn(-3f, 3f)
     }
 
     private fun meterNote(i: Int): String = when {
         Shared.meterShot == null && merging -> "developing the RAW…"
-        Shared.meterShot == null -> "METER-mode shots only · switch the camera's mode pill to METER"
+        Shared.meterShot == null -> "RAW, HDR and METER shots only (this picture has no light map)"
         i == 0 -> "as developed · matched to the phone's exposure"
         meterRead.isNaN() -> "no reading there (clipped or too dark)"
         else -> String.format(Locale.US, "%s · scene EV %.1f · %+.1f EV%s", listOf("", "matrix", "average", "centre-weighted", "spot", "highlights kept")[i], meterRead, params.meterShift,

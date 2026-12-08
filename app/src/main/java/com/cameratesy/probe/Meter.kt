@@ -39,12 +39,14 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
     var spotDeg = prefs.getFloat("spotDeg", 1f); set(v) { field = v.coerceIn(0.5f, 10f); save() }
     var flicker = prefs.getInt("flicker", -1); set(v) { field = v; save() }        // -1 auto (camera's detection), 0 off, 50, 60
     var external = prefs.getBoolean("ext", false); set(v) { field = v; save() }
+    /** The live meter as an option in RAW and HDR modes (METER mode always has it). */
+    var live = prefs.getBoolean("live", false); set(v) { field = v; save() }
     var extIso = prefs.getInt("extIso", 400); set(v) { field = v; save() }
     var extNd = prefs.getFloat("extNd", 0f); set(v) { field = v; save() }
     var reciprocityP = prefs.getFloat("recipP", 1.31f); set(v) { field = v; save() }  // Ilford HP5 Plus
     private fun save() = prefs.edit().putBoolean("enabled", enabled).putInt("mode", mode.ordinal).putFloat("comp", comp).putBoolean("drive", drive)
         .putBoolean("fc", falseColor).putBoolean("zebra", zebra).putBoolean("dng", saveDng).putBoolean("rawMeter2", rawFromMeter).putFloat("spotDeg", spotDeg)
-        .putInt("flicker", flicker).putBoolean("ext", external).putInt("extIso", extIso).putFloat("extNd", extNd).putFloat("recipP", reciprocityP).apply()
+        .putInt("flicker", flicker).putBoolean("ext", external).putBoolean("live", live).putInt("extIso", extIso).putFloat("extNd", extNd).putFloat("recipP", reciprocityP).apply()
 
     // ---- calibration per RAW source ("camera id" or physical id), versioned JSON in the app's files
     private val calFile = File(ctx.filesDir, "meter_cal.json")

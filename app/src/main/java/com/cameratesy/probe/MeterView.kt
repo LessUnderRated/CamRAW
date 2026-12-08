@@ -164,7 +164,9 @@ class MeterBar(ctx: Context, private val meter: Meter, private val host: Host) :
         val st = meter.state
         if (!open) {
             // the pill, bottom left, in the screen's pill style
-            val s = "EV " + evText(st) + (if (meter.locked) "  AE-L" else "") + (if (host.driving()) "  M" else "")
+            // off (RAW / HDR with the live meter not switched on): a dim "METER" to tap
+            val s = if (!meter.enabled) "METER" else "EV " + evText(st) + (if (meter.locked) "  AE-L" else "") + (if (host.driving()) "  M" else "")
+            pillText.color = if (meter.enabled) Color.WHITE else dim(150)
             val w = pillText.measureText(s) + 24 * dp; val h = 32 * dp
             active.set(10 * dp, height - h, 10 * dp + w, height.toFloat())
             plate.color = Color.argb(110, 0, 0, 0)

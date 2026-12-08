@@ -309,8 +309,8 @@ class CameraActivity : Activity() {
         // the meter's readout and tools sit at the bottom of the viewfinder, next to the dial: a small EV pill when
         // closed; open, one card (EV, equivalent settings, histogram) over a row of pills
         meterBar = MeterBar(this, meter, object : MeterBar.Host {
-            override fun tap() = toggleMeter()
-            override fun longPress() = meterLock()
+            override fun tap() = meterTap()
+            override fun longPress() { if (meter.enabled) meterLock() }
             override fun clipShare() = meterView.clipShare
             override fun driving() = driveExposure() != null
         })
@@ -421,7 +421,7 @@ class CameraActivity : Activity() {
         val probe = pill("HDR", 13f) {
             mode = (mode + 1) % 4; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
             toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · one RAW frame with its light map: choose the metering afterwards (editor, LIGHT tab)")[mode])
+                "METER · RAW with the live light meter on")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -520,19 +520,26 @@ class CameraActivity : Activity() {
 
     /** The live meter belongs to METER mode: on there (its pill shows), off - no RAW meter frames - in the other modes. */
     private fun meterForMode() {
-        val on = mode == MODE_METER
+        // METER mode: always on. RAW and HDR: an option (the pill reads "METER" until tapped). Single JPEG: none.
+        val offered = mode != MODE_SINGLE
+        val on = mode == MODE_METER || (offered && meter.live)
         if (!on && meterMode) toggleMeter(false)
-        if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN } }
-        meterDock.visibility = if (on) View.VISIBLE else View.GONE
+        if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN; meter.drive = false }; camH.post { repeat() } }
+        meterDock.visibility = if (offered) View.VISIBLE else View.GONE
         styleMeter(); meterView.refresh()
+    }
+
+    /** The meter pill: off -> switches the live meter on (RAW / HDR); on -> opens / closes its card. */
+    private fun meterTap() {
+        if (!meter.enabled) { meter.live = true; meterForMode(); toast("Live meter on · tap again for its controls, SETUP to switch it off") }
+        else toggleMeter()
     }
 
     /** Open / close the meter: its settings take over the dial and the corner buttons, its pills show on the viewfinder. */
     private fun toggleMeter(open: Boolean = !meterMode) {
-        if (open && !meter.enabled) { meter.enabled = true; camH.post { repeat() } }
-        meterMode = open; meterView.open = open; meterBar.open = open
-        meterRow.visibility = if (open) View.VISIBLE else View.GONE
-        if (open && lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE }
+        meterMode = open && meter.enabled; meterView.open = meterMode; meterBar.open = meterMode
+        meterRow.visibility = if (meterMode) View.VISIBLE else View.GONE
+        if (meterMode && lensStripBox.visibility == View.VISIBLE) { lensStripBox.visibility = View.GONE; dialBox.visibility = View.VISIBLE }
         bindDial(); styleLive(); styleMeter(); meterView.refresh()
     }
 
@@ -565,6 +572,7 @@ class CameraActivity : Activity() {
             }
             .setPositiveButton("Done", null)
             .setNeutralButton("Calibrate…") { _, _ -> calibrationDialog() }
+            .apply { if (mode != MODE_METER) setNegativeButton("Live meter off") { _, _ -> meter.live = false; meterForMode() } }
             .show()
     }
 
@@ -1503,7 +1511,6 @@ class CameraActivity : Activity() {
         /** The RAW frame's own metadata: for the physical stream, that sub-camera's part of the result. */
         fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
-        val meterShotMode = mode == MODE_METER && !hdr
         // the meter's reading for this shot (DNG tags, RAW develop exposure); its RAW frames stop while the capture runs
         val shotMeter = if (meter.enabled) meter.shot() else null
         val meterDrives = driveExposure() != null
@@ -1653,13 +1660,18 @@ class CameraActivity : Activity() {
                     val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
                     val hl = (if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else "") +
                         (shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { String.format(Locale.US, " · metered %s EV %.1f", it.mode.label, it.evRender) } ?: "")
-                    // METER mode: the frame's light map goes with the shot, for metering in the editor
-                    if (meterShotMode && rres != null) try {
-                        val g = meterGridOf(inp, meta(rres), rch, phys ?: camId, crop)
-                        Shared.meterShot = Shared.MeterShot(g, out.ev, sensorOrientation, crop)
-                        AppLog.log(this, String.format(Locale.US, "METER shot: light map of the frame · EV_capture %.2f · matrix reads EV %.2f · developed at %+.2f EV · Y_target %.4f",
-                            g.evFrame, LightMeter.read(g, LightMeter.Mode.MATRIX).ev, out.ev, g.yTarget))
-                    } catch (t: Throwable) { AppLog.log(this, "METER shot: no light map (${t.message})") }
+                    // every RAW-based shot keeps its light map, for metering in the editor afterwards. A fast HDR merge is read
+                    // from its auto-exposed frame 0 (a real frame with its own result); the merged data's exposure is evCap
+                    if (rres != null) try {
+                        val m0 = hbMeta?.takeIf { inp !== it }
+                        val g = meterGridOf(m0 ?: inp, meta(rres), rch, phys ?: camId, crop)
+                        val evData = if (m0 != null) evCap + (g.evFrame - Meter.evOf(meta(rres), rch)) else g.evFrame
+                        if (!evData.isNaN()) {
+                            Shared.meterShot = Shared.MeterShot(g, evData, out.ev, sensorOrientation, crop)
+                            AppLog.log(this, String.format(Locale.US, "Light map kept with the shot · EV of the developed data %.2f · matrix reads EV %.2f · developed at %+.2f EV · Y_target %.4f",
+                                evData, LightMeter.read(g, LightMeter.Mode.MATRIX).ev, out.ev, g.yTarget))
+                        }
+                    } catch (t: Throwable) { AppLog.log(this, "No light map for this shot (${t.message})") }
                     pend.complete(Shared.Pending(Uri.fromFile(f), true,
                         String.format(Locale.US, "%s %dx%d · %+.1f EV%s · %d ms", tag, out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",

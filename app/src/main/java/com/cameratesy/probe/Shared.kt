@@ -19,10 +19,11 @@ object Shared {
     @Volatile var pending: CompletableFuture<Pending?>? = null
 
     /**
-     * METER mode: the shot's light map (absolute EV100 per cell of the RAW frame), so metering is chosen in the editor
-     * after the shot. [evDev]: the exposure the develop was given (stops of gain on the RAW); [orientation] / [crop]:
-     * how the picture sits in the sensor frame (rotation, centre crop for zoom).
+     * RAW-based shots (RAW, HDR, METER): the shot's light map (absolute EV100 per cell of the RAW frame), so metering can
+     * be chosen in the editor after the shot. [evCapture]: the exposure of the data that was developed (an HDR merge is
+     * scaled to its reference frame, not to the frame the map was read from); [evDev]: the exposure the develop was given
+     * (stops of gain on that data); [orientation] / [crop]: how the picture sits in the sensor frame.
      */
-    class MeterShot(val grid: LightMeter.Grid, val evDev: Float, val orientation: Int, val crop: Float)
+    class MeterShot(val grid: LightMeter.Grid, val evCapture: Float, val evDev: Float, val orientation: Int, val crop: Float)
     @Volatile var meterShot: MeterShot? = null
 }
