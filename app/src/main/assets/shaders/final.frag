@@ -273,28 +273,34 @@ vec3 ghostsFx(vec2 fu, vec2 FR) {
         float E = uLight[s].w * vigAt(uLight[s].xy, FR);
         if (E <= 0.0) continue;
         float central = 1.0 - 0.8 * clamp(length(off * ar) / 0.6, 0.0, 1.0);
+        float rsrc = uLight[s].z;                                // the light's radius, share of the long side
         for (int g = 0; g < 10; g++) {
             if (g >= uGhostN) break;
             vec4 G = uGhost[g];
             float R = G.y;
+            // RIM: a ghost is the aperture's image convolved with the light's own image through that reflection path
+            // (scaled by |m|), so a light of radius a blurs the rim over +-|m| a; the path's aberrations soften it
+            // further (here at least 6% of the radius, and never under 3 px). A sharp 1-2 px rim reads as a cut-out.
+            float a = abs(G.x) * rsrc;
+            float soft = clamp(max(max(0.06, 3.0 / (R * L)), a / R), 0.0, 0.9);   // rim half-width, share of R
+            float wr = max(max(0.04, 3.0 / (R * L)), a / R);       // HALO ring: a thin arc, widened by the light's size
             vec2 d = (fu - (0.5 + G.x * off)) * ar;
             float r = length(d);
-            if (r > R * 1.25) continue;
+            if (r > R * (1.0 + (G.w > 0.5 ? 3.0 * wr : soft)) * 1.02) continue;
             vec2 u = r > 1e-6 ? d / r : vec2(1.0, 0.0);
             float e = r / (R * ghostPolyR(u));
-            float soft = max(0.04, 1.5 / (R * L));               // rim width as a share of the radius
             float shape; float k;
             if (G.w > 0.5) {
-                float wr = max(0.04, 2.0 * soft);
                 shape = exp(-(e - 1.0) * (e - 1.0) / (wr * wr));
                 k = uHaloAmt * 2e-4 / R;
             } else {
                 float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, e);
-                shape = inside * (1.0 + 0.6 * uGhostShape.w * e * e * e * e);
-                k = uGhostAmt * 5e-6 / (R * R);
+                shape = inside * (1.0 + 0.6 * uGhostShape.w * min(e, 1.0) * min(e, 1.0) * min(e, 1.0) * min(e, 1.0));
+                // the same light energy over the wider footprint when the light's image is a sizeable share of the ghost
+                k = uGhostAmt * 5e-6 / (R * R + a * a);
             }
             // lateral colour at the rim: red a little outside, blue a little inside
-            vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 0.95, e)));
+            vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0 + soft, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 1.0 - soft, e)));
             acc += k * E * central * G.z * shape * uGhostCol[g] * uLightCol[s] * disp;
         }
     }
@@ -410,6 +416,10 @@ void main() {
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }
     if (uGrain > 0.001) s += filmGrain(fu, FR, s);
+    // DITHER: triangular (TPDF) noise of +-1 code value before the 8-bit target, so faint smooth gradients - a ghost's
+    // soft rim, glow, haze on a dark sky - don't quantise into visible contour steps (as Unity's final pass dithers)
+    vec2 dq = gl_FragCoord.xy + fract(uSeed * 7.31) * 113.0;
+    s += (hash(dq) + hash(dq + 57.3) - 1.0) / 255.0;
     float ea = edgeAlpha();
     o = vec4(clamp(s, 0.0, 1.0) * ea, ea);   // premultiplied
 }
