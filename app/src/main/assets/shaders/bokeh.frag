@@ -146,7 +146,10 @@ void main() {
         // Spherical aberration (CLN35 p.36-39): on one side of focus a thin bright ring at the rim (flat inside), on the
         // other a disc fading to its edge; both weaker the larger the blur. + = rim behind focus (over-corrected).
         float sa = uRim * sign(c) * big / (1.0 + abs(c) / max(uSaC0, 1.0));
-        vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / 0.0064);
+        // the caustic ring widens with the aberration: thin for a slight rim, a broad bright band on soap-bubble lenses
+        // (Trioplan: rim ~2.2x the inside over ~10-15% of the radius, 35mmc / phillipreeve samples)
+        float rimW = 0.0064 * (1.0 + 4.0 * max(abs(uRim) - 0.5, 0.0));
+        vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / rimW);
         vec3 prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
         prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
         // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
