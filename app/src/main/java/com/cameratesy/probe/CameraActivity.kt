@@ -61,6 +61,7 @@ import kotlin.math.roundToInt
  */
 class CameraActivity : Activity() {
     companion object {
+        const val EXTRA_SAFE = "safe"
         const val BURST_MAX = 8
         /** RAW: share of the picture that may be saturated on the sensor before the frame is shot again darker */
         const val RAW_CLIP_OK = 0.003f
@@ -199,6 +200,12 @@ class CameraActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // a crash is waiting to be seen: the crash screen first, before the camera, depth model or GPU start
+        if (CrashLog.has(this)) {
+            startActivity(Intent(this, CrashActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
+            finish(); return
+        }
+        if (intent?.hasExtra(EXTRA_SAFE) == true) Shared.safeMode = intent.getBooleanExtra(EXTRA_SAFE, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
         logicalId = pickLogical(); camId = logicalId
@@ -246,9 +253,8 @@ class CameraActivity : Activity() {
         meter = Meter(this) { AppLog.log(this, it) }
         meter.onUpdate = { meterUpdated() }
         buildUi()
-        DepthEngine.warmUp(this)
-        // a crash log from the last run is shown BEFORE the viewfinder starts, so a crash at start can't hide it
-        if (CrashLog.has(this)) { holdLive = true; CrashLog.showIfAny(this) { holdLive = false; pendingSurface?.let { (st, w, h) -> pendingSurface = null; startLive(st, w, h) } } }
+        if (Shared.safeMode) { liveOn = false; toast("SAFE MODE: live effects, meter and depth off - restart the app to leave it") }
+        else DepthEngine.warmUp(this)
     }
 
     private var holdLive = false
@@ -529,7 +535,7 @@ class CameraActivity : Activity() {
     private fun meterForMode() {
         // METER mode: always on. RAW and HDR: an option (the pill reads "METER" until tapped). Single JPEG: none.
         val offered = mode != MODE_SINGLE
-        val on = mode == MODE_METER || (offered && meter.live)
+        val on = !Shared.safeMode && (mode == MODE_METER || (offered && meter.live))
         if (!on && meterMode) toggleMeter(false)
         if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN; meter.drive = false }; camH.post { repeat() } }
         meterDock.visibility = if (offered) View.VISIBLE else View.GONE

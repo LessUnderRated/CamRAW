@@ -5,6 +5,8 @@ import java.util.concurrent.CompletableFuture
 
 /** Lens + settings chosen on the camera screen, handed to the editor for the photo just taken. */
 object Shared {
+    /** SAFE MODE (from the crash screen): no live lens effects, light meter or depth model this session. */
+    @Volatile var safeMode = false
     @Volatile var lensId: String = "planar50"
     @Volatile var params: LensParams? = null
 

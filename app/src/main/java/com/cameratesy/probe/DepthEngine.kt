@@ -59,7 +59,7 @@ object DepthEngine {
     @Synchronized fun warmUp(ctx: Context): Future<*> {
         ready?.let { return it }
         val app = ctx.applicationContext
-        return exec.submit { load(app); try { AppLog.log(app, "$status · chip ${android.os.Build.SOC_MANUFACTURER} ${android.os.Build.SOC_MODEL}") } catch (_: Throwable) {} }.also { ready = it }
+        return exec.submit { CrashLog.step(app, "loading the depth model (Depth Pro 2, QNN)"); try { load(app) } finally { CrashLog.step(app, null) }; try { AppLog.log(app, "$status · chip ${android.os.Build.SOC_MANUFACTURER} ${android.os.Build.SOC_MODEL}") } catch (_: Throwable) {} }.also { ready = it }
     }
 
     private fun modelFile(ctx: Context): File {

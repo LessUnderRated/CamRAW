@@ -6,8 +6,10 @@ import android.app.Application
 class LensApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        // the crash screen's own process loads nothing: it has to open even when the rest is what crashes
+        if (getProcessName().endsWith(":crash")) return
         CrashLog.install(this)
-        CrashLog.checkLastExit(this)          // native crashes / ANRs of the last run, which no Java handler sees
-        DepthEngine.warmUp(this)
+        CrashLog.checkLastExit(this)          // native crashes / ANRs / kills of the last run, which no Java handler sees
+        if (!CrashLog.has(this)) DepthEngine.warmUp(this)   // after a crash: nothing heavy until the log has been seen
     }
 }

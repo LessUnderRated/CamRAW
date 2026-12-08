@@ -9,6 +9,7 @@ import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
 import android.os.Build
@@ -21,6 +22,7 @@ import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.system.exitProcess
 
 /** Persists crashes / caught render errors so they can be copied from the app on the next launch. */
 object CrashLog {
@@ -31,9 +33,17 @@ object CrashLog {
         val prev = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             try { record(app, e, "CRASH on thread '${t.name}'") } catch (_: Throwable) {}
+            // show it right away, from the separate ":crash" process, instead of the system's "keeps stopping" box
+            val shown = try {
+                app.startActivity(Intent(app, CrashActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)); true
+            } catch (_: Throwable) { false }
+            if (shown) { android.os.Process.killProcess(android.os.Process.myPid()); exitProcess(10) }
             prev?.uncaughtException(t, e)
         }
     }
+
+    fun text(ctx: Context): String = try { file(ctx).readText().takeLast(60_000) } catch (_: Throwable) { "" }
+    fun clear(ctx: Context) { file(ctx).delete() }
 
     fun record(ctx: Context, e: Throwable, what: String) {
         val sw = StringWriter(); e.printStackTrace(PrintWriter(sw))
@@ -69,20 +79,30 @@ object CrashLog {
             val am = ctx.getSystemService(ActivityManager::class.java)
             val sp = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE)
             val seen = sp.getLong("exitSeen", 0L)
-            val e = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 1).firstOrNull() ?: return
+            // the main process only (the crash screen's own ":crash" process ends quietly in the background)
+            val e = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 16).firstOrNull { it.processName == ctx.packageName } ?: return
+            val onScreen = e.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
             if (e.timestamp <= seen) return
             sp.edit().putLong("exitSeen", e.timestamp).apply()
             val kind = when (e.reason) {
-                ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE CRASH"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "NATIVE CRASH (signal ${e.status})"
                 ApplicationExitInfo.REASON_ANR -> "ANR (app froze)"
-                ApplicationExitInfo.REASON_CRASH -> "CRASH"
+                ApplicationExitInfo.REASON_CRASH -> if (file(ctx).exists()) return else "CRASH"
                 ApplicationExitInfo.REASON_INITIALIZATION_FAILURE -> "INITIALIZATION FAILURE"
-                else -> return
+                // kills count only while the app was on screen: in the background the system ends apps all the time
+                ApplicationExitInfo.REASON_SIGNALED -> if (onScreen) "KILLED BY SIGNAL ${e.status} while on screen" else return
+                ApplicationExitInfo.REASON_LOW_MEMORY -> if (onScreen) "KILLED FOR LOW MEMORY while on screen (pss ${e.pss / 1024} MB, rss ${e.rss / 1024} MB)" else return
+                ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> if (onScreen) "KILLED FOR EXCESSIVE RESOURCE USE while on screen" else return
+                ApplicationExitInfo.REASON_DEPENDENCY_DIED -> if (onScreen) "A DEPENDENCY DIED while on screen" else return
+                ApplicationExitInfo.REASON_OTHER, ApplicationExitInfo.REASON_UNKNOWN ->
+                    if (onScreen) "ENDED while on screen (reason ${e.reason}, status ${e.status})" else return
+                else -> return       // user closed it, update, normal exit
             }
             val trace = if (e.reason == ApplicationExitInfo.REASON_ANR)
                 try { e.traceInputStream?.bufferedReader()?.use { it.readText().take(20_000) } } catch (_: Throwable) { null } else null
             val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(e.timestamp))
             val gl = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).getString("glStep", null)
+                ?: ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).getString("step", null)
             val what = "Last run ended: $kind at $stamp - ${e.description ?: "no description"}" +
                 (if (gl != null) "\nIn the middle of: $gl" else "") + (trace?.let { "\n$it" } ?: "")
             record(ctx, RuntimeException(what), "PREVIOUS RUN")
@@ -93,6 +113,11 @@ object CrashLog {
     fun glStep(ctx: Context, step: String?) {
         ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).edit().apply { if (step == null) remove("glStep") else putString("glStep", step) }.commit()
     }
+    /** Marks any risky native step (depth model load, first live frames) the same way. */
+    fun step(ctx: Context, step: String?) {
+        ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).edit().apply { if (step == null) remove("step") else putString("step", step) }.commit()
+    }
+    fun lastStep(ctx: Context): String? = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).getString("step", null)
     fun lastGlStep(ctx: Context): String? = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE).getString("glStep", null)
 
     /** If a log exists, show it with a Copy button; it is deleted only once the dialog is dismissed (a crash right

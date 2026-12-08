@@ -221,11 +221,12 @@ class LiveRenderer(
         val ver = try { ctx.packageManager.getPackageInfo(ctx.packageName, 0).longVersionCode } catch (_: Throwable) { 0L }
         val sp = ctx.getSharedPreferences("crashlog", Context.MODE_PRIVATE)
         val died = CrashLog.lastGlStep(ctx)?.takeIf { it.startsWith("live shader") }
+            ?: CrashLog.lastStep(ctx)?.takeIf { it.startsWith("the first viewfinder frames (lens effects on") }?.also { CrashLog.step(ctx, null) }
         if (died != null) {
-            CrashLog.record(ctx, IllegalStateException("the GPU driver crashed while compiling: $died"), "Live lens effects turned off for this version")
+            CrashLog.record(ctx, IllegalStateException("the app died natively during: $died"), "Live lens effects turned off for this version")
             CrashLog.glStep(ctx, null); sp.edit().putLong("effectsOffVersion", ver).commit()
         }
-        if (sp.getLong("effectsOffVersion", -1L) == ver) effectsOk = false
+        if (sp.getLong("effectsOffVersion", -1L) == ver || Shared.safeMode) effectsOk = false
         for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats")) {
             if (!effectsOk && n !in essential) continue
             CrashLog.glStep(ctx, "live shader $n (version code $ver)")
@@ -290,8 +291,12 @@ class LiveRenderer(
     @Volatile var errorListener: ((Throwable) -> Unit)? = null
         set(v) { field = v; pendingErr?.let { e -> pendingErr = null; v?.invoke(e) } }
 
+    private var framesDone = 0
     private fun onFrame() {
         if (released) return
+        // the first frames are where a GPU driver would fall over drawing a new shader: named in the log if it dies there
+        if (framesDone == 0) CrashLog.step(ctx, "the first viewfinder frames (lens effects ${if (enabled && effectsOk) "on" else "off"})")
+        if (++framesDone == 30) CrashLog.step(ctx, null)
         try { frame() } catch (t: Throwable) {
             CrashLog.record(ctx, t, "Live preview frame failed (LIVE turned off)")
             enabled = false

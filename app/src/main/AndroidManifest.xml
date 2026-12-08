@@ -36,6 +36,9 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- the last crash, in its own process so it opens even when the main one dies at start -->
+        <activity android:name=".CrashActivity" android:exported="false" android:process=":crash"
+            android:excludeFromRecents="true" android:screenOrientation="portrait" />
         <activity android:name=".EditorActivity" android:exported="false" android:screenOrientation="portrait"
             android:configChanges="orientation|screenSize|keyboardHidden" />
         <activity android:name=".ProbeActivity" android:exported="false" android:screenOrientation="portrait"
