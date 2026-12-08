@@ -183,8 +183,20 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
             }
         }
         if (uStreak > 0.001) {
+            // ANAMORPHIC STREAK (SIRUI 50/1.8 1.33x, Fstoppers stills): a saturated blue band ~1.5% of the frame thick
+            // (flat-topped, soft edges) at the light's height, nearly as bright at the far side of the frame as next to
+            // the light (linear RGB ~0, 0.4, 1), over a thin bright core that fades within a few % of the frame
+            float hw = 0.0075 * L;                                         // half of the band's FWHM
+            float yb = abs(v.y) / hw;
+            float band = exp(-yb * yb * yb);                               // flat top, soft edges
+            float along = 1.0 / (1.0 + abs(v.x) / (0.8 * L));              // ~flat across the frame
             float th = max(0.7, L / 1800.0);
-            acc += uStreak * 0.6 * sqrt(min(E, 16.0)) * vec3(0.35, 0.6, 1.0) * exp(-v.y * v.y / (th * th)) / pow(1.0 + abs(v.x) / (0.03 * L), 1.3);
+            float core = exp(-v.y * v.y / (th * th)) / pow(1.0 + abs(v.x) / (0.03 * L), 1.3);
+            float Es = sqrt(min(E, 16.0) / 4.0);
+            // only strong lights throw the band (stage lights, the sun); small background lights don't (Fujilove night
+            // samples: oval bokeh, no streaks) - they keep the faint core
+            float strong = smoothstep(1.0, 6.0, E);
+            acc += uStreak * Es * (0.45 * strong * band * along * vec3(0.04, 0.4, 1.0) + 1.2 * core * vec3(0.35, 0.6, 1.0));
         }
         if (uHaze > 0.001) acc += uHaze * 0.05 * min(E, 16.0) * sc * vec3(0.95, 1.0, 1.08) / (1.0 + (r / (0.1 * L)) * (r / (0.1 * L)));
     }
@@ -289,10 +301,10 @@ vec3 ghostsFx(vec2 fu, vec2 FR) {
             float wr = max(max(0.04, 3.0 / (R * L)), a / R);       // HALO ring: a thin arc, widened by the light's size
             vec2 d = (fu - (0.5 + G.x * off)) * ar;
             float r = length(d);
-            if (r > R * (1.0 + (G.w > 0.5 ? 3.0 * wr : soft)) * 1.02) continue;
+            if (r > R * (1.0 + (G.w > 0.5 ? 3.0 * wr : soft)) * 1.09) continue;
             vec2 u = r > 1e-6 ? d / r : vec2(1.0, 0.0);
             float e = r / (R * ghostPolyR(u));
-            float shape; float k;
+            vec3 shape; float k;
             if (G.w > 0.5) {
                 // HALO (ring flare): a strongly defocused ghost spreads its light over a ring a large share of the frame
                 // across, so only a dominant, very bright light shows one (the sun; rarely a street light). Only the
@@ -300,20 +312,26 @@ vec3 ghostsFx(vec2 fu, vec2 FR) {
                 if (s > 0) continue;
                 float dominant = smoothstep(2.0, 12.0, uLight[s].w);
                 if (dominant <= 0.0) continue;
-                shape = dominant * exp(-(e - 1.0) * (e - 1.0) / (wr * wr));
+                // lateral colour at the rim: red a little outside, blue a little inside
+                vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0 + soft, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 1.0 - soft, e)));
+                shape = dominant * exp(-(e - 1.0) * (e - 1.0) / (wr * wr)) * disp;
                 k = uHaloAmt * 2e-4 / R;
             } else {
-                float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, e);
-                shape = inside * (1.0 + 0.6 * uGhostShape.w * min(e, 1.0) * min(e, 1.0) * min(e, 1.0) * min(e, 1.0));
-                // the same light energy over the wider footprint when the light's image is a sizeable share of the ghost
+                // DISPERSION: a ghost's path crosses the glass several times, so its red and blue images differ in size -
+                // rainbow-edged ghosts (XF33 f/16 into the sun, Planar 1.4/50: photographyblog, phillipreeve). Per ghost
+                // a fixed amount and sign (from its table entry, so a lens keeps its own), up to +-12% of the radius (at 7% the
+                // soft rim hid it).
+                float chr = fract(sin(G.x * 127.1 + G.z * 311.7) * 43758.5453) * 2.0 - 1.0;
+                vec3 ec = e / (1.0 + 0.12 * chr * vec3(1.0, 0.0, -1.0));
+                vec3 inside = 1.0 - smoothstep(vec3(1.0 - soft), vec3(1.0 + soft), ec);
+                vec3 em = min(ec, vec3(1.0));
+                shape = inside * (1.0 + 0.6 * uGhostShape.w * em * em * em * em);
                 // the same light energy over the wider footprint when the light's image is a sizeable share of the ghost;
                 // a large clipped source (the sun) is far brighter than its area says - ghosts of the sun at f/11 are
                 // strong (RF85 / XF33 / XF50 samples) while a street lamp's stay faint: x (1 + E / 4)
                 k = uGhostAmt * 5e-6 / (R * R + a * a) * (1.0 + 0.25 * E);
             }
-            // lateral colour at the rim: red a little outside, blue a little inside
-            vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0 + soft, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 1.0 - soft, e)));
-            acc += k * E * central * G.z * shape * uGhostCol[g] * uLightCol[s] * disp;
+            acc += k * E * central * G.z * shape * uGhostCol[g] * uLightCol[s];
         }
     }
     return acc;

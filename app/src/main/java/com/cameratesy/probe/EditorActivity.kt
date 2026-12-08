@@ -540,7 +540,9 @@ class EditorActivity : Activity() {
                 fmt = { if (it < 2.5f) "round" else "${Math.round(it)} blades" }),
             Ctl("ROUNDNESS", get = { it.round }, set = { p, v -> p.round = v }),
             Ctl("ROTATION", 0f, 60f, 0f, listOf("0°", "15°", "30°", "45°", "60°"), { it.rot }, { p, v -> p.rot = v }, fmt = { "${Math.round(it)}°" }),
-            Ctl("CAT'S EYE", get = { it.cat }, set = { p, v -> p.cat = v }),
+            // up to 2: the deepest real corner clipping (Summilux 35 FLE II, Canon 50/0.95: corner discs 20-33% of the
+            // centre's area) needs more than 1
+            Ctl("CAT'S EYE", 0f, 2f, 0f, listOf("0", "0.5", "1", "1.5", "2"), { it.cat }, { p, v -> p.cat = v }),
             Ctl("SWIRL", get = { it.swirl }, set = { p, v -> p.swirl = v }),
             Ctl("RIM", -1f, 1f, 0f, pm5, { it.rim }, { p, v -> p.rim = v }),
             Ctl("ONION", get = { it.onion }, set = { p, v -> p.onion = v }, fmt = { if (it < 0.01f) "none" else String.format(Locale.US, "%.2f · aspherical rings", it) }),

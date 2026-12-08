@@ -57,7 +57,10 @@ float hash(vec2 p) {
 //  - cat's eye: the pupil clipped by two circles (front / rear apertures) of radius 1.06 offset by +-0.46 q along the
 //    radius at full strength (fit to Sony 50/1.8, Sigma 50/1.2, Helios: corner area ~50%, aspect ~0.63; mid-field 72%,
 //    0.76); stopping down shrinks the pupil inside them (uCatN = N / N0), so the shape clears in ~2 stops
+// set by shapeR: how much the cat's-eye clip (not the pupil) bounds the disc in that direction, 0..1
+float gCatCut = 0.0;
 float shapeR(vec2 u, vec2 q, float c) {
+    gCatCut = 0.0;
     vec2 uu = c < 0.0 ? -u : u;
     float r = 1.0;
     if (uBlades >= 3.0) {
@@ -88,8 +91,10 @@ float shapeR(vec2 u, vec2 q, float c) {
             float off = uCat * 0.46 * ql * catN;
             float uc = dot(u, rd);
             float oA = 1.7 * off, oB = 0.3 * off;
+            float rPre = r;
             r = min(r, -uc * oA + sqrt(max(uc * uc * oA * oA - oA * oA + Rc * Rc, 0.0)));   // rim at -rd: cuts the outer side
             r = min(r, uc * oB + sqrt(max(uc * uc * oB * oB - oB * oB + Rc * Rc, 0.0)));    // rim at +rd: the inner side
+            gCatCut = clamp((rPre - r) / max(rPre, 1e-3) * 8.0, 0.0, 1.0);
         }
     }
     if (uSqueeze > 1.001) r *= inversesqrt(u.x * u.x * uSqueeze * uSqueeze + u.y * u.y);   // oval (taller than wide)
@@ -137,6 +142,7 @@ void main() {
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
         vec2 q = (toFrame(suv) * 2.0 - 1.0) * fieldScale;
         float sr = shapeR(u, q, c);
+        float cut = gCatCut;
 
         vec3 rc = max(abs(vec3(c) + kc), vec3(0.5));
         vec3 edge = rc * sr;
@@ -152,6 +158,10 @@ void main() {
         vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / rimW);
         vec3 prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
         prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
+        // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
+        // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
+        // (OpticalLimits disc fields)
+        prof *= 1.0 + 0.9 * cut * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.004);
         // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
         // reads its light pre-averaged over ~0.06 R, which erased finer rings (9.5 per radius measured +-0.9%). Amplitude
         // set so the rendered disc measures ~2.7% rms / 10% p-p at full strength, as real onion-ring discs do
