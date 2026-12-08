@@ -184,12 +184,15 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
         }
         if (uStreak > 0.001) {
             // ANAMORPHIC STREAK (SIRUI 50/1.8 1.33x, Fstoppers stills): a saturated blue band ~1.5% of the frame thick
-            // (flat-topped, soft edges) at the light's height, nearly as bright at the far side of the frame as next to
-            // the light (linear RGB ~0, 0.4, 1), over a thin bright core that fades within a few % of the frame
-            float hw = 0.0075 * L;                                         // half of the band's FWHM
+            // (flat-topped, soft edges) at the light's height (linear RGB ~0, 0.4, 1), over a thin bright core that fades
+            // within a few % of the frame
+            // brightest at the light, fading and thinning toward the frame's left and right edges (to ~1/5 at a frame
+            // width away) - a band of constant strength edge to edge read as a line drawn across the picture
+            float xr = abs(v.x) / (0.3 * L);
+            float along = 1.0 / (1.0 + xr * xr);
+            float hw = 0.0075 * L * (0.3 + 0.7 * along);                   // half of the band's FWHM, tapering
             float yb = abs(v.y) / hw;
             float band = exp(-yb * yb * yb);                               // flat top, soft edges
-            float along = 1.0 / (1.0 + abs(v.x) / (0.8 * L));              // ~flat across the frame
             float th = max(0.7, L / 1800.0);
             float core = exp(-v.y * v.y / (th * th)) / pow(1.0 + abs(v.x) / (0.03 * L), 1.3);
             float Es = sqrt(min(E, 16.0) / 4.0);
