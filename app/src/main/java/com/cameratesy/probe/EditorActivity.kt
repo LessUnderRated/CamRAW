@@ -527,12 +527,10 @@ class EditorActivity : Activity() {
             Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
         )
-        // how much is sharp and how strongly the rest blurs
+        // how strongly the background blurs (FOCUS RANGE is in DEPTH, where the depth view stays on while it's set)
         "FOCUS" -> listOf(
             Ctl("APERTURE", get = { it.fNumber }, set = { p, v -> p.fNumber = v }, steps = { LensMath.apertures(it.maxF) }, fmt = { "f/" + fmtF(it) }),
             Ctl("STRENGTH", 0f, 2f, 1f, listOf("0", "0.5", "1×", "1.5", "2×"), { it.strength }, { p, v -> p.strength = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
-            Ctl("FOCUS RANGE", 0f, 1f, 0f, listOf("plane", "", "", "", "wide"), { it.range }, { p, v -> p.range = v },
-                fmt = { if (it < 0.01f) "focal plane only" else String.format(Locale.US, "±%.0f%% sharp zone", it * 100) }),
             Ctl("MAPPING", options = listOf("EQUIV MAG", "REAL DIST", "LENS FOV"), getOpt = { it.mapping }, setOpt = { p, i -> p.mapping = i },
                 note = { listOf("phone framing · real lens blur at matching distance", "phone framing · lens format at your distance", "cropped to the lens' real field of view")[it] }),
         )
@@ -594,6 +592,8 @@ class EditorActivity : Activity() {
         "DEPTH" -> listOf(
             Ctl("VIEW", options = listOf("PHOTO", "DEPTH", "OVERLAY"), getOpt = { it.view }, setOpt = { p, i -> p.view = i },
                 note = { listOf("rendered photo", "red near → blue far · white = in focus", "depth over photo")[it] }),
+            Ctl("FOCUS RANGE", 0f, 1f, 0f, listOf("plane", "", "", "", "wide"), { it.range }, { p, v -> p.range = v },
+                fmt = { if (it < 0.01f) "focal plane only" else String.format(Locale.US, "±%.0f%% sharp zone", it * 100) }),
             Ctl("FOCAL CAL", 0.7f, 1.3f, 1f, listOf("-30%", "-15%", "0", "+15%", "+30%"), { it.depthScale }, { p, v -> p.depthScale = v },
                 fmt = { String.format(Locale.US, "%+.0f%% distance · focus %.2f m", (it - 1) * 100, params.focusD) }),
             Ctl("FAR CLIP", 2f, 100f, 100f, listOf("2m", "", "50m", "", "∞"), { min(it.farClip, 100f) }, { p, v -> p.farClip = if (v >= 99f) 1000f else v },
