@@ -21,7 +21,14 @@ uniform float uVignette;     // optical vignetting at the corner, EV (LensMath)
 uniform float uVigNat;       // tan^2 of the lens' half-diagonal angle: natural cos^4 falloff
 uniform float uGrain;        // 0..1
 uniform float uSeed;
-uniform sampler2D uFlare;    // flare (ghosts, halo, sunstars, streak), quarter res
+// Lens ghosts, drawn per output pixel (they were drawn into a quarter-res buffer and stretched: big ghosts came out with
+// stair-stepped rims). Per light (uLight*) and ghost table entry: an aperture-shaped image at m * (light - centre).
+uniform int uGhostN;
+uniform vec4 uGhost[10];     // m, size (share of the long side), weight, ring
+uniform vec3 uGhostCol[10];
+uniform float uGhostAmt;     // GHOSTS x coating reflectance
+uniform float uHaloAmt;      // coating reflectance for ring entries (HALO)
+uniform vec4 uGhostShape;    // blades (0 round), rotation, effective roundness, wide-open (1) .. stopped down (0)
 uniform float uFlareAmt;
 uniform float uHaze;         // veiling glare (contrast loss from internal scatter)
 uniform float uWarm;         // coating warmth 0..1
@@ -136,6 +143,17 @@ vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(
 // Per-source effects at full resolution: sunstar (diffraction at the blade edges: a spike at right angles to each edge,
 // intensity falling as 1/r^2 along it, red reaching a little further than blue), anamorphic streak (thin horizontal
 // line, long tail), and veiling glare near the source (falling as 1/r^2). Pixels of the frame at this density.
+// Vignetting (natural cos^4 + optical, corner EV rising as r^3) at frame point p. It belongs to the image-forming light
+// of each scene point: the picture is multiplied by it at its own pixel, while ghosts, sunstars and glare - other paths
+// of a light's rays through the lens - take it at their SOURCE (the light the lens gathers from there) and are added
+// after (Hullin et al. 2011 / Lee & Eisemann 2013 trace each ghost path through the stop on its own).
+float vigAt(vec2 p, vec2 FR) {
+    float fa = FR.x / FR.y;
+    vec2 f = (p - 0.5) * vec2(fa, 1.0) / (0.5 * length(vec2(fa, 1.0)));
+    float r2 = dot(f, f);
+    return exp2(-uVignette * r2 * sqrt(r2)) / ((1.0 + uVigNat * r2) * (1.0 + uVigNat * r2));
+}
+
 vec3 lightsFx(vec2 fu, vec2 FR) {
     vec3 acc = vec3(0.0);
     float L = max(FR.x, FR.y);
@@ -143,7 +161,7 @@ vec3 lightsFx(vec2 fu, vec2 FR) {
     for (int s = 0; s < 6; s++) {
         if (s >= uLightN) break;
         vec2 v = p - uLight[s].xy * FR;
-        float E = uLight[s].w; float rs = uLight[s].z * L; vec3 sc = uLight[s].w > 0.0 ? uLightCol[s] : vec3(0.0);
+        float E = uLight[s].w * vigAt(uLight[s].xy, FR); float rs = uLight[s].z * L; vec3 sc = uLight[s].w > 0.0 ? uLightCol[s] : vec3(0.0);
         float r = length(v);
         if (uStars > 0.001 && uStarN >= 2.0) {
             vec3 len = uStarLen * L * sqrt(E / 4.0) * vec3(1.08, 1.0, 0.92);
@@ -230,11 +248,85 @@ vec3 colorChrome(vec3 c) {
     return mix(l2 * 12.92, 1.055 * pow(l2, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l2));
 }
 
+float ghostPolyR(vec2 u) {
+    float nb = uGhostShape.x;
+    if (nb < 3.0) return 1.0;
+    float seg = 6.2831853 / nb;
+    float k = mod(atan(u.y, u.x) - uGhostShape.y, seg) - 0.5 * seg;
+    return mix(cos(0.5 * seg) / cos(k), 1.0, uGhostShape.z);
+}
+
+/**
+ * Ghosts at full resolution. Each is a defocused image of the aperture (Lee & Eisemann 2013; Zeiss, Blahnik & Voelker):
+ * its light spread evenly over its area, a soft rim (the ghost is itself out of focus: ~4% of its radius, never under
+ * 1.5 px), wide open a gentle brightening toward the rim (caustic), and lateral colour at the edge. Ring entries (HALO):
+ * a strongly defocused ghost seen as a thin arc.
+ */
+vec3 ghostsFx(vec2 fu, vec2 FR) {
+    if (uGhostN == 0 || uLightN == 0) return vec3(0.0);
+    float L = max(FR.x, FR.y);
+    vec2 ar = FR / L;                                        // frame uv -> units of the long side
+    vec3 acc = vec3(0.0);
+    for (int s = 0; s < 6; s++) {
+        if (s >= uLightN) break;
+        vec2 off = uLight[s].xy - 0.5;
+        float E = uLight[s].w * vigAt(uLight[s].xy, FR);
+        if (E <= 0.0) continue;
+        float central = 1.0 - 0.8 * clamp(length(off * ar) / 0.6, 0.0, 1.0);
+        for (int g = 0; g < 10; g++) {
+            if (g >= uGhostN) break;
+            vec4 G = uGhost[g];
+            float R = G.y;
+            vec2 d = (fu - (0.5 + G.x * off)) * ar;
+            float r = length(d);
+            if (r > R * 1.25) continue;
+            vec2 u = r > 1e-6 ? d / r : vec2(1.0, 0.0);
+            float e = r / (R * ghostPolyR(u));
+            float soft = max(0.04, 1.5 / (R * L));               // rim width as a share of the radius
+            float shape; float k;
+            if (G.w > 0.5) {
+                float wr = max(0.04, 2.0 * soft);
+                shape = exp(-(e - 1.0) * (e - 1.0) / (wr * wr));
+                k = uHaloAmt * 2e-4 / R;
+            } else {
+                float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, e);
+                shape = inside * (1.0 + 0.6 * uGhostShape.w * e * e * e * e);
+                k = uGhostAmt * 5e-6 / (R * R);
+            }
+            // lateral colour at the rim: red a little outside, blue a little inside
+            vec3 disp = vec3(1.0 + 0.2 * smoothstep(1.0 - 2.0 * soft, 1.0, e), 1.0, 1.0 + 0.2 * (1.0 - smoothstep(0.6, 0.95, e)));
+            acc += k * E * central * G.z * shape * uGhostCol[g] * uLightCol[s] * disp;
+        }
+    }
+    return acc;
+}
+
+// The soft buffers (glow, bloom: 360 px on the long side) enlarged to the output with a cubic B-spline in 4 bilinear taps
+// (Sigg & Hadwiger, GPU Gems 2 ch. 20): bilinear enlargement ~10x is only piecewise linear, its creases show as faint
+// diamonds / bands in smooth glow around lights.
+vec4 textureSmooth(sampler2D t, vec2 uv) {
+    vec2 ts = vec2(textureSize(t, 0));
+    vec2 p = uv * ts - 0.5; vec2 f = fract(p); vec2 i = p - f;
+    vec2 f2 = f * f, f3 = f2 * f;
+    vec2 w0 = (-f3 + 3.0 * f2 - 3.0 * f + 1.0) / 6.0, w1 = (3.0 * f3 - 6.0 * f2 + 4.0) / 6.0;
+    vec2 w2 = (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0) / 6.0, w3 = f3 / 6.0;
+    vec2 g0 = w0 + w1, g1 = w2 + w3;
+    vec2 c0 = (i - 0.5 + w1 / g0) / ts, c1 = (i + 1.5 + w3 / g1) / ts;
+    return g0.y * (g0.x * textureLod(t, c0, 0.0) + g1.x * textureLod(t, vec2(c1.x, c0.y), 0.0))
+         + g1.y * (g0.x * textureLod(t, vec2(c0.x, c1.y), 0.0) + g1.x * textureLod(t, c1, 0.0));
+}
+
 // Light energy at frame point g for the filter ghost: the rendered (linear) image, and for clipped point lights - stored
 // as white, really 5-11 stops brighter - the energy HIGHLIGHTS puts back (up to ~60x), whether in focus or not.
 vec3 ghostSrc(vec2 g, float lod) {
     vec3 b = textureLod(uFrameBok, g, lod).rgb;
     float hot = textureLod(uFrameBright, g, max(lod - 2.0, 0.0)).a;
+    // the point-source map is quarter resolution: below its scale take the light's shape from the full-resolution frame
+    // (its clipped pixels) and only where it is from the map - else a small light's mirror image is a 4x4-texel blob
+    if (lod < 2.0) {
+        float clip = smoothstep(0.9, 0.99, max(b.r, max(b.g, b.b)));
+        hot = mix(clip * smoothstep(0.02, 0.2, hot), hot, 0.5 * lod);
+    }
     return max(b, min(b, vec3(1.0)) * (1.0 + uLightGain * hot));
 }
 // FILTER ghost: point-mirrored through the frame centre, defocused by 2K (a disc: centre + ring of 8 prefiltered taps)
@@ -248,7 +340,7 @@ vec3 filterGhost(vec2 fu, vec2 FR) {
         float a = float(i) * 0.7854;
         acc += ghostSrc(g + 0.66 * r * vec2(cos(a), sin(a)) / ts, lod); n += 1.0;
     }
-    return uFilterR * uFilterTint * acc / n;
+    return uFilterR * uFilterTint * vigAt(g, FR) * acc / n;   // the mirrored light, vignetted where it comes from
 }
 
 void main() {
@@ -286,25 +378,26 @@ void main() {
     // dark ones and contrast drops; uBloomAmt fades as the lens is
     // stopped down (LensMath). Lights carry more energy than an 8-bit photo holds: their bloom comes from the bright
     // pass (colour of the light, above-white energy).
-    vec4 bl = texture(uBloom, fu);
-    vec3 glow = 0.55 * texture(uGlowA, fu).rgb + 0.45 * texture(uGlowB, fu).rgb;
+    vec4 bl = textureSmooth(uBloom, fu);
+    vec3 glow = 0.55 * textureSmooth(uGlowA, fu).rgb + 0.45 * textureSmooth(uGlowB, fu).rgb;
     col = mix(col, glow, 0.3 * uBloomAmt) + uBloomAmt * 0.6 * bl.rgb;
-    col += uFlareAmt * (texture(uFlare, fu).rgb + lightsFx(fu, FR));
+    // VIGNETTING on the image-forming light (picture + its glow) at its own pixel; the flare below is added after it,
+    // each part weighted by the vignetting at its source - not darkened where it lands (lensfun's model: vignetting is
+    // a function of the position on the distorted sensor image, so by output-pixel radius after the distortion remap)
+    col *= vigAt(fu, FR);
+    col += uFlareAmt * (ghostsFx(fu, FR) + lightsFx(fu, FR));
     if (uFilterR > 0.0) col += uFlareAmt * filterGhost(fu, FR);
     // HAZE: veiling glare (ISO 9358): stray light spread over the whole frame, a share of the scene's mean luminance -
     // 0.2-2% for good lenses, up to ~10% for poor ones (HAZE 1 = 8%) - plus more near each light (lightsFx)
     // Half of that light comes from outside the frame (ISO 18844's white field is 1.41x the frame width), lit like the
     // frame's border; a HOOD keeps 30% of it (an estimate - see Accessory). A FILTER adds its own (Imatest: +0.17%).
-    vec2 st = texture(uStats, vec2(0.5)).rg;      // mean luminance of the frame and of its border (stats.frag)
+    vec2 st = texture(uStats, vec2(0.5)).rg;      // mean luminance of the vignetted frame and of its border (stats.frag)
     float Lm = st.x, Lb = st.y;
     float veil = uHaze * 0.08 * (0.5 * Lm + 0.5 * Lb * (uHood > 0.5 ? 0.3 : 1.0)) + uFlareAmt * uFilterVeil * Lm;
     col += veil * vec3(0.97, 1.0, 1.05);
+    // WARMTH (the glass' own transmission) after the flare: ghosts and veil pass through the same glass
     // WARMTH: + a blue cut like yellowed (thoriated) glass, 1 = (1, 0.97, 0.8) ~ +40 mired; - the opposite
     col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
-    vec2 f = cpos * vec2(fa, 1.0) / (0.5 * length(vec2(fa, 1.0)));
-    float r2 = dot(f, f);
-    // natural cos^4 falloff of the simulated lens and optical vignetting (corner EV, rising as r^3)
-    col *= exp2(-uVignette * r2 * sqrt(r2)) / ((1.0 + uVigNat * r2) * (1.0 + uVigNat * r2));
     vec3 s;
     if (uAbs > 0.5) {
         s = addGrain(toSrgb(col), keep);                    // the film curve does the highlight roll-off

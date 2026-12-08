@@ -53,7 +53,7 @@ async function init() {
   const c = document.createElement('canvas'); gl = c.getContext('webgl2');
   gl.getExtension('EXT_color_buffer_float'); gl.getExtension('OES_texture_float_linear');
   const vs = await txt(A + 'shaders/fullscreen.vert');
-  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'flare', 'glow', 'stats'])
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'glow', 'stats'])
     try { SH[n] = compile(vs, await txt(A + 'shaders/' + n + '.frag'), n); } catch (e) { if (n !== 'glow') throw e; }
   LENSES = (await (await fetch(A + 'lenses.json')).json()).lenses;
   return Object.keys(SH).join(',');
@@ -110,6 +110,15 @@ function scene(kind, W, H) {
     g.fillStyle = '#1a1d14'; for (let i = 0; i < 9; i++) g.fillRect((380 + i * 38) * k, (220 - (i * 23) % 70) * k, 18 * k, (130 + (i * 23) % 70) * k);  // posts
     setD((x, y) => y > 0.6 * H ? 6 : 200);
     focus = 6;
+  } else if (kind === 'street') {
+    // dusk street (the owner's XF23 shot): grey wall, a lit window top left, a red car with a clipped tail-light right
+    const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#2a2e2c'); gr.addColorStop(0.62, '#4a4c48'); gr.addColorStop(0.64, '#b9b6b0'); gr.addColorStop(1, '#d8d5cf');
+    g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    g.fillStyle = '#6b6a62'; g.fillRect(60 * k, 90 * k, 330 * k, 290 * k);
+    g.fillStyle = '#fbfaf5'; g.fillRect(0, 60 * k, 70 * k, 60 * k);
+    g.fillStyle = '#7a2a25'; g.fillRect(500 * k, 250 * k, 230 * k, 130 * k);
+    dot(560, 280, 7, '#ff2a2a'); dot(552, 276, 3.5, '#ffd0d0');
+    setD((x, y) => y > 0.62 * H ? 6 : 9); focus = 2.0;
   } else if (kind === 'night') {
     // a city at night, focused far: street lamps and lit windows in focus (where filter ghosts show), dark sky
     const gr = g.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, '#05070d'); gr.addColorStop(1, '#141018'); g.fillStyle = gr; g.fillRect(0, 0, W, H);
@@ -202,23 +211,23 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
     pass('blur', ga, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 0.9});
     pass('blur', b2, [['uSrc', ga]], {uRes: sres, uDir: [1, 0], uLod: 0, uStep: 2.06});
     pass('blur', gb, [['uSrc', b2]], {uRes: sres, uDir: [0, 1], uLod: 0, uStep: 2.06});
-    pass('stats', target('stats', 1, 1, gl.RGBA16F, gl.NEAREST), [['uSrc', gb]], {});
+    pass('stats', target('stats', 1, 1, gl.RGBA16F, gl.NEAREST), [['uSrc', gb]], {uVignette: L.vignette, uVigNat: L.vigNat, uAspect: w / h});
     gl.bindFramebuffer(gl.FRAMEBUFFER, b1.fb); const fb = new Float32Array(bw * bh * 4); gl.readPixels(0, 0, bw, bh, gl.RGBA, gl.FLOAT, fb);
     window.SOURCES = findSources(fb, bw, bh);
-    const su = sourceUniforms(window.SOURCES), gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber);
-    const fl = target('fl', bw, bh, gl.RGBA16F, gl.LINEAR);
-    pass('flare', fl, [], {uRes: bres, uAspect: w / h, uSrcN: su.n, uSrc: {v4: su.a}, uSrcCol: {v3: su.c}, uGhostN: gt.n, uGhost: {v4: gt.g}, uGhostCol: {v3: gt.c},
-      uGhosts: p.flare * (1 + 3 * p.coat), uHaloAmt: 1 + 3 * p.coat, uBlades: p.blades, uRot: p.rot * Math.PI / 180, uRound: L.round, uOpen: L.fade});
   }
   const fin = target(key + 'fin', w, h, gl.RGBA8, gl.NEAREST);
   const lut = p.sim ? await lutTex(A + 'filmsim/' + p.sim + '.png') : img;
-  pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uFlare', targets.fl], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep], ['uGlowA', targets.ga], ['uGlowB', targets.gb], ['uFrameBok', targets.bok], ['uFrameBright', targets.b1], ['uStats', targets.stats]], Object.assign({
+  pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep], ['uGlowA', targets.ga], ['uGlowB', targets.gb], ['uFrameBok', targets.bok], ['uFrameBright', targets.b1], ['uStats', targets.stats]], Object.assign({
     uAbs: 0, uSimAmt: p.sim ? p.simAmt : 0, uChrome: p.chrome, uChromeBlue: p.chromeBlue, uFlareAmt: 1, uHaze: p.haze, uWarm: p.warm,
     uDistort: L.distortK, uRes: res, uLateral: p.lateral, uBloomAmt: L.bloom, uVignette: L.vignette, uVigNat: L.vigNat, uGrain: Math.min(1, Math.max(0, p.grain - 1)), uSeed: 3.1,
     uNoiseAmt: 0, uHood: p.hood, uLightGain: 59 * p.highlights, uGhostBlur: Math.min(2 * L.cocK, L.maxCoc),
     uFilterR: ACC.ghost(p.filter), uFilterTint: ACC.tint(p.filter), uFilterVeil: ACC.veil(p.filter)}, fu, (() => { const su = sourceUniforms(window.SOURCES || []); const nb = Math.round(p.blades);
       return {uLightN: su.n, uLight: {v4: su.a}, uLightCol: {v3: su.c}, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen,
-        uStarRot: p.rot * Math.PI / 180 + ((nb >= 4 && nb % 2 === 0) ? Math.PI / nb : 0), uStreak: p.streak}; })()));
+        uStarRot: p.rot * Math.PI / 180 + ((nb >= 4 && nb % 2 === 0) ? Math.PI / nb : 0), uStreak: p.streak}; })(),
+      // ghosts per pixel in the final pass (GlRenderer.ghostUniforms)
+      (() => { const gt = ghostTable(lens.id, p.ghosts, p.halo, p.coat, p.fNumber);
+        return {uGhostN: gt.n, uGhost: {v4: gt.g}, uGhostCol: {v3: gt.c}, uGhostAmt: p.flare * (1 + 3 * p.coat), uHaloAmt: 1 + 3 * p.coat,
+          uGhostShape: [p.blades, p.rot * Math.PI / 180, L.round, L.fade]}; })()));
   const px = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
   gl.deleteTexture(img.t);
   return {px, w, h, err: gl.getError()};

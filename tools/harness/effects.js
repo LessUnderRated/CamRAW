@@ -74,6 +74,8 @@ const T = [
   ['zswirl', 'lights', 'planar50', 'swirl', [0, 0.5, 1], {highlights: 1}],
   ['zastig', 'lights', 'planar50', 'astig', [0, 0.5, 1], {highlights: 1}],
   ['zdisp', 'lights', 'planar50', 'disp', [0, 0.5, 1], {highlights: 1}],
+  ['xf23-strong', 'street', 'xf23', 'flare', [4, 8, 16], {fNumber: 1.4, ghosts: 6, halo: 0.45, coat: 0.1, stars: 0, haze: 0, highlights: 0.36, bloom: 0, blades: 9, round: 0.85}],
+  ['xf23-street', 'street', 'xf23', 'flare', [0, 0.7, 1.4], {fNumber: 1.4, ghosts: 6, halo: 0.45, coat: 0.1, stars: 0.6, haze: 0.15, highlights: 0.36, bloom: 0.1, blades: 9, round: 0.85}],
   // FILTER ghosts at night (focused far: sharp) and up close (f/1.4 at 1.5 m: soft); HOOD on the real photo and the sun
   ['filter', 'night', 'planar50', 'filter', [0, 1, 3], {fNumber: 5.6, highlights: 0.36}],
   ['filter2', 'night', 'planar50', 'filter', [1, 2, 3], {fNumber: 5.6, highlights: 0.36}],

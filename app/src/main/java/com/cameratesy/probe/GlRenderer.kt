@@ -75,7 +75,7 @@ class GlRenderer(private val ctx: Context) {
 
     private fun compileAll() {
         val vs = shader(GL_VERTEX_SHADER, asset("fullscreen.vert"), "fullscreen.vert")
-        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "flare", "stats")) {
+        for (n in listOf("prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats")) {
             val p = glCreateProgram()
             glAttachShader(p, vs); glAttachShader(p, shader(GL_FRAGMENT_SHADER, asset("$n.frag"), "$n.frag")); glLinkProgram(p)
             val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
@@ -321,23 +321,23 @@ class GlRenderer(private val ctx: Context) {
             // the lens glow (BLOOM): the frame itself blurred on the same fixed buffer, sigma 1% and 2.5% of the long side
             val gB = target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR)
             glowPasses(prep, max(w, hh), b2, target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR), gB, sres)
-            pass("stats", target("stats", 1, 1, GL_RGBA16F, GL_NEAREST), listOf("uSrc" to gB), emptyMap())
+            pass("stats", target("stats", 1, 1, GL_RGBA16F, GL_NEAREST), listOf("uSrc" to gB),
+                mapOf("uVignette" to L.vignette, "uVigNat" to L.vigNat, "uAspect" to w.toFloat() / hh))
             // the light sources: connected bright regions of the bright pass (small read-back)
             sources = try { FlareSources.find(readFloats(b1, bw, bh), bw, bh) } catch (_: Throwable) { emptyList() }
-            val fl = target("flare", bw, bh, GL_RGBA16F, GL_LINEAR)
-            pass("flare", fl, emptyList(), flareUniforms(lens, p, L, bres, w.toFloat() / hh, sources))
+            // ghosts are drawn per pixel in final.frag (ghostsFx): a quarter-res flare buffer upscaled them with stair-stepped rims
         }
-        val b3 = targets["bloom3"]!!; val fl = targets["flare"]!!; val framePrep = targets["prep"]!!
+        val b3 = targets["bloom3"]!!; val framePrep = targets["prep"]!!
         val ga = targets["glowA"]!!; val gb = targets["glowB"]!!; val frameBok = targets["bokeh"]!!; val frameBright = targets["bloom1"]!!
 
         val fin = target(key + "final", w, hh, GL_RGBA8, GL_NEAREST)
-        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uFlare" to fl, "uLut" to lutTex(p),
+        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uLut" to lutTex(p),
             "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
             "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb, "uFrameBok" to frameBok, "uFrameBright" to frameBright, "uStats" to targets["stats"]!!), mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources), rows)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L), rows)
         return fin
     }
 
@@ -387,15 +387,13 @@ class GlRenderer(private val ctx: Context) {
         fun bokehShape(L: LensMath.U): Map<String, Any> = mapOf("uCatN" to L.catN, "uAstigPx" to L.astigPx, "uApodA" to L.apodA,
             "uDiffRim" to L.diffRim, "uSaC0" to L.saC0)
 
-        /** Ghosts and halo of [lens] for the detected [src] (flare.frag). */
-        fun flareUniforms(lens: Lens, p: LensParams, L: LensMath.U, res: FloatArray, aspect: Float, src: List<FlareSources.Src>): Map<String, Any> {
-            val (sn, sa, sc) = FlareSources.uniforms(src)
+        /** The lens' ghosts and halo, drawn per pixel for each light in final.frag (ghostsFx). Coating: a single-layer
+         *  coat reflects several times more than a multicoat (Zeiss), and purple. */
+        fun ghostUniforms(lens: Lens, p: LensParams, L: LensMath.U): Map<String, Any> {
             val (gn, ga, gc) = FlareSources.ghosts(lens.id, Math.round(p.ghosts), p.halo, p.coat, p.fNumber)
-            return mapOf("uRes" to res, "uAspect" to aspect, "uSrcN" to sn, "uSrc" to UArr(4, sa), "uSrcCol" to UArr(3, sc),
-                "uGhostN" to gn, "uGhost" to UArr(4, ga), "uGhostCol" to UArr(3, gc),
-                // coating: a single-layer coat reflects several times more than a multicoat (Zeiss), and purple
-                "uGhosts" to p.flare * (1f + 3f * p.coat), "uHaloAmt" to (1f + 3f * p.coat), "uBlades" to p.blades, "uRot" to Math.toRadians(p.rot.toDouble()).toFloat(),
-                "uRound" to L.round, "uOpen" to L.fade)
+            return mapOf("uGhostN" to gn, "uGhost" to UArr(4, ga), "uGhostCol" to UArr(3, gc),
+                "uGhostAmt" to p.flare * (1f + 3f * p.coat), "uHaloAmt" to (1f + 3f * p.coat),
+                "uGhostShape" to floatArrayOf(p.blades, Math.toRadians(p.rot.toDouble()).toFloat(), L.round, L.fade))
         }
 
         /** Sunstar, streak and near-source glare per light (final.frag lightsFx). */

@@ -48,7 +48,7 @@ function pass(prog, out, texs, u) {
 }
 async function init() {
   const vs = await loadText('shaders/fullscreen.vert');
-  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy', 'compose', 'ambient', 'flare'])
+  for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy', 'compose', 'ambient'])
     SH[n] = compile(vs, await loadText('shaders/' + n + '.frag'));
   window.LENSES = (await (await fetch('lenses.json')).json()).lenses;
   window.META = await (await fetch('data/meta.json')).json();
@@ -125,14 +125,11 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   const b3 = target(bw, bh, gl.RGBA16F, gl.LINEAR);
   pass(SH.blur, b2, {uSrc: b1}, {uRes: [bw, bh], uDir: [1, 0]});
   pass(SH.blur, b3, {uSrc: b2}, {uRes: [bw, bh], uDir: [0, 1]});
-  const fl = target(bw, bh, gl.RGBA16F, gl.LINEAR);
-  pass(SH.flare, fl, {uBright: b1, uSoft: b3, uHBlur: b2}, {uRes: [bw, bh], uGhosts: p.flare || 0, uGhostCount: p.ghosts || 0, uHalo: (p.halo || 0) * (p.flare || 0),
-       uCoat: p.coat || 0, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen, uStarRot: p.rot * Math.PI / 180, uStreak: p.streak || 0, uAspect: W / H});
   const fin = target(W, H, gl.RGBA8, gl.NEAREST);
   let lutT = null, baseT = null; const dir = p.abs ? 'filmsim/abs/' : 'filmsim/';   // p.abs: linear RAW develop (absolute LUTs, Provia base)
   if (p.sim) { const li = await loadImg(dir + p.sim + '.png'); lutT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
   if (p.abs) { const li = await loadImg('filmsim/abs/provia.png'); baseT = tex(li.width, li.height, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, li, gl.LINEAR); }
-  const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFlare: fl, uFrameSrc: prep}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
+  const ft = {uBokeh: bok, uSrc: prep, uBloom: b3, uFrameSrc: prep}; if (lutT) ft.uLut = lutT; if (baseT) ft.uLutBase = baseT;
   // p.noise: grain profile + tile from NoiseProfileTest.realPhoto (grain.json / grain.png), as GlRenderer.setNoise
   let nu = {uNoiseAmt: 0};
   if (p.noise) {

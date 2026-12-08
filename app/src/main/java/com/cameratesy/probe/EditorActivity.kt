@@ -93,6 +93,10 @@ class EditorActivity : Activity() {
     private lateinit var title: TextView
     private lateinit var subtitle: TextView
     private lateinit var image: ImageView
+    /** Zoomed in, the editor's 1440 px preview would be enlarged: the visible area is rendered again from the
+     *  full-resolution photo at screen density and laid over it (placed by [detailRect], in preview-bitmap pixels). */
+    private lateinit var detail: ImageView
+    private var detailRect: RectF? = null
     private lateinit var overlay: Overlay
     private lateinit var backdrop: ImageView
     private lateinit var spinner: ProgressBar
@@ -218,6 +222,7 @@ class EditorActivity : Activity() {
     private var renderRunning = false
 
     private fun requestRender() {
+        if (::detail.isInitialized && detail.visibility == View.VISIBLE) ui.post { hideDetail() }
         synchronized(renderLock) {
             generation++
             if (renderRunning) return
@@ -253,7 +258,7 @@ class EditorActivity : Activity() {
         r.srcWidth = fc.width; r.setImage(pv); r.setDepth(dc, pv)
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
-        ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); applyMatrix(); setBackdrop(shown) }
+        ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); hideDetail(); applyMatrix(); setBackdrop(shown) }
     }
 
     @Volatile private var meterRead = Float.NaN            // the scene EV the chosen metering reads (for the label)
@@ -295,7 +300,7 @@ class EditorActivity : Activity() {
                 val f = r.render(l, params.copy(), phoneEq, taps)
                 lastRenderMs = f.ms
                 if (taps == fullTaps && params.view == 0) fullMs = f.ms
-                ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate() }
+                ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate(); if (taps == fullTaps) scheduleDetail() }
                 renderInfo(f.bitmap, taps)
             } catch (t: Throwable) { setPill("Render error: ${t.message}") }
             synchronized(renderLock) {
@@ -318,7 +323,7 @@ class EditorActivity : Activity() {
                     val f = r.render(l, params.copy(), phoneEq, fullTaps)
                     if (params.view == 0) fullMs = f.ms
                     renderInfo(f.bitmap, fullTaps)
-                    synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap) } }
+                    synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); scheduleDetail() } }
                 }
             } finally {
                 synchronized(renderLock) { renderRunning = false }
@@ -414,6 +419,8 @@ class EditorActivity : Activity() {
         image = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX }
         image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMatrix() }
         box.addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        detail = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX; visibility = View.GONE }
+        box.addView(detail, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         overlay = Overlay(this)
         box.addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         spinner = ProgressBar(this).apply { isIndeterminate = true }
@@ -794,6 +801,56 @@ class EditorActivity : Activity() {
 
     private fun applyMatrix() {
         val m = fitMatrix(); m.postConcat(zoomM); image.imageMatrix = m; image.invalidate(); overlay.invalidate()
+        val dr = detailRect; val db = detail.drawable
+        if (dr != null && db != null) {
+            val dm = Matrix(); dm.setScale(dr.width() / db.intrinsicWidth, dr.height() / db.intrinsicHeight); dm.postTranslate(dr.left, dr.top)
+            dm.postConcat(m); detail.imageMatrix = dm; detail.invalidate()
+        }
+    }
+
+    private fun hideDetail() { detailRect = null; detail.visibility = View.GONE; detail.setImageDrawable(null) }
+
+    private val detailJob = Runnable { renderDetail() }
+    /** Re-render the zoomed area at full resolution once the view and the settings have settled. */
+    private fun scheduleDetail(delayMs: Long = 250) { ui.removeCallbacks(detailJob); ui.postDelayed(detailJob, delayMs) }
+
+    private fun renderDetail() {
+        val frame = lastFrame ?: return
+        if (zoomScale < 1.15f || comparing || params.view != 0) { hideDetail(); return }
+        // visible area in preview-bitmap pixels
+        val inv = Matrix(); if (!image.imageMatrix.invert(inv)) return
+        val vis = RectF(0f, 0f, image.width.toFloat(), image.height.toFloat()).also { inv.mapRect(it) }
+        if (!vis.intersect(0f, 0f, frame.width.toFloat(), frame.height.toFloat())) return
+        val screenPx = RectF(vis).also { image.imageMatrix.mapRect(it) }.width()       // screen pixels across the visible area
+        val uv = RectF(vis.left / frame.width, vis.top / frame.height, vis.right / frame.width, vis.bottom / frame.height)
+        val pvW = frame.width; val pvH = frame.height
+        val gen = synchronized(renderLock) { generation }
+        val zoomAt = Matrix(image.imageMatrix)
+        work.execute {
+            val r = renderer; val l = lens; val fo = full
+            if (r == null || l == null || fo == null) return@execute
+            try {
+                // the area plus a margin for blur reaching in from outside, at the photo's density but no finer than the screen
+                val L = max(fo.width, fo.height).toFloat()
+                val mx = 0.04f * L / fo.width; val my = 0.04f * L / fo.height
+                val x0 = (max(0f, uv.left - mx) * fo.width).toInt(); val y0 = (max(0f, uv.top - my) * fo.height).toInt()
+                val x1 = (min(1f, uv.right + mx) * fo.width).toInt(); val y1 = (min(1f, uv.bottom + my) * fo.height).toInt()
+                var crop = Bitmap.createBitmap(fo, x0, y0, max(8, x1 - x0), max(8, y1 - y0))
+                val want = screenPx * (x1 - x0) / max(1f, uv.width() * fo.width)       // screen pixels across the crop
+                val k = min(1f, min(want, 2560f) / crop.width)
+                if (k < 0.98f) crop = Bitmap.createScaledBitmap(crop, max(8, (crop.width * k).toInt()), max(8, (crop.height * k).toInt()), true)
+                val fr = floatArrayOf(x0.toFloat() / fo.width, y0.toFloat() / fo.height, (x1 - x0).toFloat() / fo.width, (y1 - y0).toFloat() / fo.height)
+                val out = r.renderCrop(l, params.copy(), phoneEq, crop, fr, fullTaps).bitmap
+                val rect = RectF(fr[0] * pvW, fr[1] * pvH, (fr[0] + fr[2]) * pvW, (fr[1] + fr[3]) * pvH)
+                ui.post {
+                    val same = synchronized(renderLock) { generation == gen }
+                    if (!same || comparing || zoomScale < 1.15f) return@post
+                    detailRect = rect; detail.setImageBitmap(out); detail.visibility = View.VISIBLE; applyMatrix()
+                    // still zoomed but moved meanwhile: render the new view
+                    if (image.imageMatrix != zoomAt) scheduleDetail()
+                }
+            } catch (t: Throwable) { AppLog.log(this, "Zoom detail render failed: ${t.message}") }
+        }
     }
 
     private fun imageRect(): RectF? {
@@ -826,11 +883,11 @@ class EditorActivity : Activity() {
                 zoomM.postScale(f, f, d.focusX, d.focusY)
                 zoomM.postTranslate(d.focusX - lastFx, d.focusY - lastFy); lastFx = d.focusX; lastFy = d.focusY
                 if (zoomScale <= 1.001f) zoomM.reset() else clampZoom()
-                applyMatrix(); return true
+                applyMatrix(); if (zoomScale < 1.15f) hideDetail() else scheduleDetail(350); return true
             }
         })
         private val taps = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDoubleTap(e: MotionEvent): Boolean { zoomScale = 1f; zoomM.reset(); applyMatrix(); return true }
+            override fun onDoubleTap(e: MotionEvent): Boolean { zoomScale = 1f; zoomM.reset(); hideDetail(); applyMatrix(); return true }
         })
 
         private val legendText = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 9.5f * dp; textAlign = Paint.Align.CENTER; setShadowLayer(3f, 0f, 0f, Color.BLACK) }
@@ -901,7 +958,7 @@ class EditorActivity : Activity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(holdCheck)
-                    if (comparing) { comparing = false; lastFrame?.let { image.setImageBitmap(it) }; invalidate() }
+                    if (comparing) { comparing = false; lastFrame?.let { image.setImageBitmap(it) }; if (detailRect != null) detail.visibility = View.VISIBLE; invalidate() }
                     else if (!multi && System.currentTimeMillis() - downAt < 350) setFocus(e.x, e.y)
                     multi = false
                 }
@@ -911,7 +968,7 @@ class EditorActivity : Activity() {
 
         private val holdCheck = Runnable {
             if (multi) return@Runnable
-            comparing = true; previewShown?.let { image.setImageBitmap(it) }; invalidate()
+            comparing = true; previewShown?.let { image.setImageBitmap(it) }; detail.visibility = View.GONE; invalidate()
         }
 
         private var lastMoveFocus = 0L

@@ -5,12 +5,19 @@
 // top of a mip chain is not the mean for sizes that are not powers of two (each halving drops a row or column).
 precision highp float;
 uniform sampler2D uSrc;
+uniform float uVignette, uVigNat, uAspect;   // the light the lens passes is the vignetted frame (final.frag vigAt)
 out vec4 o;
+float vigAt(vec2 p) {
+    vec2 f = (p - 0.5) * vec2(uAspect, 1.0) / (0.5 * length(vec2(uAspect, 1.0)));
+    float r2 = dot(f, f);
+    return exp2(-uVignette * r2 * sqrt(r2)) / ((1.0 + uVigNat * r2) * (1.0 + uVigNat * r2));
+}
 float luma(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 void main() {
     float m = 0.0, b = 0.0, nb = 0.0;
     for (int j = 0; j < 24; j++) for (int i = 0; i < 32; i++) {
-        float y = luma(textureLod(uSrc, (vec2(float(i), float(j)) + 0.5) / vec2(32.0, 24.0), 0.0).rgb);
+        vec2 q = (vec2(float(i), float(j)) + 0.5) / vec2(32.0, 24.0);
+        float y = luma(textureLod(uSrc, q, 0.0).rgb) * vigAt(q);
         m += y;
         if (i < 2 || i > 29 || j < 2 || j > 21) { b += y; nb += 1.0; }
     }
