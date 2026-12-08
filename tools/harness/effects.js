@@ -2,7 +2,8 @@
 const { chromium } = require('playwright');
 const http = require('http'), fs = require('fs'), path = require('path');
 const root = path.resolve(__dirname, '../..'); const out = process.argv[2]; const W = +(process.argv[3] || 720);
-const srv = http.createServer((q, r) => { const f = path.join(root, decodeURIComponent(q.url.split('?')[0]));
+const srv = http.createServer((q, r) => { const u = decodeURIComponent(q.url.split('?')[0]);
+  const f = u.startsWith('/@abs/') ? u.slice(5) : path.join(root, u);     // /@abs/<absolute path>: files outside the repo
   fs.readFile(f, (e, d) => { if (e) { r.writeHead(404); r.end(); } else { r.writeHead(200); r.end(d); } }); }).listen(+(process.env.PORT || 8767));
 // [name, scene, lens, param, values, extra base params]
 const T = [
@@ -97,11 +98,12 @@ const T = [
   const pg = await b.newPage(); pg.on('pageerror', e => console.log('ERR', e.message));
   await pg.goto(`http://localhost:${+(process.env.PORT || 8767)}/tools/harness/effects.html`);
   console.log('shaders', await pg.evaluate(() => init()));
-  if (process.env.PHOTO_DIR) console.log(await pg.evaluate(d => loadPhoto(d), '/' + path.relative(root, process.env.PHOTO_DIR)));
+  if (process.env.PHOTO_DIR) console.log(await pg.evaluate(d => loadPhoto(d), '/@abs' + path.resolve(process.env.PHOTO_DIR)));
   // SPEC=file.json: render [{name, scene, lens, over: {param: value}}] instead of the test table (preset tuning)
   if (process.env.SPEC) {
     for (const j of JSON.parse(fs.readFileSync(process.env.SPEC, 'utf8'))) {
-      const r = await pg.evaluate(a => render(a.sc, a.W, a.lens, a.over, a.taps), {sc: j.scene, W, lens: j.lens, over: j.over || {}, taps: +(process.env.TAPS || 160)});
+      // the preset's own values under the overrides, as the app applies it ("preset": false for neutral)
+      const r = await pg.evaluate(a => render(a.sc, a.W, a.lens, a.over, a.taps), {sc: j.scene, W, lens: j.lens, over: Object.assign({preset: true}, j.over || {}), taps: +(process.env.TAPS || 160)});
       fs.writeFileSync(path.join(out, `${j.name}.png`), Buffer.from(r.url.split(',')[1], 'base64'));
       console.log('rendered', j.name, r.err ? 'gl error ' + r.err : '');
     }
