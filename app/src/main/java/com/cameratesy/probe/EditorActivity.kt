@@ -430,8 +430,10 @@ class EditorActivity : Activity() {
         // tabs
         val tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding((8 * dp).toInt(), (8 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt()) }
-        for (t in listOf("PRESET", "BLUR", "DEPTH", "SHAPE", "FILM", "COLOR", "FLARE", "OPTICS", "CHROMA", "SWIRL", "LIGHT")) {
-            tabRow.addView(text(t, 12f, Color.argb(170, 255, 255, 255), true).apply {
+        // in the order an edit goes: the lens, its exposure, then the lens' look (focus, bokeh, optics, flare), the colour,
+        // and last the depth map's fixes; PRESET shows as LENS
+        for (t in listOf("PRESET", "LIGHT", "FOCUS", "BOKEH", "OPTICS", "FLARE", "COLOR", "DEPTH")) {
+            tabRow.addView(text(if (t == "PRESET") "LENS" else t, 12f, Color.argb(170, 255, 255, 255), true).apply {
                 tag = t; setPadding((11 * dp).toInt(), (5 * dp).toInt(), (11 * dp).toInt(), (5 * dp).toInt())
                 setOnClickListener { selectTab(t) }
             })
@@ -518,50 +520,49 @@ class EditorActivity : Activity() {
                 else String.format(Locale.US, "photo grain + film %.0f%%", (it - 1f) * 100) })
 
     private fun controls(tab: String): List<Ctl> = when (tab) {
-        "BLUR" -> listOf(
+        // exposure first, as a develop starts (METERING: chosen after the shot from the capture's light map)
+        "LIGHT" -> listOf(
+            Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
+                note = { meterNote(it) }),
+            Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
+            Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
+        )
+        // how much is sharp and how strongly the rest blurs
+        "FOCUS" -> listOf(
             Ctl("APERTURE", get = { it.fNumber }, set = { p, v -> p.fNumber = v }, steps = { LensMath.apertures(it.maxF) }, fmt = { "f/" + fmtF(it) }),
             Ctl("STRENGTH", 0f, 2f, 1f, listOf("0", "0.5", "1×", "1.5", "2×"), { it.strength }, { p, v -> p.strength = v }, fmt = { String.format(Locale.US, "%.2f×", it) }),
+            Ctl("FOCUS RANGE", 0f, 1f, 0f, listOf("plane", "", "", "", "wide"), { it.range }, { p, v -> p.range = v },
+                fmt = { if (it < 0.01f) "focal plane only" else String.format(Locale.US, "±%.0f%% sharp zone", it * 100) }),
             Ctl("MAPPING", options = listOf("EQUIV MAG", "REAL DIST", "LENS FOV"), getOpt = { it.mapping }, setOpt = { p, i -> p.mapping = i },
                 note = { listOf("phone framing · real lens blur at matching distance", "phone framing · lens format at your distance", "cropped to the lens' real field of view")[it] }),
         )
-        "CHROMA" -> listOf(
-            Ctl("DISPERSION", get = { it.disp }, set = { p, v -> p.disp = v }),
-            Ctl("LATERAL", -1f, 1f, 0f, pm5, { it.lateral }, { p, v -> p.lateral = v }),
-        )
-        "SWIRL" -> listOf(
-            Ctl("SWIRL", get = { it.swirl }, set = { p, v -> p.swirl = v }),
-            Ctl("CAT'S EYE", get = { it.cat }, set = { p, v -> p.cat = v }),
-        )
-        "SHAPE" -> listOf(
+        // what the out-of-focus discs look like
+        "BOKEH" -> listOf(
             Ctl("BLADES", 0f, 16f, 0f, listOf("○", "4", "8", "12", "16"), { it.blades }, { p, v -> p.blades = if (v < 2.5f) 0f else Math.round(v).toFloat() },
                 fmt = { if (it < 2.5f) "round" else "${Math.round(it)} blades" }),
             Ctl("ROUNDNESS", get = { it.round }, set = { p, v -> p.round = v }),
             Ctl("ROTATION", 0f, 60f, 0f, listOf("0°", "15°", "30°", "45°", "60°"), { it.rot }, { p, v -> p.rot = v }, fmt = { "${Math.round(it)}°" }),
+            Ctl("CAT'S EYE", get = { it.cat }, set = { p, v -> p.cat = v }),
+            Ctl("SWIRL", get = { it.swirl }, set = { p, v -> p.swirl = v }),
             Ctl("RIM", -1f, 1f, 0f, pm5, { it.rim }, { p, v -> p.rim = v }),
             Ctl("ONION", get = { it.onion }, set = { p, v -> p.onion = v }, fmt = { if (it < 0.01f) "none" else String.format(Locale.US, "%.2f · aspherical rings", it) }),
             Ctl("APODIZE", get = { it.apod }, set = { p, v -> p.apod = v }, fmt = { if (it < 0.01f) "hard edge" else String.format(Locale.US, "%.2f · feathered", it) }),
+            Ctl("DISPERSION", get = { it.disp }, set = { p, v -> p.disp = v }),
             Ctl("SQUEEZE", 1f, 2f, 1f, listOf("1×", "1.25", "1.5", "1.75", "2×"), { it.squeeze }, { p, v -> p.squeeze = v },
                 fmt = { if (it < 1.01f) "spherical" else String.format(Locale.US, "%.2f× anamorphic", it) }),
         )
-        // Fujifilm film simulations (LUTs from abpy/FujifilmCameraProfiles) + Color Chrome effects
-        "FILM" -> listOf(
-            Ctl("SIMULATION", get = { it.sim.toFloat() }, set = { p, v -> p.sim = Math.round(v); if (p.sim > 0 && p.simAmt < 0.05f) p.simAmt = 1f },
-                steps = { FilmSim.ids.indices.map { it.toFloat() } }, labels = FilmSim.short, fmt = { FilmSim.names[Math.round(it)] }),
-            Ctl("INTENSITY", get = { it.simAmt }, set = { p, v -> p.simAmt = v }, labels = listOf("0", "25", "50", "75", "100"),
-                fmt = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }),
-            Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
-            Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
-            grainCtl,
+        // the rest of the lens' character: glow, falloff, geometry, corners, colour fringes, glass tint
+        "OPTICS" -> listOf(
+            Ctl("BLOOM", get = { it.bloom }, set = { p, v -> p.bloom = v }),
+            Ctl("VIGNETTE", get = { it.vignette }, set = { p, v -> p.vignette = v }),
+            Ctl("DISTORTION", -3f, 3f, 0f, listOf("-3%", "pin", "0", "barrel", "+3%"), { it.distort }, { p, v -> p.distort = v },
+                fmt = { if (abs(it) < 0.05f) "none" else String.format(Locale.US, "%.1f%% %s", abs(it), if (it > 0) "barrel" else "pincushion") }),
+            Ctl("FIELD", get = { it.field }, set = { p, v -> p.field = v }, fmt = { String.format(Locale.US, "%.2f · corner softness", it) }),
+            Ctl("ASTIGMATISM", get = { it.astig }, set = { p, v -> p.astig = v }),
+            Ctl("LATERAL", -1f, 1f, 0f, pm5, { it.lateral }, { p, v -> p.lateral = v }),
+            Ctl("WARMTH", -1f, 1f, 0f, listOf("cool", "", "0", "", "warm"), { it.warm }, { p, v -> p.warm = v }),
         )
-        // RAW: the phone JPEG's colour, fitted per shot (RawDevelop.matchColour); 0 = the camera matrix alone
-        "COLOR" -> listOf(
-            Ctl("COLOR MATCH", 0f, 1f, 1f, listOf("pre", "", "50", "", "post"), { it.colorMatch.coerceIn(0f, 1f) }, { p, v -> p.colorMatch = v },
-                fmt = { if (!matchAvail) "RAW shots only" else if (it > 0.995f) "matched"
-                        else String.format(Locale.US, "%.0f%% back to pre-match · strongly changed colours only", (1f - it) * 100) }),
-            // the phone JPEG's look (colour and blown highlights, as on the camera screen), large scale only (PhoneLook)
-            Ctl("PHONE LOOK", get = { it.phoneLook }, set = { p, v -> p.phoneLook = v }, labels = listOf("RAW", "25", "50", "75", "phone"),
-                fmt = { if (!phoneAvail) "RAW shots only" else if (it < 0.005f) "off · RAW develop" else String.format(Locale.US, "%.0f%% of the phone's look", it * 100) }),
-        )
+        // stray light from bright sources, and what cuts it
         "FLARE" -> listOf(
             Ctl("GHOSTS", get = { it.flare }, set = { p, v -> p.flare = v }),
             Ctl("COUNT", 0f, 8f, 0f, listOf("0", "2", "4", "6", "8"), { it.ghosts }, { p, v -> p.ghosts = Math.round(v).toFloat() }, fmt = { "${Math.round(it)} reflections" }),
@@ -574,28 +575,25 @@ class EditorActivity : Activity() {
             Ctl("HOOD", options = listOf("OFF", "ON"), getOpt = { it.hood }, setOpt = { p, i -> p.hood = i }),
             Ctl("FILTER", options = listOf("NONE", "MC UV", "SC UV", "CHEAP UV"), getOpt = { it.filter }, setOpt = { p, i -> p.filter = i }),
         )
-        "OPTICS" -> listOf(
-            Ctl("DISTORTION", -3f, 3f, 0f, listOf("-3%", "pin", "0", "barrel", "+3%"), { it.distort }, { p, v -> p.distort = v },
-                fmt = { if (abs(it) < 0.05f) "none" else String.format(Locale.US, "%.1f%% %s", abs(it), if (it > 0) "barrel" else "pincushion") }),
-            Ctl("FIELD", get = { it.field }, set = { p, v -> p.field = v }, fmt = { String.format(Locale.US, "%.2f · corner softness", it) }),
-            Ctl("ASTIGMATISM", get = { it.astig }, set = { p, v -> p.astig = v }),
-            Ctl("WARMTH", -1f, 1f, 0f, listOf("cool", "", "0", "", "warm"), { it.warm }, { p, v -> p.warm = v }),
+        // the look: Fujifilm film simulations (abpy LUTs) + Color Chrome, the RAW's match to the phone JPEG, then grain
+        "COLOR" -> listOf(
+            Ctl("SIMULATION", get = { it.sim.toFloat() }, set = { p, v -> p.sim = Math.round(v); if (p.sim > 0 && p.simAmt < 0.05f) p.simAmt = 1f },
+                steps = { FilmSim.ids.indices.map { it.toFloat() } }, labels = FilmSim.short, fmt = { FilmSim.names[Math.round(it)] }),
+            Ctl("INTENSITY", get = { it.simAmt }, set = { p, v -> p.simAmt = v }, labels = listOf("0", "25", "50", "75", "100"),
+                fmt = { if (params.sim == 0) "no film sim" else String.format(Locale.US, "%.0f%%", it * 100) }),
+            Ctl("COLOR CHROME", get = { it.chrome }, set = { p, v -> p.chrome = v }, labels = listOf("off", "", "weak", "", "strong")),
+            Ctl("CHROME BLUE", get = { it.chromeBlue }, set = { p, v -> p.chromeBlue = v }, labels = listOf("off", "", "weak", "", "strong")),
+            Ctl("COLOR MATCH", 0f, 1f, 1f, listOf("pre", "", "50", "", "post"), { it.colorMatch.coerceIn(0f, 1f) }, { p, v -> p.colorMatch = v },
+                fmt = { if (!matchAvail) "RAW shots only" else if (it > 0.995f) "matched"
+                        else String.format(Locale.US, "%.0f%% back to pre-match · strongly changed colours only", (1f - it) * 100) }),
+            Ctl("PHONE LOOK", get = { it.phoneLook }, set = { p, v -> p.phoneLook = v }, labels = listOf("RAW", "25", "50", "75", "phone"),
+                fmt = { if (!phoneAvail) "RAW shots only" else if (it < 0.005f) "off · RAW develop" else String.format(Locale.US, "%.0f%% of the phone's look", it * 100) }),
+            grainCtl,
         )
-        "LIGHT" -> listOf(
-            // METER-mode shots: metering chosen after the shot, from the capture's light map (Shared.meterShot)
-            Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
-                note = { meterNote(it) }),
-            Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
-            Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
-            Ctl("BLOOM", get = { it.bloom }, set = { p, v -> p.bloom = v }),
-            Ctl("VIGNETTE", get = { it.vignette }, set = { p, v -> p.vignette = v }),
-        )
-        // Depth controls: each corresponds to a documented knob (Adobe Lens Blur, Depth Pro 2 README, joint bilateral upsampling).
+        // fixing the depth map: each a documented knob (Adobe Lens Blur, Depth Pro 2 README, joint bilateral upsampling)
         "DEPTH" -> listOf(
             Ctl("VIEW", options = listOf("PHOTO", "DEPTH", "OVERLAY"), getOpt = { it.view }, setOpt = { p, i -> p.view = i },
                 note = { listOf("rendered photo", "red near → blue far · white = in focus", "depth over photo")[it] }),
-            Ctl("FOCUS RANGE", 0f, 1f, 0f, listOf("plane", "", "", "", "wide"), { it.range }, { p, v -> p.range = v },
-                fmt = { if (it < 0.01f) "focal plane only" else String.format(Locale.US, "±%.0f%% sharp zone", it * 100) }),
             Ctl("FOCAL CAL", 0.7f, 1.3f, 1f, listOf("-30%", "-15%", "0", "+15%", "+30%"), { it.depthScale }, { p, v -> p.depthScale = v },
                 fmt = { String.format(Locale.US, "%+.0f%% distance · focus %.2f m", (it - 1) * 100, params.focusD) }),
             Ctl("FAR CLIP", 2f, 100f, 100f, listOf("2m", "", "50m", "", "∞"), { min(it.farClip, 100f) }, { p, v -> p.farClip = if (v >= 99f) 1000f else v },

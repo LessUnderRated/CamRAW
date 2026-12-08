@@ -291,7 +291,13 @@ vec3 ghostsFx(vec2 fu, vec2 FR) {
             float e = r / (R * ghostPolyR(u));
             float shape; float k;
             if (G.w > 0.5) {
-                shape = exp(-(e - 1.0) * (e - 1.0) / (wr * wr));
+                // HALO (ring flare): a strongly defocused ghost spreads its light over a ring a large share of the frame
+                // across, so only a dominant, very bright light shows one (the sun; rarely a street light). Only the
+                // largest light (sources come sorted by area), from ~1.4% of the long side in radius, full by ~3.5%.
+                if (s > 0) continue;
+                float dominant = smoothstep(2.0, 12.0, uLight[s].w);
+                if (dominant <= 0.0) continue;
+                shape = dominant * exp(-(e - 1.0) * (e - 1.0) / (wr * wr));
                 k = uHaloAmt * 2e-4 / R;
             } else {
                 float inside = 1.0 - smoothstep(1.0 - soft, 1.0 + soft, e);

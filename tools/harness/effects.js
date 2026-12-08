@@ -24,6 +24,8 @@ const T = [
   ['count', 'sun', 'planar50', 'ghosts', [0, 4, 8], {flare: 1}],
   ['halo', 'sun', 'planar50', 'halo', [0, 0.5, 1]],
   ['halo+ghosts', 'sun', 'planar50', 'halo', [0, 0.5, 1], {flare: 0.6, ghosts: 3}],
+  ['halo-lights', 'lights', 'xf23', 'halo', [0, 0.45, 1], {flare: 0.7, ghosts: 6, fNumber: 1.4}],
+  ['halo-night', 'night', 'helios44', 'halo', [0, 0.7, 1], {fNumber: 2}],
   ['coating', 'sun', 'planar50', 'coat', [0, 0.5, 1], {flare: 1, ghosts: 5, halo: 1}],
   ['sunstar', 'sun', 'planar50', 'stars', [0, 0.5, 1], {blades: 6, round: 0, fNumber: 11}],
   ['streak', 'sun', 'planar50', 'streak', [0, 0.5, 1]],

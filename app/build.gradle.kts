@@ -11,8 +11,8 @@ android {
         applicationId = "com.cameratesy.probe"
         minSdk = 31
         targetSdk = 36
-        versionCode = 78
-        versionName = "0.78"
+        versionCode = 79
+        versionName = "0.79"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
