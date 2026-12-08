@@ -205,6 +205,7 @@ class CameraActivity : Activity() {
             startActivity(Intent(this, CrashActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
             finish(); return
         }
+        started = true
         if (intent?.hasExtra(EXTRA_SAFE) == true) Shared.safeMode = intent.getBooleanExtra(EXTRA_SAFE, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         mgr = getSystemService(CameraManager::class.java)
@@ -722,6 +723,7 @@ class CameraActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!started) return
         gyro.start()
         // back from the editor: follow a lens picked there
         getSharedPreferences("camraw", MODE_PRIVATE).getString("lens", null)?.let { id ->
@@ -732,7 +734,7 @@ class CameraActivity : Activity() {
         else if (camSurface != null && device == null) openCamera()
     }
 
-    override fun onPause() { gyro.stop(); ui.removeCallbacks(steadyTick); steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f); closeCamera(); super.onPause() }
+    override fun onPause() { if (!started) { super.onPause(); return }; gyro.stop(); ui.removeCallbacks(steadyTick); steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f); closeCamera(); super.onPause() }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
         if (g.firstOrNull() == PackageManager.PERMISSION_GRANTED) { if (camSurface != null) openCamera() }
@@ -2179,7 +2181,12 @@ class CameraActivity : Activity() {
 
     private fun toast(s: String) = ui.post { Toast.makeText(this, s, Toast.LENGTH_SHORT).show() }
 
-    override fun onDestroy() { ui.removeCallbacks(loadingPoll); stopLive(); camThread.quitSafely(); super.onDestroy() }
+    override fun onDestroy() {
+        // handed straight over to the crash screen in onCreate: nothing was set up, so there is nothing to tear down
+        if (!started) { super.onDestroy(); return }
+        ui.removeCallbacks(loadingPoll); stopLive(); camThread.quitSafely(); super.onDestroy()
+    }
+    private var started = false
 
     /** Focus square that appears where you tap and fades out. */
     private class Reticle(ctx: Context) : View(ctx) {

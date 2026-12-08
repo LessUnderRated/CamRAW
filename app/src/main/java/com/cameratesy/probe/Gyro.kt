@@ -22,7 +22,15 @@ class Gyro(ctx: Context) : SensorEventListener {
     private var head = 0; private var count = 0
     private val lock = Any()
 
-    fun start() { sensor?.let { sm.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST) } }
+    /** As fast as the gyro goes (HIGH_SAMPLING_RATE_SENSORS is declared in the manifest: without it Android caps the rate at
+     *  200 Hz, and Android 17 throws a SecurityException for "fastest", which crashed the app on every start). If the
+     *  system still refuses, 200 Hz (5 ms) needs no permission; failing that, no gyro - motion metering does without. */
+    fun start() {
+        val s = sensor ?: return
+        try { sm.registerListener(this, s, SensorManager.SENSOR_DELAY_FASTEST) }
+        catch (_: SecurityException) { try { sm.registerListener(this, s, 5_000) } catch (_: Throwable) {} }
+        catch (_: Throwable) {}
+    }
     fun stop() { sm.unregisterListener(this) }
 
     override fun onSensorChanged(e: SensorEvent) {
