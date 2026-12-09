@@ -40,6 +40,8 @@ class HdrBurst(
     private val ts = LongArray(n); private val exps = LongArray(n)
     private val have = BooleanArray(n); private val done = BooleanArray(n)
     private val gains = FloatArray(n); private val clipSkip = BooleanArray(n)
+    /** each aligned frame's overall shift at the frame centre (grey px, from [BurstAlign.rigidify]) for the frame check */
+    private val rigidShift = arrayOfNulls<FloatArray>(n)
     private var ref = -1
     private var refGrey: BurstAlign.Plane? = null
     private var refPyr: BurstAlign.RefPyramid? = null
@@ -134,14 +136,17 @@ class HdrBurst(
         val rot = if (geom != null && gyro != null) gyro.rotation(mid(ref), mid(k)) else null
         val prior: ((Float, Float) -> FloatArray)? = rot?.let { r -> { gx, gy -> Gyro.imageShift(r, 2 * gx, 2 * gy, w, h, geom!!.fPx, geom.orient).let { s -> floatArrayOf(s[0] / 2, s[1] / 2) } } }
         val f = al.align(refPyr!!, mg, prior)
+        val rig = al.rigidify(f)
+        rigidShift[k] = floatArrayOf(rig.cx, rig.cy)
         val fl = al.flowTexture(f, rg.w, rg.h)
         try { g.robustness(k, fl, f.tx, f.ty, gain) } catch (t: Throwable) { log("HDR robustness $k failed: ${t.message}"); gpuFailed(); return }
         gains[k] = gain; clipSkip[k] = gain < 0.95f
         greys[k] = null
         val cs = al.centreShift(f)
         val pr = prior?.invoke(rg.w / 2f, rg.h / 2f)
-        log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px · gyro %s · brightness x%.3f · %d ms",
-            k, (ts[k] - ts[ref]) / 1e6, cs[0] * 2, cs[1] * 2,
+        log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px (frame %+.2f/%+.2f%s) · gyro %s · brightness x%.3f · %d ms",
+            k, (ts[k] - ts[ref]) / 1e6, cs[0] * 2, cs[1] * 2, rig.cx * 2, rig.cy * 2,
+            if (rig.snapped > 0) String.format(Locale.US, ", %d of %d tiles off it snapped", rig.snapped, rig.tiles) else "",
             if (pr != null) String.format(Locale.US, "%+.1f/%+.1f px (start used on %d tiles)", pr[0] * 2, pr[1] * 2, al.priorUsed) else "n/a",
             gain, System.currentTimeMillis() - tA))
     }
@@ -169,6 +174,7 @@ class HdrBurst(
         val g = gpu ?: return null
         val tF = System.currentTimeMillis()
         val gl = FloatArray(n) { if (it == ref) 1f else if (done[it] && gains[it] > 0f) gains[it] else 0f }
+        for (k in outliers(gl)) gl[k] = 0f
         val planes = Array(3) { ShortArray(w * h) }; val data = ShortArray(w * h)
         var usedSum = 0.0
         val nOther = (0 until n).count { it != ref && gl[it] > 0f }
@@ -190,6 +196,37 @@ class HdrBurst(
         return RawDevelop.Input(w, h, data, cfa, FloatArray(4) { B0 }, B0 + RANGE, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, rgb = planes)
     }
 
+    /**
+     * FRAME CHECK: a burst frame's overall shift follows the hand's motion, smooth over the burst's ~0.1-0.2 s - a straight
+     * line in time through the reference (shift 0) and the other frames. A frame far off the line that the others make
+     * (frame 0, the auto-exposed frame shot at other settings, was aligned 236 px off on a checked blanket) is a failed
+     * alignment: left out of the merge rather than ghosting into it.
+     */
+    private fun outliers(gl: FloatArray): List<Int> {
+        val pts = (0 until n).filter { it == ref || (gl[it] > 0f && rigidShift[it] != null) }
+        if (pts.size < 4) return emptyList()
+        val out = ArrayList<Int>()
+        for (k in pts) {
+            if (k == ref) continue
+            val others = pts.filter { it != k }
+            val t = others.map { (ts[it] - ts[ref]) / 1e9 }
+            val sx = others.map { if (it == ref) 0.0 else rigidShift[it]!![0].toDouble() }; val sy = others.map { if (it == ref) 0.0 else rigidShift[it]!![1].toDouble() }
+            val tm = t.average(); val vt = t.sumOf { (it - tm) * (it - tm) }
+            fun line(v: List<Double>): Pair<Double, Double> { val m = v.average(); val b = if (vt > 1e-12) t.indices.sumOf { (t[it] - tm) * (v[it] - m) } / vt else 0.0; return m to b }
+            val (mx, bx) = line(sx); val (my, by) = line(sy)
+            val tk = (ts[k] - ts[ref]) / 1e9
+            // how well the others fit their own line: the tolerance grows with that scatter
+            val scatter = others.indices.maxOf { kotlin.math.hypot(sx[it] - (mx + bx * (t[it] - tm)), sy[it] - (my + by * (t[it] - tm))) }
+            val dev = kotlin.math.hypot(rigidShift[k]!![0] - (mx + bx * (tk - tm)), rigidShift[k]!![1] - (my + by * (tk - tm)))
+            if (dev > FRAME_TOL + 2 * scatter) {
+                out += k
+                log(String.format(Locale.US, "HDR frame %d left out: shift %+.1f/%+.1f px, %.1f px off the other frames' motion (allowed %.1f)",
+                    k, rigidShift[k]!![0] * 2, rigidShift[k]!![1] * 2, dev * 2, (FRAME_TOL + 2 * scatter) * 2))
+            }
+        }
+        return out
+    }
+
     override fun close() {
         exec.execute { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null }
         exec.shutdown(); pool.shutdown()
@@ -198,6 +235,8 @@ class HdrBurst(
     companion object {
         /** Merged output encoding: black at B0, the sensor's white at B0 + RANGE (16 bits, room below black and over white). */
         const val B0 = 4096f
+        /** FRAME CHECK base tolerance, grey px (x2 raw px) */
+        const val FRAME_TOL = 6.0
         const val RANGE = 57344f
         fun enc(v: Float): Short = (B0 + v * RANGE).roundToInt().coerceIn(0, 65535).toShort()
     }

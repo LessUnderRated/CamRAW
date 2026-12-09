@@ -276,6 +276,14 @@ class GlRenderer(private val ctx: Context) {
      */
     fun renderCrop(lens: Lens, p: LensParams, phoneEq: Float, crop: Bitmap, frame: FloatArray, taps: Int, gain: Boolean = false): Frame = onGl {
         val t0 = System.nanoTime()
+        // the crop takes bloom, glow, flare and stats from the last whole-frame render; after trim() (save, infograph
+        // closed) they are gone - render the frame first (was a NullPointerException: "Zoom detail render failed: null")
+        if (targets["bloom3"] == null || targets["prep"] == null || targets["stats"] == null) {
+            val fi = image ?: error("no image")
+            val fL = LensMath.uniforms(lens, p, phoneEq, max(fi.w, fi.h))
+            pipeline("", fi, lens, p, fL, null, floatArrayOf(fi.w.toFloat(), fi.h.toFloat()), taps, 0, true)
+            lastFinal = pipeFinal
+        }
         val img = upload(crop)
         try {
             val w = crop.width; val hh = crop.height

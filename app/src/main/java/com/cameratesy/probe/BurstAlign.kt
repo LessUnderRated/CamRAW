@@ -315,10 +315,57 @@ class BurstAlign(private val pool: ExecutorService, private val nThreads: Int) {
         return s / (g.w.toDouble() * g.h)
     }
 
+    class Rigid(val cx: Float, val cy: Float, val snapped: Int, val tiles: Int)
+
+    /**
+     * RIGID CHECK on a frame's tile flow (grey px), in place. A handheld burst frame moves almost rigidly (shift, a little
+     * roll / zoom: an affine field); block matching on a repeating pattern (a checked blanket, tiles, a fence) can lock a
+     * tile one period off - 236 px at the coarsest level's 128 px spacing - and the merge's robustness test can't see it,
+     * as the shifted pattern matches itself. So: the median shift, an affine fit to the tiles within [tol] of it, then a
+     * refit to the tiles within [tol] of that; tiles still further off are snapped to the fit. Real local motion snapped this
+     * way fails the robustness test and is taken from the reference alone (less denoising, no ghost). Returns the fit's
+     * shift at the frame centre and how many tiles were snapped.
+     */
+    fun rigidify(f: Flow, tol: Float = RIGID_TOL): Rigid {
+        val n = f.tx * f.ty
+        if (n < 6) return Rigid(f.dx.getOrElse(0) { 0f }, f.dy.getOrElse(0) { 0f }, 0, n)
+        val px = FloatArray(n) { (it % f.tx) * f.stride + f.ts / 2f }; val py = FloatArray(n) { (it / f.tx) * f.stride + f.ts / 2f }
+        val mx = f.dx.copyOf().also { it.sort() }[n / 2]; val my = f.dy.copyOf().also { it.sort() }[n / 2]
+        var model = doubleArrayOf(mx.toDouble(), 0.0, 0.0, my.toDouble(), 0.0, 0.0)
+        val cxm = px.average(); val cym = py.average()
+        fun pred(i: Int, m: DoubleArray, xy: Int) = if (xy == 0) m[0] + m[1] * (px[i] - cxm) + m[2] * (py[i] - cym) else m[3] + m[4] * (px[i] - cxm) + m[5] * (py[i] - cym)
+        fun inl(m: DoubleArray, i: Int) = kotlin.math.hypot(f.dx[i] - pred(i, m, 0), f.dy[i] - pred(i, m, 1)) <= tol
+        repeat(2) {
+            // least squares on the inliers: d = a + b (x - cx) + c (y - cy), for dx and dy
+            val A = DoubleArray(9); val bx = DoubleArray(3); val by = DoubleArray(3); var k = 0
+            for (i in 0 until n) if (inl(model, i)) {
+                val v = doubleArrayOf(1.0, px[i] - cxm, py[i] - cym)
+                for (r in 0..2) { for (c in 0..2) A[r * 3 + c] += v[r] * v[c]; bx[r] += v[r] * f.dx[i]; by[r] += v[r] * f.dy[i] }
+                k++
+            }
+            if (k >= 6) {
+                val sx = solve3(A, bx); val sy = solve3(A, by)
+                if (sx != null && sy != null) model = doubleArrayOf(sx[0], sx[1], sx[2], sy[0], sy[1], sy[2])
+            }
+        }
+        var snapped = 0
+        for (i in 0 until n) if (!inl(model, i)) { f.dx[i] = pred(i, model, 0).toFloat(); f.dy[i] = pred(i, model, 1).toFloat(); snapped++ }
+        return Rigid(model[0].toFloat(), model[3].toFloat(), snapped, n)
+    }
+
+    private fun solve3(a: DoubleArray, b: DoubleArray): DoubleArray? {
+        val d = det3(a); if (kotlin.math.abs(d) < 1e-9) return null
+        return DoubleArray(3) { c -> det3(DoubleArray(9) { i -> if (i % 3 == c) b[i / 3] else a[i] }) / d }
+    }
+    private fun det3(m: DoubleArray) = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6])
+
     /** Global shift of the centre tile (grey px), for the log. */
     fun centreShift(f: Flow): FloatArray { val i = (f.ty / 2) * f.tx + f.tx / 2; return floatArrayOf(f.dx[i], f.dy[i]) }
 
     companion object {
+        /** RIGID CHECK tolerance (grey px = 2 raw px): tiles further than this from the frame's own motion are false matches */
+        const val RIGID_TOL = 16f
+
         /** Brightness of [mov] relative to [ref] (multiply mov by this): median ratio of mid-tone greys. */
         fun gain(ref: Plane, mov: Plane): Float {
             val ra = ArrayList<Float>(); val aa = ArrayList<Float>()

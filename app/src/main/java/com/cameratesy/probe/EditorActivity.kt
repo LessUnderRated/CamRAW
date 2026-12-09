@@ -364,7 +364,7 @@ class EditorActivity : Activity() {
                     val heic = try { saveHeic(r, l, out.width, out.height, if (fmt == FMT_HEIC_HLG) Heif10.Tf.HLG else Heif10.Tf.SDR) }
                         catch (t: Throwable) { AppLog.log(this, "10-bit HEIC failed: $t"); setPill("10-bit HEIC failed (${t.message}) — saving Ultra HDR JPEG instead"); null }
                     if (heic != null) {
-                        r.trim(); r.setImage(pv)
+                        r.trim(); r.setImage(pv); ui.post { requestRender() }
                         AppLog.log(this, "Saved ${out.width}x${out.height} 10-bit HEIC $heic in ${System.currentTimeMillis() - t0} ms")
                         ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC${if (fmt == FMT_HEIC_HLG) " (HLG)" else ""} to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
                         return@execute
@@ -376,7 +376,7 @@ class EditorActivity : Activity() {
                     val gm = try { r.renderGainmap() } catch (t: Throwable) { AppLog.log(this, "Gain map failed: ${t.message}"); null }
                     if (gm != null) { GlRenderer.withGainmap(out, gm); note = " (Ultra HDR)" } else note = " (nothing over white: plain JPEG)"
                 }
-                r.trim(); r.setImage(pv)
+                r.trim(); r.setImage(pv); ui.post { requestRender() }    // the preview's buffers back (zoom detail needs them)
                 val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -954,7 +954,7 @@ class EditorActivity : Activity() {
                     // still zoomed but moved meanwhile: render the new view
                     if (image.imageMatrix != zoomAt) scheduleDetail()
                 }
-            } catch (t: Throwable) { AppLog.log(this, "Zoom detail render failed: ${t.message}") }
+            } catch (t: Throwable) { AppLog.log(this, "Zoom detail render failed: $t") }
         }
     }
 
