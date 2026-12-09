@@ -12,6 +12,9 @@ uniform vec3 uFilterTint;        // residual-reflection colour of the filter coa
 uniform float uFilterVeil;       // FILTER veiling glare, share of the mean scene luminance
 uniform float uGhostBlur;        // ghost defocus radius in frame px: 2 x CoC at infinity
 uniform float uHood;             // 1 hood on, 0 off
+uniform float uWhiteT;          // RAW: the develop's shoulder white (RawDevelop.Output.whiteT, t-space); 1 = identity up to white
+uniform float uGainOut;         // 1: write the Ultra HDR gain map (log2 of HDR / SDR over log2 uHdrMax) instead of the picture
+uniform float uHdrMax;          // largest HDR / SDR ratio in the gain map
 uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (72 x highlights, as prep.frag)
 uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
 uniform vec2 uRes;
@@ -140,6 +143,19 @@ vec3 shoulder(vec3 x) {
     if (m <= 1.0) return x;
     return mix(x / m, min(x, vec3(1.0)), smoothstep(1.0, 3.0, m));
 }
+// The RAW develop's own highlight shoulder (RawDevelop.develop pack(): extended Reinhard on the brightest channel from
+// 0.5, reaching white at the picture's white point; hue kept) - the half-float develop arrives before it, so the SDR
+// picture is the develop's as before and the HDR save has the highlights it compressed.
+vec3 rawShoulder(vec3 c) {
+    const float S = 0.5;
+    float wT = max(uWhiteT, 1.0);
+    float mx = max(max(c.r, c.g), c.b);
+    if (mx <= S) return c;
+    float t = (mx - S) / (1.0 - S);
+    float k = (t >= wT ? 1.0 : S + (1.0 - S) * t * (1.0 + t / (wT * wT)) / (1.0 + t)) / mx;
+    return c * k;
+}
+float lumaL(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 
 // Per-source effects at full resolution: sunstar (diffraction at the blade edges: a spike at right angles to each edge,
@@ -442,14 +458,22 @@ void main() {
     // WARMTH (the glass' own transmission) after the flare: ghosts and veil pass through the same glass
     // WARMTH: + a blue cut like yellowed (thoriated) glass, 1 = (1, 0.97, 0.8) ~ +40 mired; - the opposite
     col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
+    vec3 sdr = uAbs > 0.5 ? rawShoulder(col) : shoulder(col);
+    if (uGainOut > 0.5) {
+        // ULTRA HDR gain map: how much brighter than the SDR picture the scene is here (highlights the shoulder
+        // compressed, boosted lights, bloom, flare), log-encoded 0..1 over 1..uHdrMax (Gainmap ratioMin 1, gamma 1)
+        float gain = clamp(lumaL(max(col, vec3(0.0))) / max(lumaL(sdr), 1e-4), 1.0, uHdrMax);
+        o = vec4(vec3(log2(gain) / log2(uHdrMax)), 1.0);
+        return;
+    }
     vec3 s;
     if (uAbs > 0.5) {
-        s = addGrain(toSrgb(shoulder(col)), keep);          // over-white light at its hue (the LUT takes 0..1)
+        s = addGrain(toSrgb(sdr), keep);                    // the develop's shoulder (the LUT takes 0..1)
         vec3 base = lutOf(uLutBase, s);
         s = uSimAmt > 0.001 ? mix(base, lut(s), uSimAmt) : base;
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
     } else {
-        s = addGrain(toSrgb(shoulder(col)), keep);
+        s = addGrain(toSrgb(sdr), keep);
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }

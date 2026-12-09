@@ -155,7 +155,8 @@ void main() {
         // Real lights are far above what the photo stored (a frosted bulb ~130 kcd/m2, a filament ~7 Mcd/m2, against a
         // sky of 3-5 kcd/m2): pinpoints get up to ~70x, larger spots ~13x (spreading a light over its blur disc divides it
         // by the disc's area)
-        lin *= 1.0 + boost * (12.0 * isoL + 60.0 * isoS);
+        // a half-float RAW develop already carries a light's headroom above white: expand only what is still missing
+        lin *= 1.0 + boost * (12.0 * isoL + 60.0 * isoS) / max(1.0, max(lin.r, max(lin.g, lin.b)));
     }
     o = vec4(lin, coc);
 }

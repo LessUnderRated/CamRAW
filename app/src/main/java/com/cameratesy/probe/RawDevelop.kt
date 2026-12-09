@@ -47,7 +47,12 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val rgb: Array<ShortArray>? = null,
     )
 
-    class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "")
+    /** [argb]: the 8-bit develop (highlights through the shoulder). [f16] (hdr = true): the same picture as RGBA half
+     *  floats, sRGB-encoded but NOT through the shoulder - the highlights above white kept (up to the picture's white
+     *  point) for the editor and an Ultra HDR save; [whiteT] = the shoulder's white parameter, so the editor applies the
+     *  identical shoulder for the SDR picture. */
+    class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "",
+                 val f16: ShortArray? = null, val whiteT: Float = 1f)
 
     private val pool = Executors.newFixedThreadPool(threads)
     private val nThreads = threads
@@ -870,7 +875,8 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * brings [white] into range. Brighter scenes: local tone mapping ([localToneMap], dynamic range compressed by
      * [white], at most LTM_RATIO) - like the phone's own HDR rendering. [crop]: the part of the frame the picture keeps.
      */
-    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f): Output {
+    fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f,
+                hdr: Boolean = false): Output {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
@@ -879,9 +885,16 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val ratio = min(max(1f, white), LTM_RATIO)
         // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
-        fun pack(r: Float, gg: Float, b: Float, lg: Float = 1f): Int {
+        val ow0 = if (half) w / 2 else w; val oh0 = if (half) h / 2 else h
+        val f16 = if (hdr) ShortArray(ow0 * oh0 * 4) else null
+        fun pack(r: Float, gg: Float, b: Float, lg: Float = 1f, idx: Int = -1): Int {
             val gk = g * lg
             var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * gk; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * gk; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * gk
+            if (f16 != null && idx >= 0) {
+                val o = idx * 4
+                f16[o] = android.util.Half.toHalf(encX(R)); f16[o + 1] = android.util.Half.toHalf(encX(G)); f16[o + 2] = android.util.Half.toHalf(encX(B))
+                f16[o + 3] = HALF_ONE
+            }
             // The brightest channel goes through the shoulder and the other two are scaled with it, so the colour keeps
             // its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its own turns bright saturated
             // colours (lamp-lit red) pink, then white. The shoulder (extended Reinhard above SHOULDER) is the identity
@@ -921,10 +934,10 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 for (qy in a until b) for (qx in 0 until ow) {
                     s.fill(0f); n.fill(0)
                     for (p in 0 until 4) { val c = pat[p]; s[c] += m[(qy * 2 + (p shr 1)) * w + qx * 2 + (p and 1)]; n[c]++ }
-                    out[qy * ow + qx] = pack(s[0] / max(1, n[0]), s[1] / max(1, n[1]), s[2] / max(1, n[2]), lgain?.get(qy * qw + qx) ?: 1f)
+                    out[qy * ow + qx] = pack(s[0] / max(1, n[0]), s[1] / max(1, n[1]), s[2] / max(1, n[2]), lgain?.get(qy * qw + qx) ?: 1f, qy * ow + qx)
                 }
             }
-            return Output(ow, oh, out, ev, System.currentTimeMillis() - t0, info("off (superpixels)"))
+            return Output(ow, oh, out, ev, System.currentTimeMillis() - t0, info("off (superpixels)"), f16, wT)
         }
         // ratio floor: a few times the dark-level noise of green (white-balanced), so dark noise does not swing the ratios
         val ce = 4f * kotlin.math.sqrt(max(noise[1], 1e-12f)) * gains.g.let { gg -> var sg = 0f; var k = 1; while (k < gg.size) { sg += gg[k]; k += 3 }; sg / (gg.size / 3) } + 1e-4f
@@ -962,11 +975,11 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                         val d = m[(qy * 2 + by) * w + qx * 2 + bx] - gv; val wt = 1f / (1f + d * d * inv)
                         sw += wt; sr += wt * cb[qy * qw + qx]
                     }
-                    out[y * w + x] = pack(r, gv, gv + sr / sw * (max(gv, 0f) + ce), lgAt(x, y))
+                    out[y * w + x] = pack(r, gv, gv + sr / sw * (max(gv, 0f) + ce), lgAt(x, y), y * w + x)
                 }
             }
         }
-        return Output(w, h, out, ev, System.currentTimeMillis() - t0, info(if (denoise > 0f) "${t3 - t2} ms" else "off"))
+        return Output(w, h, out, ev, System.currentTimeMillis() - t0, info(if (denoise > 0f) "${t3 - t2} ms" else "off"), f16, wT)
     }
 
     companion object {
@@ -1016,6 +1029,11 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 (d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det)
         }
         fun enc(l: Float): Float { val v = l.coerceIn(0f, 1f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
+        /** sRGB transfer extended above 1 (extended sRGB, as the half-float develop is tagged) */
+        fun encX(l: Float): Float { val v = max(l, 0f); return if (v <= 0.0031308f) v * 12.92f else 1.055f * v.pow(1f / 2.4f) - 0.055f }
+        private const val HALF_ONE: Short = 0x3C00
+        /** The develop's highlight shoulder start (final.frag applies the same curve to the half-float develop). */
+        const val SHOULDER_START = SHOULDER
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
 }

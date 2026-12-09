@@ -17,6 +17,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import kotlin.math.ceil
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * Off-screen GLES 3 lens renderer. Same passes as tools/harness/harness.html (keep in sync):
@@ -88,6 +89,8 @@ class GlRenderer(private val ctx: Context) {
     private val luts by lazy { FilmSim.Cache(ctx) }
     /** The photo is a linear RAW develop (absolute film LUTs, Provia base); see RawDevelop. */
     @Volatile var linearSrc = false
+    /** RAW develop's shoulder white (RawDevelop.Output.whiteT); 1 for 8-bit sources. */
+    @Volatile var whiteT = 1f
     /** RAW develop: inverse of its colour-match matrix (row-major), null when there is none */
     @Volatile var matchInv: FloatArray? = null
     /** RAW develop: the phone JPEG's look as a low-res difference map + its guide (PhoneLook), null when there is none */
@@ -127,7 +130,13 @@ class GlRenderer(private val ctx: Context) {
 
     private fun upload(bmp: Bitmap): Tex {
         val id = newTex(bmp.width, bmp.height, GL_LINEAR)
-        GLUtils.texImage2D(GL_TEXTURE_2D, 0, bmp, 0)
+        if (bmp.config == Bitmap.Config.RGBA_F16) {
+            // the half-float RAW develop (extended sRGB, highlights above 1): uploaded as is, 16-bit float
+            val buf = ByteBuffer.allocateDirect(bmp.byteCount).order(ByteOrder.nativeOrder())
+            bmp.copyPixelsToBuffer(buf); buf.rewind()
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, bmp.width, bmp.height, 0, GL_RGBA, GL_HALF_FLOAT, buf)
+        } else GLUtils.texImage2D(GL_TEXTURE_2D, 0, bmp, 0)
         return Tex(id, bmp.width, bmp.height)
     }
 
@@ -332,13 +341,16 @@ class GlRenderer(private val ctx: Context) {
         val ga = targets["glowA"]!!; val gb = targets["glowB"]!!; val frameBok = targets["bokeh"]!!; val frameBright = targets["bloom1"]!!
 
         val fin = target(key + "final", w, hh, GL_RGBA8, GL_NEAREST)
-        pass("final", fin, listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uLut" to lutTex(p),
+        val finTex = listOf("uBokeh" to bok, "uSrc" to prep, "uBloom" to b3, "uLut" to lutTex(p),
             "uLutBase" to Tex(if (linearSrc) luts.texture(FilmSim.PROVIA, true) else 0, 1024, 32),
-            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb, "uFrameBok" to frameBok, "uFrameBright" to frameBright, "uStats" to targets["stats"]!!), mapOf(
+            "uGrainTex" to (grain ?: img), "uFrameSrc" to framePrep, "uGlowA" to ga, "uGlowB" to gb, "uFrameBok" to frameBok, "uFrameBright" to frameBright, "uStats" to targets["stats"]!!)
+        val finU = mapOf(
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L), rows)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteT, "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
+        pass("final", fin, finTex, finU, rows)
+        lastFinal = Triple(finTex, finU, rows)
         return fin
     }
 
@@ -373,6 +385,35 @@ class GlRenderer(private val ctx: Context) {
         }
     }
     private var mipFb = 0
+
+    private var lastFinal: Triple<List<Pair<String, Tex>>, Map<String, Any>, Int>? = null
+
+    /**
+     * ULTRA HDR gain map for the picture just rendered by [render] (same settings): the final pass again with uGainOut,
+     * reusing every input of that render, read back and averaged 4 x 4 (the spec's 1/4-resolution gain map) into an
+     * ALPHA_8 bitmap - log2(HDR / SDR) / log2(HDR_MAX). Null if nothing over white (no gain map worth writing).
+     */
+    fun renderGainmap(): Bitmap? = onGl {
+        val (texs, u, rows) = lastFinal ?: return@onGl null
+        val w = image?.w ?: return@onGl null; val hh = image?.h ?: return@onGl null
+        val g = target("gainmap", w, hh, GL_RGBA8, GL_NEAREST)
+        pass("final", g, texs, u + mapOf("uGainOut" to 1f), rows)
+        val full = readback(g, w, hh)
+        val gw = max(1, w / 4); val gh = max(1, hh / 4)
+        val px = IntArray(w * hh); full.getPixels(px, 0, w, 0, 0, w, hh); full.recycle()
+        val a = ByteArray(gw * gh); var any = false
+        for (y in 0 until gh) for (x in 0 until gw) {
+            var sum = 0
+            for (j in 0 until 4) for (i in 0 until 4) {
+                val xx = min(w - 1, x * 4 + i); val yy = min(hh - 1, y * 4 + j)
+                sum += (px[yy * w + xx] shr 16) and 255
+            }
+            val v = (sum + 8) / 16; if (v > 2) any = true
+            a[y * gw + x] = v.toByte()
+        }
+        if (!any) return@onGl null
+        Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8).apply { copyPixelsFromBuffer(ByteBuffer.wrap(a)) }
+    }
 
     /** BLOOM's glow: [src] (mipmapped, long side [srcLong] px) blurred into [a] (sigma 1% of the long side) and [b] (2.5%)
      *  on the fixed-size soft buffers ([tmp], [a], [b] all [sres], long side 360). */
@@ -413,6 +454,9 @@ class GlRenderer(private val ctx: Context) {
             "uGhostBlur" to minOf(2f * L.cocK, L.maxCoc), "uHood" to p.hood.toFloat(), "uLightGain" to 72f * p.highlights)   // prep.frag: up to 1 + 12 + 60 for an isolated pinpoint
         /** blur.frag tap spacing for the glow on the 360 px buffer (sigma = 4 * step texels): 1% of the long side, then
          *  a second Gaussian on top of it to 2.5% (sqrt(9^2 - 3.6^2) = 8.25 texels). */
+        /** Largest HDR / SDR ratio written into an Ultra HDR gain map (2 stops: bright lights and the highlights the
+         *  shoulder compressed, without flattening the SDR picture's look). */
+        const val HDR_MAX = 4f
         const val GLOW_STEP_A = 0.9f
         const val GLOW_STEP_B = 2.06f
         private const val GRAIN_N = 512

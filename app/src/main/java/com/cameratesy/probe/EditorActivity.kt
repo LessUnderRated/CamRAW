@@ -139,7 +139,7 @@ class EditorActivity : Activity() {
             DepthEngine.warmUp(this).get()
             val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
             depth = d; depthOrig = d
-            renderer = GlRenderer(this).also { it.linearSrc = linear; it.srcWidth = bmp.width; it.setImage(pv); it.setDepth(d, pv) }
+            renderer = GlRenderer(this).also { it.linearSrc = linear; it.whiteT = srcWhiteT; it.srcWidth = bmp.width; it.setImage(pv); it.setDepth(d, pv) }
             measureNoise(bmp)
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             val fromCamera = intent.getBooleanExtra("withSettings", false)
@@ -170,7 +170,7 @@ class EditorActivity : Activity() {
         try {
             if (p == null || renderer == null) return
             val (bmp, _) = decode(p.uri)
-            linear = p.linear; renderer?.linearSrc = p.linear; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null; renderer?.setPhone(p.phone); phoneAvail = p.phone != null
+            linear = p.linear; renderer?.linearSrc = p.linear; renderer?.whiteT = srcWhiteT; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null; renderer?.setPhone(p.phone); phoneAvail = p.phone != null
             fullOrig = bmp; full = bmp
             measureNoise(bmp)
             rebuild(bmp)
@@ -196,7 +196,17 @@ class EditorActivity : Activity() {
         }
     }
 
+    /** The develop's shoulder white (RawDevelop.Output.whiteT) of the loaded lossless file; 1 for everything else. */
+    @Volatile private var srcWhiteT = 1f
+
     private fun decode(uri: Uri): Pair<Bitmap, Float> {
+        // the camera's own lossless hand-over (half-float RAW develop or 8-bit merge): pixels as they were, no decoding
+        if (uri.scheme == "file" && uri.path?.endsWith(LosslessImage.EXT) == true) {
+            val im = LosslessImage.read(java.io.File(uri.path!!))
+            srcWhiteT = im.whiteT
+            return im.bitmap to 26f
+        }
+        srcWhiteT = 1f
         val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
         val exif = ExifInterface(bytes.inputStream())
         val eq = exif.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0).toFloat().takeIf { it > 0 } ?: 26f
@@ -341,19 +351,50 @@ class EditorActivity : Activity() {
                 r.setImage(f)
                 val t0 = System.currentTimeMillis()
                 val out = r.render(l, params.copy(), phoneEq, 384, strips = true).bitmap
+                // ULTRA HDR: the same JPEG plus a gain map (Android 14+): HDR screens show the highlights the SDR picture
+                // compressed - the RAW develop's headroom, bright lights, bloom and flare - other viewers the plain JPEG
+                var hdrNote = ""
+                if (saveHdr() && android.os.Build.VERSION.SDK_INT >= 34) {
+                    val gm = try { r.renderGainmap() } catch (t: Throwable) { AppLog.log(this, "Gain map failed: ${t.message}"); null }
+                    if (gm != null) {
+                        val H = GlRenderer.HDR_MAX
+                        out.gainmap = android.graphics.Gainmap(gm).apply {
+                            setRatioMin(1f, 1f, 1f); setRatioMax(H, H, H); setGamma(1f, 1f, 1f)
+                            setEpsilonSdr(0f, 0f, 0f); setEpsilonHdr(0f, 0f, 0f)
+                            setMinDisplayRatioForHdrTransition(1f); setDisplayRatioForFullHdr(H)
+                        }
+                        hdrNote = " (Ultra HDR)"
+                    } else hdrNote = " (nothing over white: plain JPEG)"
+                }
                 r.trim(); r.setImage(pv)
                 val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                     put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
                 })!!
-                contentResolver.openOutputStream(uri)!!.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
+                contentResolver.openOutputStream(uri)!!.use { out.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                AppLog.log(this, "Saved ${out.width}x${out.height}$hdrNote in ${System.currentTimeMillis() - t0} ms")
+                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved$hdrNote to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
             } catch (t: Throwable) {
                 ui.post { spinner.visibility = View.GONE }; setPill("Save failed: ${t.message}")
                 try { r.trim(); r.setImage(pv) } catch (_: Throwable) {}
             }
         }
+    }
+
+    /** Save format (long press on Save): Ultra HDR JPEG (default where supported) or plain JPEG. */
+    private fun saveHdr() = getSharedPreferences("camraw", MODE_PRIVATE).getBoolean("saveHdr", android.os.Build.VERSION.SDK_INT >= 34)
+    private fun saveFormatDialog() {
+        val hdrOk = android.os.Build.VERSION.SDK_INT >= 34
+        val items = arrayOf("Ultra HDR JPEG" + (if (hdrOk) "" else " (needs Android 14)"), "JPEG")
+        android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Save as")
+            .setSingleChoiceItems(items, if (saveHdr() && hdrOk) 0 else 1) { d, i ->
+                getSharedPreferences("camraw", MODE_PRIVATE).edit().putBoolean("saveHdr", i == 0 && hdrOk).apply(); d.dismiss()
+                Toast.makeText(this, if (i == 0 && hdrOk) "Ultra HDR: HDR screens show the brighter highlights; a normal JPEG everywhere else"
+                    else "Plain JPEG", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     // ------------------------------------------------------------------ UI
@@ -410,6 +451,7 @@ class EditorActivity : Activity() {
         bar.addView(titles, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
         val saveBtn = text("Save", 13f, accent, true).apply {
             gravity = Gravity.CENTER; background = roundBg(Color.argb(90, 0, 0, 0), 20f); setOnClickListener { save() }
+            setOnLongClickListener { saveFormatDialog(); true }
         }
         bar.addView(saveBtn, FrameLayout.LayoutParams((58 * dp).toInt(), (36 * dp).toInt(), Gravity.END or Gravity.CENTER_VERTICAL))
         col.addView(bar)

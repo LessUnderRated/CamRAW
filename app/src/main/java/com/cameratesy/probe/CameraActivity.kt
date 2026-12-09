@@ -1383,7 +1383,7 @@ class CameraActivity : Activity() {
                         val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
                         bmp.recycle(); bmp = rot
                     }
-                    val f = File(cacheDir, "capture.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }
+                    val f = File(cacheDir, "capture" + LosslessImage.EXT); LosslessImage.write(f, bmp)
                     val brk = if (res.shortUsed > 0) String.format(Locale.US, " + %d bracket (x%.1f)", res.shortUsed, res.ratio)
                         else if (!manual) " · no bracket: manual exposure unavailable" else String.format(Locale.US, " · no bracket (clip %.1f%%)", clip * 100)
                     pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
@@ -1670,21 +1670,28 @@ class CameraActivity : Activity() {
                         if (meterEv != null) AppLog.log(this, String.format(Locale.US, "RAW exposure from the meter: %s EV_render %.2f · EV_capture %.2f · Y_target %.4f%s -> %+.2f EV",
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
-                        dev.develop(inpC, ev, white = dev.whitePoint(st, ev), crop = crop)
+                        dev.develop(inpC, ev, white = dev.whitePoint(st, ev), crop = crop, hdr = true)
                     }
-                    var bmp = Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)
-                    if (crop > 1.01f) {
-                        val cw = (bmp.width / crop).toInt(); val ch = (bmp.height / crop).toInt()
-                        val c = Bitmap.createBitmap(bmp, (bmp.width - cw) / 2, (bmp.height - ch) / 2, cw, ch); bmp.recycle(); bmp = c
+                    // the half-float develop (highlights above white kept) when there is one, else the 8-bit
+                    fun framed(src: Bitmap): Bitmap {
+                        var b = src
+                        if (crop > 1.01f) {
+                            val cw = (b.width / crop).toInt(); val ch = (b.height / crop).toInt()
+                            val c = Bitmap.createBitmap(b, (b.width - cw) / 2, (b.height - ch) / 2, cw, ch); b.recycle(); b = c
+                        }
+                        if (sensorOrientation != 0) {
+                            val rot = Bitmap.createBitmap(b, 0, 0, b.width, b.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
+                            b.recycle(); b = rot
+                        }
+                        return b
                     }
-                    if (sensorOrientation != 0) {
-                        val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
-                        bmp.recycle(); bmp = rot
-                    }
+                    var bmp = framed(out.f16?.let { LosslessImage.f16Bitmap(out.w, out.h, it) } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
+                    // the 8-bit develop (through its shoulder) for the phone-look match: it compares pictures as displayed
+                    val sdr8 = if (out.f16 != null) framed(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
                     // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab)
                     val phone = try {
                         val t1 = System.currentTimeMillis()
-                        val dv = bmp; val fd = maxOf(1, (maxOf(dv.width, dv.height) + 383) / 384)
+                        val dv = sdr8; val fd = maxOf(1, (maxOf(dv.width, dv.height) + 383) / 384)
                         val dev = PhoneLook.boxDown({ x, y, w, h, o -> dv.getPixels(o, 0, w, x, y, w, h) }, dv.width, dv.height, fd)
                         var jbm = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 4 })
                         val rotJ = ((sensorOrientation - jrot) % 360 + 360) % 360
@@ -1697,7 +1704,9 @@ class CameraActivity : Activity() {
                         AppLog.log(this, "RAW " + (m?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
                         m
                     } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}"); null }
-                    val f = File(cacheDir, "capture_lin.jpg"); f.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 97, it) }; bmp.recycle()
+                    // lossless to the editor (was a JPEG at 97, then saved as JPEG again: two lossy passes)
+                    val f = File(cacheDir, "capture_lin" + LosslessImage.EXT); LosslessImage.write(f, bmp, out.whiteT); bmp.recycle()
+                    if (sdr8 !== bmp) sdr8.recycle()
                     val hl = (if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else "") +
                         (shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { String.format(Locale.US, " · metered %s EV %.1f", it.mode.label, it.evRender) } ?: "")
                     // every RAW-based shot keeps its light map, for metering in the editor afterwards. A fast HDR merge is read
