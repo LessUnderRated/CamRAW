@@ -11,7 +11,28 @@ doesn't bleed into the background, mip-prefiltered taps with exact-mean mips, li
 re-expansion.
 
 ## Phase 0 - correctness (from the code audit)
-To be filled with the audit's confirmed findings; fixed first.
+Done in v0.86:
+- Cat's eye collapsed into spikes at the very corner for CAT > ~1.36 (Summilux 35, Canon 50/0.95): the clip is now a
+  2-D test against the two rim circles, not a radius per direction.
+- Disc weights assumed a full circle: now normalised by the real shape area (blades, cat's eye, swirl, squeeze), so
+  foreground coverage isn't under-counted.
+- EQUIV mapping scaled the whole scene by m; now it steps back (D' = D + (m-1) S), and a subject nearer than the lens'
+  closest focus goes soft instead of staying sharp with weaker blur.
+- Highlight-boost onset was in pixels (export boosted lights the preview didn't): now a share of the frame.
+- Tone shoulder dimmed every near-white pixel (JPEG white -> 246) and the RAW path clipped per channel before the film
+  LUT: identity up to white, hue-kept just over it, whitening only far over; on both paths.
+- DNGs from a GPU HDR merge carried the sensor's black / white levels (blown): the stored data's levels are written.
+- HDR merge noise model came from frame 0's ISO: moved to the reference frame's gain.
+- Filter ghost light gain matched to the highlight boost (72x); stale comment.
+Checked and not a bug: flare positions under distortion (flare is computed at the remapped coordinate).
+Open:
+- Blurred foreground edge over a sharp subject: hard 50% step (folded into item 3, partial occlusion).
+- Background taps reading a 32 px mip footprint can pick up the subject's colour near its edge (item 2 fills behind).
+- Mid-blur pixels next to near-max blur may render nearly sharp (one gather radius per tile): to verify in the harness.
+- Live viewfinder vs saved photo: RAW looks use different LUTs (live frames are ISP-processed); the 1440 editor preview
+  is bilinear-scaled, so small lights there can miss the boost the export gives.
+- Depth for non-4:3 photos is stretched into the 4:3 model input.
+- Colour Chrome before the film LUT on JPEG, after it on RAW.
 
 ## Phase 1 - bokeh quality (largest visible impact)
 1. **Fine-edge matte (hair, fly-aways)** - M. Guided-filter alpha matte (He et al.) on the full-res photo in a band

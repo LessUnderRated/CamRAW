@@ -45,4 +45,16 @@ class DngMetaTest {
             assertEquals(3.0, DngMeta.readNumber(again, DngMeta.METERING_MODE, exif = true)!!, 0.0)
         }
     }
+
+    /** BlackLevel / WhiteLevel of the stored data replace the sensor's (a GPU HDR merge stores black 4096, white 61440). */
+    @Test fun replacesLevels() {
+        for (order in listOf(ByteOrder.LITTLE_ENDIAN, ByteOrder.BIG_ENDIAN)) {
+            val sensor = DngMeta.addTags(tiff(order, false), DngMeta.levelTags(order, FloatArray(4) { 64f }, 1023f), emptyList())
+            assertEquals(1023.0, DngMeta.readNumber(sensor, DngMeta.WHITE_LEVEL)!!, 0.0)
+            val merged = DngMeta.addTags(sensor, DngMeta.levelTags(order, FloatArray(4) { HdrBurst.B0 }, HdrBurst.B0 + HdrBurst.RANGE), emptyList())
+            assertEquals(61440.0, DngMeta.readNumber(merged, DngMeta.WHITE_LEVEL)!!, 0.0)
+            assertEquals(4096.0, DngMeta.readNumber(merged, DngMeta.BLACK_LEVEL)!!, 0.0)
+            for (i in 0 until 64) assertEquals(i.toByte(), merged[160 + i])
+        }
+    }
 }

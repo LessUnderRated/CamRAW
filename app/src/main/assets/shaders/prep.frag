@@ -12,6 +12,8 @@ uniform vec2 uRes;
 uniform vec2 uDepthRes;
 uniform float uDK;          // metric depth D = uDK / depthTexel   (meters)
 uniform float uFocusD;      // focus distance S (meters)
+uniform float uStepM;       // EQUIV mapping: the photographer steps back to m x the distance to keep the framing (1 otherwise)
+uniform float uMinFocus;    // the lens' closest focus (m): nearer than that the subject itself is out of focus
 uniform float uCocK;        // CoC radius in px = uCocK * (1 - S/D)
 uniform float uMaxCoc;
 uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
@@ -82,10 +84,17 @@ void main() {
     float inv = max(isum / wsum, 1e-6);
     float D = min(uDK / inv, uFarClip);
     // CoC = K (1 - S/D) = K S (1/S - 1/D); a focus range keeps |1/S - 1/D| <= band perfectly sharp.
-    float dInv = 1.0 / uFocusD - 1.0 / D;
-    float band = uRange / uFocusD;
+    // Distances as the simulated lens sees them. EQUIV keeps the phone's framing with a longer lens by stepping back:
+    // everything moves (m - 1) S further away, D' = D + (m - 1) S, focus at S' = m S (scaling the whole scene by m
+    // instead over-blurred near things: 5x at D = S/2 for m = 3). A focus closer than the lens can reach sits at its
+    // closest focus, so the subject itself softens (it used to stay sharp with a weaker blur).
+    float mS = max(uStepM, 1.0);
+    float Dp = D + (mS - 1.0) * uFocusD;
+    float Sp = max(mS * uFocusD, uMinFocus);
+    float dInv = 1.0 / Sp - 1.0 / Dp;
+    float band = uRange / Sp;
     float dEff = sign(dInv) * max(abs(dInv) - band, 0.0);
-    float coc = clamp(uCocK * uFocusD * dEff, -uMaxCoc, uMaxCoc);
+    float coc = clamp(uCocK * Sp * dEff, -uMaxCoc, uMaxCoc);      // K (1 - S'/D'), K at S' (LensMath)
     // Off-axis aberrations and diffraction add a blur floor in quadrature (even for in-focus subjects).
     vec2 FR = frameRes();
     vec2 fq = (fu * 2.0 - 1.0) * vec2(FR.x / FR.y, 1.0) / length(vec2(FR.x / FR.y, 1.0));
@@ -116,7 +125,10 @@ void main() {
     float m = max(max(c.r, c.g), c.b);
     // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
     // glints keep their original value, so sharp areas never glow or sparkle.
-    float defocus = smoothstep(1.5, 8.0, abs(coc));
+    // in frame-relative terms (1.5..8 px on the 1440 px preview): in pixels, the 4000 px export boosted lights the
+    // preview showed unboosted (up to ~10x brighter around mildly blurred lights in the saved photo)
+    float pxk = max(FR.x, FR.y) / 1440.0;
+    float defocus = smoothstep(1.5 * pxk, 8.0 * pxk, abs(coc));
     // Only real lights (a near-clipped spot clearly brighter than its surround), not whole blown walls/windows:
     // the old gate boosted every clipped area, which washed out bright scenes.
     float boost = uHighlights * defocus * smoothstep(0.86, 0.98, m);

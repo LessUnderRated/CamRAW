@@ -46,6 +46,10 @@ class HdrBurst(
     var info = ""; private set
     /** camera noise profile (variance = a * x + b, x normalised; SENSOR_NOISE_PROFILE); null: measured from the reference */
     @Volatile var noiseProfile: FloatArray? = null
+    /** ISO the noise profile was reported at (frame 0, auto-exposed) and the burst frames' ISO: the merge works in the
+     *  reference frame's units, so the profile is moved to its gain - shot noise ~ gain, read noise ~ gain^2. */
+    @Volatile var noiseIso = 0
+    @Volatile var burstIso = 0
     private val t0 = System.currentTimeMillis()
 
     init {
@@ -90,7 +94,9 @@ class HdrBurst(
         log("HDR reference frame $ref of " + scores.entries.joinToString(", ") { (k, v) -> String.format(Locale.US, "%d: sharp %.3g blur %.1f px", k, v.first, v.second) })
         val rd = datas[ref]!!
         gains[ref] = 1f
-        val noise = noiseProfile
+        val g0 = if (ref == 0 || noiseIso <= 0 || burstIso <= 0) 1f else burstIso.toFloat() / noiseIso
+        val noise = noiseProfile?.let { floatArrayOf(it[0] * g0, it[1] * g0 * g0) }
+        if (g0 != 1f) log(String.format(Locale.US, "HDR noise profile moved to the reference's gain: ISO %d -> %d (x%.2f)", noiseIso, burstIso, g0))
         val nm = noise ?: RawDevelop().use { it.noiseModel(RawDevelop.Input(w, h, rd, cfa, black, white, floatArrayOf(1f, 1f, 1f, 1f), floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f))) }
         val snr = BurstAlign.snr(rd, w, h, black, white, nm[0], nm[1])
         val prm = BurstAlign.Companion.Params(snr)

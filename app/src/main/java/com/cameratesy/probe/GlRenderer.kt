@@ -286,6 +286,7 @@ class GlRenderer(private val ctx: Context) {
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
             "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure + p.meterShift,
+            "uStepM" to L.stepM, "uMinFocus" to L.minFocus,
             "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
             "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop) + fu)
         mips(prep)
@@ -409,7 +410,7 @@ class GlRenderer(private val ctx: Context) {
         /** HOOD and FILTER (see [Accessory]): filter ghost share, colour, defocus (2K, frame px) and veil; hood flag. */
         fun accessoryUniforms(p: LensParams, L: LensMath.U): Map<String, Any> = mapOf(
             "uFilterR" to Accessory.ghost(p.filter), "uFilterTint" to Accessory.tint(p.filter), "uFilterVeil" to Accessory.veil(p.filter),
-            "uGhostBlur" to minOf(2f * L.cocK, L.maxCoc), "uHood" to p.hood.toFloat(), "uLightGain" to 59f * p.highlights)
+            "uGhostBlur" to minOf(2f * L.cocK, L.maxCoc), "uHood" to p.hood.toFloat(), "uLightGain" to 72f * p.highlights)   // prep.frag: up to 1 + 12 + 60 for an isolated pinpoint
         /** blur.frag tap spacing for the glow on the 360 px buffer (sigma = 4 * step texels): 1% of the long side, then
          *  a second Gaussian on top of it to 2.5% (sqrt(9^2 - 3.6^2) = 8.25 texels). */
         const val GLOW_STEP_A = 0.9f

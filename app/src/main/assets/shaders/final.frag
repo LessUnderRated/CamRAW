@@ -12,7 +12,7 @@ uniform vec3 uFilterTint;        // residual-reflection colour of the filter coa
 uniform float uFilterVeil;       // FILTER veiling glare, share of the mean scene luminance
 uniform float uGhostBlur;        // ghost defocus radius in frame px: 2 x CoC at infinity
 uniform float uHood;             // 1 hood on, 0 off
-uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (59 x highlights)
+uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (72 x highlights, as prep.frag)
 uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
 uniform vec2 uRes;
 uniform float uLateral;      // -1..1 lateral chromatic aberration
@@ -131,12 +131,14 @@ vec3 addGrain(vec3 s, float keep) {
 
 // Highlight shoulder on the brightest channel (hue kept: a lamp-lit red stays red instead of each channel clipping on its
 // own towards pink/white); only genuine over-white energy (boosted lights) fades to a white core, as on film/sensor.
+// Light above white (boosted bokeh lights, bloom, flare, RAW headroom): kept at its hue just over white, turning white
+// only when far over (as an overexposed light's core does). Identity up to white: the old knee at 0.8 dimmed every
+// near-white pixel of the photo with all effects off (JPEG white -> 246/255), and the RAW path clipped per channel
+// before the film LUT (sodium orange -> yellow).
 vec3 shoulder(vec3 x) {
     float m = max(max(x.r, x.g), x.b);
-    if (m <= 0.8) return x;
-    vec3 per = mix(x, 0.8 + 0.2 * (1.0 - exp(-(x - 0.8) / 0.2)), step(0.8, x));
-    vec3 hue = x * ((0.8 + 0.2 * (1.0 - exp(-(m - 0.8) / 0.2))) / m);
-    return mix(hue, per, smoothstep(1.0, 2.5, m));
+    if (m <= 1.0) return x;
+    return mix(x / m, min(x, vec3(1.0)), smoothstep(1.0, 3.0, m));
 }
 vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
 
@@ -442,7 +444,7 @@ void main() {
     col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
     vec3 s;
     if (uAbs > 0.5) {
-        s = addGrain(toSrgb(col), keep);                    // the film curve does the highlight roll-off
+        s = addGrain(toSrgb(shoulder(col)), keep);          // over-white light at its hue (the LUT takes 0..1)
         vec3 base = lutOf(uLutBase, s);
         s = uSimAmt > 0.001 ? mix(base, lut(s), uSimAmt) : base;
         if (uChrome + uChromeBlue > 0.001) s = colorChrome(s);

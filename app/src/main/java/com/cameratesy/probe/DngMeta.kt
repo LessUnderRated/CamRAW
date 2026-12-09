@@ -24,6 +24,14 @@ object DngMeta {
         return Tag(id, SRATIONAL, 1, ByteBuffer.allocate(8).order(o).putInt(Math.round(v * den)).putInt(den).array())
     }
     fun short(id: Int, v: Int, o: ByteOrder) = Tag(id, SHORT, 1, ByteBuffer.allocate(2).order(o).putShort(v.toShort()).array())
+    fun longs(id: Int, v: IntArray, o: ByteOrder) = Tag(id, LONG, v.size, ByteBuffer.allocate(4 * v.size).order(o).apply { v.forEach { putInt(it) } }.array())
+    const val BLACK_LEVEL = 50714; const val WHITE_LEVEL = 50717
+
+    /** BlackLevel (per CFA position, 2x2 repeat as DngCreator writes it) and WhiteLevel of the data actually stored:
+     *  DngCreator stamps the sensor's static levels, wrong for a merged burst (GPU merge: black 4096, white 61440 -
+     *  a blown, unusable DNG) and for a frame with a dynamic black level. */
+    fun levelTags(order: ByteOrder, black: FloatArray, white: Float): List<Tag> =
+        listOf(longs(BLACK_LEVEL, IntArray(4) { Math.round(black[it]) }, order), longs(WHITE_LEVEL, intArrayOf(Math.round(white)), order))
 
     private class Entry(val id: Int, val type: Int, val count: Int, val raw4: ByteArray, val newData: ByteArray?)
 
@@ -109,8 +117,9 @@ object DngMeta {
         val e = es.firstOrNull { it.id == id } ?: return null
         val r = ByteBuffer.wrap(e.raw4).order(order)
         return when (e.type) {
-            SHORT -> (r.getShort(0).toInt() and 0xFFFF).toDouble()
-            LONG -> r.getInt(0).toDouble()
+            // the first value; when count x size is over 4 bytes the entry holds an offset to the values
+            SHORT -> (if (e.count * 2 > 4) b.getShort(r.getInt(0)) else r.getShort(0)).toInt().and(0xFFFF).toDouble()
+            LONG -> (if (e.count * 4 > 4) b.getInt(r.getInt(0)) else r.getInt(0)).toDouble()
             SRATIONAL -> { val o = r.getInt(0); b.getInt(o).toDouble() / b.getInt(o + 4) }
             5 -> { val o = r.getInt(0); (b.getInt(o).toLong() and 0xFFFFFFFFL).toDouble() / (b.getInt(o + 4).toLong() and 0xFFFFFFFFL) }
             else -> null

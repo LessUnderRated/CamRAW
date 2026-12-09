@@ -1821,6 +1821,7 @@ class CameraActivity : Activity() {
             if (shot == 1 && phys != null) AppLog.log(this, "RAW from physical $phys · active lens ${res.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)} · physical result ${if (res.physicalCameraResults.containsKey(phys)) "yes" else "no"}")
             hb?.let { b ->
                 hbMeta = inp; hbRes = res
+                b.noiseIso = isoR; b.burstIso = plan?.iso ?: isoR
                 b.noiseProfile = meta(res).get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() }?.let { np ->
                     floatArrayOf(np.map { it.first }.average().toFloat(), np.map { it.second }.average().toFloat()) }
                 AppLog.log(this, "HDR noise profile " + (b.noiseProfile?.let { String.format(Locale.US, "%.2e*x + %.2e (camera)", it[0], it[1]) } ?: "not reported - measuring"))
@@ -1977,12 +1978,17 @@ class CameraActivity : Activity() {
             (0 until 4).joinToString("/") { "%.4f".format(Locale.US, cm[it] / maxOf(1, cn[it])) }, evCap,
             "exp %.3f ms ISO %d".format(Locale.US, (res.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L) / 1e6, res.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)))
         var tags = ""
+        val order = if (bytes[0] == 'I'.code.toByte()) java.nio.ByteOrder.LITTLE_ENDIAN else java.nio.ByteOrder.BIG_ENDIAN
+        // the black / white levels of the data as stored (a merge's own scale, divided like the data by dngDiv)
+        val d = maxOf(1, inp.dngDiv).toFloat()
+        val levels = DngMeta.levelTags(order, FloatArray(4) { inp.black[it] / d }, inp.white / d)
         if (shot != null && !evCap.isNaN()) try {
-            val order = if (bytes[0] == 'I'.code.toByte()) java.nio.ByteOrder.LITTLE_ENDIAN else java.nio.ByteOrder.BIG_ENDIAN
             val (i0, ex) = DngMeta.meteringTags(order, evCap - shot.evRender, shot.comp, shot.mode.exif, shot.evMetered)
-            bytes = DngMeta.addTags(bytes, i0, ex)
+            bytes = DngMeta.addTags(bytes, i0 + levels, ex)
             tags = String.format(Locale.US, " · BaselineExposure %+.2f, %s, bias %+.1f", evCap - shot.evRender, shot.mode.label, shot.comp)
         } catch (t: Throwable) { tags = " · metering tags failed: ${t.message}" }
+        else try { bytes = DngMeta.addTags(bytes, levels, emptyList()) } catch (t: Throwable) { tags = " · level tags failed: ${t.message}" }
+        tags += String.format(Locale.US, " · black %.0f white %.0f", inp.black[0] / d, inp.white / d)
         val values = android.content.ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, name)
             put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")

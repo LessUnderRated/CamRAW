@@ -237,7 +237,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
   const prep = target(key + 'prep', w, h, gl.RGBA16F, gl.LINEAR_MIPMAP_LINEAR);
   pass('prep', prep, [['uImage', img], ['uDepth', depth], ['uDepth2', depth], ['uGuide', guide], ['uPhoneDiff', img], ['uPhoneGuide', img]], Object.assign({
     uRes: res, uDepthRes: [dw, dh], uDK: p.uDK, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
-    uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc,
+    uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uStepM: L.stepM, uMinFocus: L.minFocus,
     uHighlights: p.highlights, uExposure: p.exposure, uMatchInv: [1,0,0,0,1,0,0,0,1], uMatchAmt: 0, uPhoneAmt: 0, uPhoneRes: [1, 1], uPhoneCrop: 1}, fu));
   mips(prep);
   const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
@@ -274,7 +274,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
   pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uLut', lut], ['uLutBase', img], ['uGrainTex', img], ['uFrameSrc', targets.prep], ['uGlowA', targets.ga], ['uGlowB', targets.gb], ['uFrameBok', targets.bok], ['uFrameBright', targets.b1], ['uStats', targets.stats]], Object.assign({
     uAbs: 0, uSimAmt: p.sim ? p.simAmt : 0, uChrome: p.chrome, uChromeBlue: p.chromeBlue, uFlareAmt: 1, uHaze: p.haze, uWarm: p.warm,
     uDistort: L.distortK, uRes: res, uLateral: p.lateral, uBloomAmt: L.bloom, uVignette: L.vignette, uVigNat: L.vigNat, uGrain: Math.min(1, Math.max(0, p.grain - 1)), uSeed: 3.1,
-    uNoiseAmt: 0, uHood: p.hood, uLightGain: 59 * p.highlights, uGhostBlur: Math.min(2 * L.cocK, L.maxCoc),
+    uNoiseAmt: 0, uHood: p.hood, uLightGain: 72 * p.highlights, uGhostBlur: Math.min(2 * L.cocK, L.maxCoc),
     uFilterR: ACC.ghost(p.filter), uFilterTint: ACC.tint(p.filter), uFilterVeil: ACC.veil(p.filter)}, fu, (() => { const su = sourceUniforms(window.SOURCES || []); const nb = Math.round(p.blades);
       return {uLightN: su.n, uLight: {v4: su.a}, uLightCol: {v3: su.c}, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen,
         uStarRot: p.rot * Math.PI / 180 + ((nb >= 4 && nb % 2 === 0) ? Math.PI / nb : 0), uStreak: p.streak}; })(),

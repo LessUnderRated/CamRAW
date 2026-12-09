@@ -160,7 +160,10 @@ object LensMath {
                  val bloom: Float = 0f, val fade: Float = 1f,
                  /** bokeh shape (bokeh.frag): N / N0, astigmatism focus offset px, apodization exponent, diffraction rim,
                   *  blur size where the spherical-aberration rim halves (px) */
-                 val catN: Float = 1f, val astigPx: Float = 0f, val apodA: Float = 0f, val diffRim: Float = 0f, val saC0: Float = 1f)
+                 val catN: Float = 1f, val astigPx: Float = 0f, val apodA: Float = 0f, val diffRim: Float = 0f, val saC0: Float = 1f,
+                 /** EQUIV: the photographer steps back m x to keep the framing (prep.frag: S' = m S, D' = D + (m - 1) S),
+                  *  and the nearest distance the lens focuses at (m) */
+                 val stepM: Float = 1f, val minFocus: Float = 0f)
 
     /** How much the photo is cropped in FOV mode (>= 1). */
     fun cropFactor(lens: Lens, p: LensParams, phoneEq: Float) =
@@ -174,7 +177,7 @@ object LensMath {
         val k = if (lens.isNative) 0f else p.strength * 0.5f * a * fEff / max(smm - fEff, 1f) / lens.sensorW * longSide
         val maxCoc = 0.12f * longSide
         // Wide open the aperture is round and mechanical vignetting (cat's eye, falloff) is strongest;
-        // stopping down reveals the blade polygon and clears the corners (gone ~1.5 stops down).
+        // stopping down reveals the blade polygon and clears the corners (open: 1 wide open, 0 three stops down).
         val open = if (lens.maxF <= 0f) 1f else (1f - log2(p.fNumber / lens.maxF) / 1.5f).coerceIn(0f, 1f)
         // Wide open many lenses are near round (curved blades, a pupil larger than the blade polygon), some already show
         // the polygon (Sony FE 50/1.8 at f/1.8): the blade shape comes in as the lens is stopped down
@@ -223,7 +226,8 @@ object LensMath {
             // the SA rim halves at a blur that grows with the amount of spherical aberration: unchanged up to RIM 0.5,
             // 3x at RIM 1 - soap-bubble lenses (Trioplan: rim ~2.2x the disc inside on large discs, 35mmc / phillipreeve
             // samples) kept only ~1.05-1.3x with one fixed 1.5%
-            0.015f * longSide * (1f + 8f * max(0f, abs(p.rim) - 0.5f).let { it * it }))
+            0.015f * longSide * (1f + 8f * max(0f, abs(p.rim) - 0.5f).let { it * it }),
+            m, if (lens.isNative) 0f else lens.minFocus)
     }
 
     /** Sunstar length coefficient (share of the long side per sqrt(N x light energy)), see starLen. */

@@ -27,7 +27,7 @@ function lensUniforms(lens, p, phoneEq, longSide) {
            fieldPx, diffPx, starAmt, starN, starLen: 0.0023 * Math.sqrt(p.fNumber), distortK: (p.distort || 0) / 100,
            bloom: native ? 0 : (p.bloom || 0) * (0.15 + 0.85 * fade), fade, catN: nRatio,
            astigPx: native ? 0 : (p.astig || 0) * 0.0015 * longSide / nRatio, apodA: (p.apod || 0) * 3.9 / (nRatio * nRatio),
-           diffRim: 0.3 * shut, saC0: 0.015 * longSide * (1 + 8 * Math.max(0, Math.abs(p.rim || 0) - 0.5) ** 2) };   // LensMath: grows with the SA
+           diffRim: 0.3 * shut, saC0: 0.015 * longSide * (1 + 8 * Math.max(0, Math.abs(p.rim || 0) - 0.5) ** 2) , stepM: m, minFocus: native ? 0 : (lens.minFocus || 0) };   // LensMath: grows with the SA
 }
 // FlareSources.find: connected regions of the bright pass alpha (row 0 = image top)
 function findSources(rgba, w, h, max = 6) {

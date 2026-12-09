@@ -57,10 +57,25 @@ float hash(vec2 p) {
 //  - cat's eye: the pupil clipped by two circles (front / rear apertures) of radius 1.06 offset by +-0.46 q along the
 //    radius at full strength (fit to Sony 50/1.8, Sigma 50/1.2, Helios: corner area ~50%, aspect ~0.63; mid-field 72%,
 //    0.76); stopping down shrinks the pupil inside them (uCatN = N / N0), so the shape clears in ~2 stops
-// set by shapeR: how much the cat's-eye clip (not the pupil) bounds the disc in that direction, 0..1
-float gCatCut = 0.0;
+// CAT'S EYE: two element rims clip the off-axis beam. Rims and their offsets are fixed in the lens, so in units of the
+// pupil both grow as N / N0 and a cut of depth (Rc - off) clears at N / N0 = 1 / (Rc - off): two equal cuts left the eye
+// in ~1 stop, while real lenses keep it to f/2.8-4 (Otus 55, GM 135 still 0.87 at f/2.8, XF23 / XF33 0.84-0.87 at f/2:
+// OpticalLimits disc fields, cameralabs). That needs one rim cutting deeper than the other: offsets 1.7x and 0.3x
+// (corner aspect 0.71 / 0.78 / 0.91 / round at f/1.4 / 2 / 2.8 / 4 for a cat-1 f/1.4 lens) - wide open the summed width
+// is as before, stopped down the shallow cut clears first and the deep one lingers as a one-sided (lemon / D) cut.
+// Signed distance (pupil units, < 0 inside) of the point p of the disc (offset from its centre / its radius) to the
+// region both rims let through. A 2-D test, not a radius per direction: past cat ~1.36 the deep rim's circle no longer
+// contains the disc's centre, and a radial shape collapsed the corner discs into spikes (Summilux 35 / Canon 50/0.95).
+float catSd(vec2 p, vec2 q) {
+    float ql = length(q);
+    if (uCat <= 0.0 || ql < 1e-3) return -1.0;
+    vec2 rd = q / ql;
+    float catN = max(uCatN, 1.0); float Rc = 1.06 * catN;
+    float off = uCat * 0.46 * ql * catN;
+    return max(length(p + 1.7 * off * rd) - Rc,                    // rim at -rd: cuts the outer side
+               length(p - 0.3 * off * rd) - Rc);                   // rim at +rd: the inner side
+}
 float shapeR(vec2 u, vec2 q, float c) {
-    gCatCut = 0.0;
     vec2 uu = c < 0.0 ? -u : u;
     float r = 1.0;
     if (uBlades >= 3.0) {
@@ -80,22 +95,6 @@ float shapeR(vec2 u, vec2 q, float c) {
         float aS = clamp(abs(c + uAstigPx * ql * ql) / ac, 0.2, 3.0);
         float er = sr * (uAstigPx > 0.0 ? aT : 1.0), et = uAstigPx > 0.0 ? aS : 1.0;
         r *= inversesqrt((ur * ur) / (er * er) + (ut * ut) / (et * et));
-        if (uCat > 0.0) {
-            // Two element rims clip the off-axis beam. Rims and their offsets are fixed in the lens, so in units of the
-            // pupil both grow as N / N0 and a cut of depth (Rc - off) clears at N / N0 = 1 / (Rc - off): two equal cuts
-            // left the eye in ~1 stop, while real lenses keep it to f/2.8-4 (Otus 55, GM 135 still 0.87 at f/2.8, XF23 /
-            // XF33 0.84-0.87 at f/2: OpticalLimits disc fields, cameralabs). That needs one rim cutting deeper than the
-            // other: offsets 1.7x and 0.3x (corner aspect 0.71 / 0.78 / 0.91 / round at f/1.4 / 2 / 2.8 / 4 for a cat-1 f/1.4 lens; 1.8x over-clipped the XF lenses at f/2, 1.55x cleared the Otus by f/2.8) - wide open the summed width (so the eye's aspect) is as before, stopped down
-            // the shallow cut clears first and the deep one lingers as a one-sided (lemon / D) cut, as real corners show.
-            float catN = max(uCatN, 1.0); float Rc = 1.06 * catN;
-            float off = uCat * 0.46 * ql * catN;
-            float uc = dot(u, rd);
-            float oA = 1.7 * off, oB = 0.3 * off;
-            float rPre = r;
-            r = min(r, -uc * oA + sqrt(max(uc * uc * oA * oA - oA * oA + Rc * Rc, 0.0)));   // rim at -rd: cuts the outer side
-            r = min(r, uc * oB + sqrt(max(uc * uc * oB * oB - oB * oB + Rc * Rc, 0.0)));    // rim at +rd: the inner side
-            gCatCut = clamp((rPre - r) / max(rPre, 1e-3) * 8.0, 0.0, 1.0);
-        }
     }
     if (uSqueeze > 1.001) r *= inversesqrt(u.x * u.x * uSqueeze * uSqueeze + u.y * u.y);   // oval (taller than wide)
     return max(r, 0.05);
@@ -123,6 +122,20 @@ void main() {
     ivec2 lim = ivec2(uRes) - 1;
     vec3 kc = vec3(-0.5, 1.0, -0.5) * uDisp;
 
+    // AREA of the disc shape (pupil polygon / swirl / astigmatism / squeeze, cut by the cat's-eye rims) as a share of the
+    // circle, at this pixel's field position (taps lie within the blur radius of it): a disc's light is spread over its
+    // real area, so a clipped, bladed or squeezed disc isn't under-weighted (foreground coverage read low: 0.5 for a 2x
+    // squeeze or a deep cat's eye). A 10 x 10 grid over the unit square.
+    vec2 q0 = (toFrame(uv) * 2.0 - 1.0) * fieldScale;
+    float inA = 0.0;
+    for (int gy = 0; gy < 10; gy++) for (int gx = 0; gx < 10; gx++) {
+        vec2 p = (vec2(float(gx), float(gy)) + 0.5) / 5.0 - 1.0;
+        float pl = length(p);
+        vec2 pu = pl > 1e-4 ? p / pl : vec2(1.0, 0.0);
+        if (pl <= shapeR(pu, q0, cp) && catSd(p, q0) <= 0.0) inA += 1.0;
+    }
+    float areaF = max(inA / (100.0 * PI / 4.0), 0.05);
+
     for (int i = 0; i <= uTaps; i++) {
         vec2 off = vec2(0.0);
         if (i > 0) {
@@ -142,11 +155,13 @@ void main() {
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
         vec2 q = (toFrame(suv) * 2.0 - 1.0) * fieldScale;
         float sr = shapeR(u, q, c);
-        float cut = gCatCut;
 
         vec3 rc = max(abs(vec3(c) + kc), vec3(0.5));
         vec3 edge = rc * sr;
-        vec3 cov = clamp(edge - d + 0.5, 0.0, 1.0);
+        // the cat's-eye clip in pixels: signed distance of this pixel from the region the rims pass
+        vec2 pv = u * d;                                                   // source -> this pixel, px
+        vec3 sdC = vec3(catSd(pv / rc.r, q) * rc.r, catSd(pv / rc.g, q) * rc.g, catSd(pv / rc.b, q) * rc.b);
+        vec3 cov = clamp(edge - d + 0.5, 0.0, 1.0) * clamp(0.5 - sdC, 0.0, 1.0);
         vec3 rn = clamp(d / edge, 0.0, 1.0);
         float big = smoothstep(2.0, 6.0, abs(c));
         // Spherical aberration (CLN35 p.36-39): on one side of focus a thin bright ring at the rim (flat inside), on the
@@ -161,13 +176,16 @@ void main() {
         // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
         // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
         // (OpticalLimits disc fields)
-        prof *= 1.0 + 0.9 * cut * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.004);
+        vec3 cutW = sdC / max(rc, vec3(1.0));                               // distance to the cut, share of the radius
+        // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
+        // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
+        prof *= 1.0 + 0.9 * big * exp(-cutW * cutW / 0.004) * step(cutW, vec3(0.0));
         // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
         // reads its light pre-averaged over ~0.06 R, which erased finer rings (9.5 per radius measured +-0.9%). Amplitude
         // set so the rendered disc measures ~2.7% rms / 10% p-p at full strength, as real onion-ring discs do
         prof *= 1.0 + uOnion * 0.10 * big * sin(rn * 40.0 + 1.7 * sin(rn * 15.0));
         prof *= exp(-uApodA * big * rn * rn * rn * rn);                      // apodization (radial ND)
-        vec3 area = PI * rc * rc;
+        vec3 area = PI * rc * rc * areaF;
         // each spiral tap stands for tapArea pixels, the centre tap for the pixel itself: weighted alike it counted a
         // defocused light twice near its own position (a bright speck in the middle of every disc)
         // ...but spiral tap 1 stands for the whole disc of radius R sqrt(1/N) round this pixel, the pixel included: once the

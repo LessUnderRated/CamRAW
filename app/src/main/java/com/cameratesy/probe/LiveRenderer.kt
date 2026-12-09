@@ -522,6 +522,7 @@ class LiveRenderer(
         val prep = target("prep", RW, RH, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         pass("prep", prep.fbo, RW, RH, listOf("uImage" to frame.id, "uDepth" to a.tex.id, "uDepth2" to b.tex.id, "uGuide" to frame.id), mapOf(
             "uRes" to res, "uDepthRes" to dres, "uDK" to uDK, "uDepthMix" to w, "uFocusD" to focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc,
+            "uStepM" to L.stepM, "uMinFocus" to L.minFocus,
             "uHighlights" to pp.highlights, "uExposure" to pp.exposure, "uEdge" to 80f * pp.edges, "uSpatial" to 0.7f / (pp.smooth * pp.smooth),
             "uStride" to maxOf(1f, pp.smooth * 1.5f), "uFarClip" to pp.farClip, "uRange" to pp.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx))
