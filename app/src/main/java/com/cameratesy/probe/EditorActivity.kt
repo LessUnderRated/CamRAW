@@ -366,7 +366,7 @@ class EditorActivity : Activity() {
                     if (heic != null) {
                         r.trim(); r.setImage(pv)
                         AppLog.log(this, "Saved ${out.width}x${out.height} 10-bit HEIC $heic in ${System.currentTimeMillis() - t0} ms")
-                        ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC (${if (fmt == FMT_HEIC_HLG) "HLG HDR" else "SDR"}) to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
+                        ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC${if (fmt == FMT_HEIC_HLG) " (HLG)" else ""} to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
                         return@execute
                     }
                 }
@@ -440,9 +440,9 @@ class EditorActivity : Activity() {
 
     private fun saveFormatDialog() {
         val hdrOk = android.os.Build.VERSION.SDK_INT >= 34
-        val fmts = listOf(FMT_UHDR, FMT_JPEG, FMT_HEIC_HLG, FMT_HEIC_SDR)
+        val fmts = listOf(FMT_UHDR, FMT_JPEG, FMT_HEIC_SDR, FMT_HEIC_HLG)
         val items = arrayOf("Ultra HDR JPEG" + (if (hdrOk) "" else " (needs Android 14)"), "JPEG",
-            "10-bit HEIC · HLG HDR (experimental)", "10-bit HEIC · SDR (experimental)")
+            "10-bit HEIC", "10-bit HEIC · HLG HDR (experimental: Android shows it flat)")
         android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Save as")
             .setSingleChoiceItems(items, fmts.indexOf(saveFmt()).coerceAtLeast(0)) { d, i ->
@@ -453,8 +453,8 @@ class EditorActivity : Activity() {
                 updateHdrView(); requestRender()
                 Toast.makeText(this, when (f) {
                     FMT_UHDR -> "Ultra HDR: HDR screens show the brighter highlights; a normal JPEG everywhere else"
-                    FMT_HEIC_HLG -> "10-bit HEIC, HLG HDR (BT.2100): the same HDR as Ultra HDR, in 10 bits"
-                    FMT_HEIC_SDR -> "10-bit HEIC, standard range: smoother gradients than JPEG"
+                    FMT_HEIC_HLG -> "10-bit HLG HEIC: Android's viewers ignore the HLG tag and show it flat - for testing other viewers"
+                    FMT_HEIC_SDR -> "10-bit HEIC: smoother gradients than JPEG, no HDR (use Ultra HDR JPEG for HDR)"
                     else -> "Plain JPEG" }, Toast.LENGTH_SHORT).show()
             }
             .show()

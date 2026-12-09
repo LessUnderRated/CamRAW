@@ -37,7 +37,7 @@ class Heif10Test {
         assertEquals(1023, px(Heif10.Tf.SDR, 1f, 1f, 1f, 1f)[0])
         assertEquals(0, px(Heif10.Tf.SDR, 0f, 0f, 0f, 1f)[0])
         val (y, cb, cr) = px(Heif10.Tf.SDR, 1f, 0f, 0f, 1f).toList()
-        assertEquals(Math.round(1023 * 0.2126).toInt(), y); assertTrue(cr > 1000); assertTrue(cb < 512)
+        assertEquals(Math.round(1023 * 0.299).toInt(), y); assertTrue(cr > 1000); assertTrue(cb < 512)
     }
 
     @Test fun oetfKnots() {

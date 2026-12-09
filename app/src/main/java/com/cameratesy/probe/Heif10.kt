@@ -32,7 +32,12 @@ import kotlin.math.sqrt
  *  - HLG: BT.2100 HLG, BT.2020 primaries, limited range. HDR = linear(SDR picture) x the gain map's ratio (the same
  *    HDR the Ultra HDR save carries), SDR white placed at 203 cd/m2 = HLG 75 % (ITU-R BT.2408) of a 1000 cd/m2
  *    display, through BT.2100's inverse OOTF (system gamma 1.2) and the HLG OETF.
- *  - SDR: the finished sRGB picture as BT.709 Y'CbCr, full range (as JFIF / camera HEIC): 4x finer steps than JPEG.
+ *  - SDR: the finished sRGB picture as BT.601 Y'CbCr, full range - what JFIF, camera HEICs and HeifWriter use, and
+ *    what Android's decoder assumes: 4x finer steps than JPEG, shown exactly as the editor shows it.
+ *
+ * Android shows HLG wrong: its HEIF decoder (frameworks/av HeifDecoderImpl -> Skia SkHeifCodec) hands Skia only an
+ * ICC profile for colour, never the nclx HLG / BT.2020 tag, and MediaMuxer writes no ICC into HEIF (MPEG4Writer's
+ * 'colr' is nclx-only) - so HLG code values are drawn as sRGB: flat, lifted shadows. HLG stays as an experiment.
  */
 object Heif10 {
     enum class Tf { HLG, SDR }
@@ -98,8 +103,8 @@ object Heif10 {
         private fun encode(r: Float, g: Float, b: Float, gain: Float, k: Int, yv: FloatArray, cb: FloatArray, cr: FloatArray) {
             if (tf == Tf.SDR) {
                 val rr = r.coerceIn(0f, 1f); val gg = g.coerceIn(0f, 1f); val bb = b.coerceIn(0f, 1f)
-                val yy = 0.2126f * rr + 0.7152f * gg + 0.0722f * bb
-                yv[k] = 1023f * yy; cb[k] = 1023f * (bb - yy) / 1.8556f + 512f; cr[k] = 1023f * (rr - yy) / 1.5748f + 512f
+                val yy = 0.299f * rr + 0.587f * gg + 0.114f * bb
+                yv[k] = 1023f * yy; cb[k] = 1023f * (bb - yy) / 1.772f + 512f; cr[k] = 1023f * (rr - yy) / 1.402f + 512f
                 return
             }
             // HDR linear in BT.709 primaries, SDR white = 1
@@ -156,7 +161,7 @@ object Heif10 {
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
             } else {
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)   // as HeifWriter
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }

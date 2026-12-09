@@ -68,7 +68,7 @@ class CameraActivity : Activity() {
         const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
         /** METER: one RAW frame with its light map; metering is chosen in the editor afterwards. The live meter runs only here. */
         const val MODE_METER = 3
-        /** HEIF: as HDR (RAW burst merged), and the editor saves the photo as 10-bit HEIC (HLG HDR; experimental) */
+        /** HEIF: as HDR (RAW burst merged), and the editor saves the photo as 10-bit HEIC (standard range) */
         const val MODE_HEIF = 4
         val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HEIF")
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
@@ -444,7 +444,7 @@ class CameraActivity : Activity() {
         val probe = pill("HDR", 13f) {
             mode = (mode + 1) % MODE_NAMES.size; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
             toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC (HLG HDR) · experimental")[mode])
+                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -2217,7 +2217,7 @@ class CameraActivity : Activity() {
         if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
             .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true)
-                if (mode == MODE_HEIF) putExtra(EditorActivity.EXTRA_SAVE_FMT, EditorActivity.FMT_HEIC_HLG) }
+                if (mode == MODE_HEIF) putExtra(EditorActivity.EXTRA_SAVE_FMT, EditorActivity.FMT_HEIC_SDR) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
