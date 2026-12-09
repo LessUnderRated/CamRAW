@@ -240,6 +240,7 @@ class EditorActivity : Activity() {
 
     private fun requestRender() {
         if (::detail.isInitialized && detail.visibility == View.VISIBLE) ui.post { hideDetail() }
+        ui.removeCallbacks(hiResJob)
         synchronized(renderLock) {
             generation++
             if (renderRunning) return
@@ -317,7 +318,10 @@ class EditorActivity : Activity() {
                 val f = r.render(l, params.copy(), phoneEq, taps, gain = hdrView)
                 lastRenderMs = f.ms
                 if (taps == fullTaps && params.view == 0) fullMs = f.ms
-                ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate(); if (taps == fullTaps) scheduleDetail() }
+                ui.post {
+                    lastFrame = f.bitmap; hiShown = false; if (!comparing) show(f.bitmap); overlay.invalidate()
+                    if (taps == fullTaps && synchronized(renderLock) { generation == gen }) { scheduleDetail(); scheduleHiRes() }
+                }
                 renderInfo(f.bitmap, taps)
             } catch (t: Throwable) { setPill("Render error: ${t.message}") }
             synchronized(renderLock) {
@@ -340,7 +344,7 @@ class EditorActivity : Activity() {
                     val f = r.render(l, params.copy(), phoneEq, fullTaps, gain = hdrView)
                     if (params.view == 0) fullMs = f.ms
                     renderInfo(f.bitmap, fullTaps)
-                    synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); scheduleDetail() } }
+                    synchronized(renderLock) { if (generation == gen) ui.post { if (synchronized(renderLock) { generation == gen }) { lastFrame = f.bitmap; hiShown = false; if (!comparing) show(f.bitmap); scheduleDetail(); scheduleHiRes() } } }
                 }
             } finally {
                 synchronized(renderLock) { renderRunning = false }
@@ -906,6 +910,13 @@ class EditorActivity : Activity() {
 
     private fun applyMatrix() {
         val m = fitMatrix(); m.postConcat(zoomM); image.imageMatrix = m; image.invalidate(); overlay.invalidate()
+        image.drawable?.let { d ->
+            val inv = Matrix()
+            if (d.intrinsicWidth > 0 && m.invert(inv)) {
+                val c = floatArrayOf(image.width / 2f, image.height / 2f); inv.mapPoints(c)
+                viewCx = (c[0] / d.intrinsicWidth).coerceIn(0f, 1f); viewCy = (c[1] / d.intrinsicHeight).coerceIn(0f, 1f)
+            }
+        }
         val dr = detailRect; val db = detail.drawable
         if (dr != null && db != null) {
             val dm = Matrix(); dm.setScale(dr.width() / db.intrinsicWidth, dr.height() / db.intrinsicHeight); dm.postTranslate(dr.left, dr.top)
@@ -915,13 +926,135 @@ class EditorActivity : Activity() {
 
     private fun hideDetail() { detailRect = null; detail.visibility = View.GONE; detail.setImageDrawable(null) }
 
+    // ------------------------------------------------------------------ full-resolution picture
+
+    /*
+     * FULL RESOLUTION IN THE VIEWER: once the settings rest, the picture is rendered at the photo's full resolution in
+     * the background and shown instead of the 1440 px preview - so pinch-zoom and pan only move a GPU texture (instant,
+     * full quality at any zoom) instead of re-rendering the zoomed area each time (SubsamplingScaleImageView-style tiles
+     * would still load on demand). 12 MP ARGB is 49 MB: under the 100 MB a view may draw, within the GPU's texture size;
+     * setHasMipMap gives trilinear filtering when zoomed out. It starts as the preview upscaled and is filled in
+     * TILE x TILE tiles (each with a blur margin, like the zoom detail), the one nearest the view centre first, each a
+     * separate job on the work thread so an edit never waits more than a tile. The Ultra HDR gain map is assembled the
+     * same way. Any edit drops back to the preview until the next rest.
+     */
+    private var hiRes: Bitmap? = null
+    private var hiGm: Bitmap? = null                  // ALPHA_8 gain map of hiRes (Ultra HDR viewing)
+    private var hiGmBytes: ByteArray? = null          // its pixels, row stride = hiGm.rowBytes (work thread fills, UI uploads)
+    @Volatile private var hiGen = -1                  // generation hiRes is (being) rendered for
+    private var hiShown = false
+    private var hiDone: BooleanArray? = null
+    @Volatile private var viewCx = 0.5f; @Volatile private var viewCy = 0.5f    // view centre, photo uv (tile order)
+    private val hiResJob = Runnable { startHiRes() }
+    private val HI_TILE = 1024
+
+    private fun scheduleHiRes() { ui.removeCallbacks(hiResJob); if (params.view == 0) ui.postDelayed(hiResJob, 500) }
+
+    /** What the viewer shows for the current render: the full-resolution picture once it exists, else the preview. */
+    private fun shownFrame(): Bitmap? = if (hiShown) hiRes else lastFrame
+
+    /** Show [b] (preview, full resolution or the original): the fit matrix follows its size, the zoom stays. */
+    private fun show(b: Bitmap) { image.setImageBitmap(b); applyMatrix() }
+
+    private fun startHiRes() {
+        val frame = lastFrame ?: return; val fo = full ?: return
+        if (params.view != 0) return
+        val gen = synchronized(renderLock) { generation }
+        if (hiGen == gen) return
+        hiGen = gen
+        val hdr = hdrView
+        work.execute {
+            try {
+                if (synchronized(renderLock) { generation != gen } || full !== fo) return@execute
+                val w = fo.width; val h = fo.height
+                // the preview's own pixels (getPixels leaves its gain map out), upscaled: the start, replaced tile by tile
+                val fw = frame.width; val fh = frame.height
+                val px = IntArray(fw * fh); frame.getPixels(px, 0, fw, 0, 0, fw, fh)
+                val base = Bitmap.createBitmap(px, fw, fh, Bitmap.Config.ARGB_8888)
+                val hr = hiRes?.takeIf { it.width == w && it.height == h && !hiShown } ?: Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                android.graphics.Canvas(hr).drawBitmap(base, null, android.graphics.Rect(0, 0, w, h), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+                base.recycle()
+                hr.setHasMipMap(true)
+                var gm: Bitmap? = null; var gb: ByteArray? = null
+                if (hdr && android.os.Build.VERSION.SDK_INT >= 34) {
+                    val gw = max(1, w / 4); val gh = max(1, h / 4)
+                    gm = Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8)
+                    frame.gainmap?.gainmapContents?.let { src -> android.graphics.Canvas(gm).drawBitmap(src, null, android.graphics.Rect(0, 0, gw, gh), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)) }
+                    gb = ByteArray(gm.rowBytes * gh).also { gm.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(it)) }
+                    GlRenderer.withGainmap(hr, gm)
+                }
+                val tx = (w + HI_TILE - 1) / HI_TILE; val ty = (h + HI_TILE - 1) / HI_TILE
+                val done = BooleanArray(tx * ty)
+                ui.post {
+                    if (hiGen != gen || synchronized(renderLock) { generation != gen }) return@post
+                    hiRes = hr; hiGm = gm; hiGmBytes = gb; hiDone = done; hiShown = true
+                    hideDetail(); if (!comparing) show(hr)
+                    work.execute { hiTile(gen, fo, tx, ty) }
+                }
+            } catch (t: Throwable) { AppLog.log(this, "Full-resolution view failed: $t") }
+        }
+    }
+
+    /** One tile of the full-resolution picture - the undone one nearest the view centre - then the next as a new job. */
+    private fun hiTile(gen: Int, fo: Bitmap, tx: Int, ty: Int) {
+        val r = renderer; val l = lens; val done = hiDone ?: return
+        if (r == null || l == null || hiGen != gen || synchronized(renderLock) { generation != gen } || full !== fo) return
+        val w = fo.width; val h = fo.height
+        var best = -1; var bd = Float.MAX_VALUE
+        for (i in done.indices) if (!done[i]) {
+            val cx = ((i % tx) + 0.5f) * HI_TILE / w - viewCx; val cy = ((i / tx) + 0.5f) * HI_TILE / h - viewCy
+            val d = cx * cx * w * w + cy * cy * h * h; if (d < bd) { bd = d; best = i }
+        }
+        if (best < 0) { AppLog.log(this, "Full-resolution view ready: ${w}x$h in ${tx * ty} tiles"); return }
+        try {
+            val t0 = System.currentTimeMillis()
+            val cx0 = (best % tx) * HI_TILE; val cy0 = (best / tx) * HI_TILE
+            val cx1 = min(w, cx0 + HI_TILE); val cy1 = min(h, cy0 + HI_TILE)
+            // a margin for blur reaching in from outside (as the zoom detail), a multiple of 4 so the gain map lines up
+            val m = ((0.04f * max(w, h)).toInt() + 3) / 4 * 4
+            val x0 = max(0, cx0 - m); val y0 = max(0, cy0 - m); val x1 = min(w, cx1 + m); val y1 = min(h, cy1 + m)
+            val crop = Bitmap.createBitmap(fo, x0, y0, x1 - x0, y1 - y0)
+            val fr = floatArrayOf(x0.toFloat() / w, y0.toFloat() / h, (x1 - x0).toFloat() / w, (y1 - y0).toFloat() / h)
+            val out = r.renderCrop(l, params.copy(), phoneEq, crop, fr, fullTaps, gain = hiGm != null).bitmap
+            crop.recycle()
+            val cw = cx1 - cx0; val ch = cy1 - cy0
+            val px = IntArray(cw * ch); out.getPixels(px, 0, cw, cx0 - x0, cy0 - y0, cw, ch)
+            // the tile's gain map (1/4 resolution) into the whole one
+            val gb = hiGmBytes; val gm = hiGm
+            if (gb != null && gm != null && android.os.Build.VERSION.SDK_INT >= 34) {
+                val tg = out.gainmap?.gainmapContents
+                val gx0 = cx0 / 4; val gy0 = cy0 / 4; val gx1 = min(gm.width, cx1 / 4); val gy1 = min(gm.height, cy1 / 4)
+                val stride = gm.rowBytes
+                if (tg == null) { for (y in gy0 until gy1) java.util.Arrays.fill(gb, y * stride + gx0, y * stride + gx1, 0) }
+                else {
+                    val tb = ByteArray(tg.rowBytes * tg.height); tg.copyPixelsToBuffer(java.nio.ByteBuffer.wrap(tb))
+                    val ox = (cx0 - x0) / 4; val oy = (cy0 - y0) / 4
+                    for (y in gy0 until gy1) { val sy = min(tg.height - 1, oy + y - gy0)
+                        for (x in gx0 until gx1) gb[y * stride + x] = tb[sy * tg.rowBytes + min(tg.width - 1, ox + x - gx0)] }
+                }
+            }
+            out.recycle()
+            val ms = System.currentTimeMillis() - t0
+            ui.post {
+                val hr = hiRes
+                if (hiGen != gen || hr == null || synchronized(renderLock) { generation != gen }) return@post
+                hr.setPixels(px, 0, cw, cx0, cy0, cw, ch)
+                if (gb != null && gm != null) { gm.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(gb)); GlRenderer.withGainmap(hr, gm) }
+                done[best] = true
+                image.invalidate()
+                work.execute { hiTile(gen, fo, tx, ty) }
+            }
+            if (best == 0) AppLog.log(this, "Full-resolution view: first tile ${cw}x$ch in $ms ms")
+        } catch (t: Throwable) { AppLog.log(this, "Full-resolution tile failed: $t") }
+    }
+
     private val detailJob = Runnable { renderDetail() }
     /** Re-render the zoomed area at full resolution once the view and the settings have settled. */
     private fun scheduleDetail(delayMs: Long = 250) { ui.removeCallbacks(detailJob); ui.postDelayed(detailJob, delayMs) }
 
     private fun renderDetail() {
         val frame = lastFrame ?: return
-        if (zoomScale < 1.15f || comparing || params.view != 0) { hideDetail(); return }
+        if (hiShown || zoomScale < 1.15f || comparing || params.view != 0) { hideDetail(); return }
         // visible area in preview-bitmap pixels
         val inv = Matrix(); if (!image.imageMatrix.invert(inv)) return
         val vis = RectF(0f, 0f, image.width.toFloat(), image.height.toFloat()).also { inv.mapRect(it) }
@@ -988,7 +1121,7 @@ class EditorActivity : Activity() {
                 zoomM.postScale(f, f, d.focusX, d.focusY)
                 zoomM.postTranslate(d.focusX - lastFx, d.focusY - lastFy); lastFx = d.focusX; lastFy = d.focusY
                 if (zoomScale <= 1.001f) zoomM.reset() else clampZoom()
-                applyMatrix(); if (zoomScale < 1.15f) hideDetail() else scheduleDetail(350); return true
+                applyMatrix(); if (zoomScale < 1.15f) hideDetail() else scheduleDetail(150); return true
             }
         })
         private val taps = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
@@ -1063,7 +1196,7 @@ class EditorActivity : Activity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     removeCallbacks(holdCheck)
-                    if (comparing) { comparing = false; lastFrame?.let { image.setImageBitmap(it) }; if (detailRect != null) detail.visibility = View.VISIBLE; invalidate() }
+                    if (comparing) { comparing = false; shownFrame()?.let { show(it) }; if (detailRect != null) detail.visibility = View.VISIBLE; invalidate() }
                     else if (!multi && System.currentTimeMillis() - downAt < 350) setFocus(e.x, e.y)
                     multi = false
                 }
@@ -1073,7 +1206,7 @@ class EditorActivity : Activity() {
 
         private val holdCheck = Runnable {
             if (multi) return@Runnable
-            comparing = true; previewShown?.let { image.setImageBitmap(it) }; detail.visibility = View.GONE; invalidate()
+            comparing = true; previewShown?.let { show(it) }; detail.visibility = View.GONE; invalidate()
         }
 
         private var lastMoveFocus = 0L
