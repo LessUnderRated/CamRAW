@@ -47,12 +47,13 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val rgb: Array<ShortArray>? = null,
     )
 
-    /** [argb]: the 8-bit develop (highlights through the shoulder). [f16] (hdr = true): the same picture as RGBA half
+    /** [argb]: the 8-bit develop (highlights through the shoulder). [f16] (hdr = true, a direct buffer - native memory,
+     *  not the Java heap: 100 MB for a 12 MP frame ran an 8-frame HDR out of the app's 512 MB heap): the same picture as RGBA half
      *  floats, sRGB-encoded but NOT through the shoulder - the highlights above white kept (up to the picture's white
      *  point) for the editor and an Ultra HDR save; [whiteT] = the shoulder's white parameter, so the editor applies the
      *  identical shoulder for the SDR picture. */
     class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "",
-                 val f16: ShortArray? = null, val whiteT: Float = 1f)
+                 val f16: java.nio.ByteBuffer? = null, val whiteT: Float = 1f)
 
     private val pool = Executors.newFixedThreadPool(threads)
     private val nThreads = threads
@@ -886,14 +887,15 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val ow0 = if (half) w / 2 else w; val oh0 = if (half) h / 2 else h
-        val f16 = if (hdr) ShortArray(ow0 * oh0 * 4) else null
+        val f16 = if (hdr) java.nio.ByteBuffer.allocateDirect(ow0 * oh0 * 8).order(java.nio.ByteOrder.nativeOrder()) else null
+        val f16s = f16?.asShortBuffer()                                   // absolute puts: safe from the worker threads
         fun pack(r: Float, gg: Float, b: Float, lg: Float = 1f, idx: Int = -1): Int {
             val gk = g * lg
             var R = (cc[0] * r + cc[1] * gg + cc[2] * b) * gk; var G = (cc[3] * r + cc[4] * gg + cc[5] * b) * gk; var B = (cc[6] * r + cc[7] * gg + cc[8] * b) * gk
-            if (f16 != null && idx >= 0) {
+            if (f16s != null && idx >= 0) {
                 val o = idx * 4
-                f16[o] = android.util.Half.toHalf(encX(R)); f16[o + 1] = android.util.Half.toHalf(encX(G)); f16[o + 2] = android.util.Half.toHalf(encX(B))
-                f16[o + 3] = HALF_ONE
+                f16s.put(o, android.util.Half.toHalf(encX(R))); f16s.put(o + 1, android.util.Half.toHalf(encX(G))); f16s.put(o + 2, android.util.Half.toHalf(encX(B)))
+                f16s.put(o + 3, HALF_ONE)
             }
             // The brightest channel goes through the shoulder and the other two are scaled with it, so the colour keeps
             // its hue and saturation (Lottes "max3"). Clipping each channel at 1 on its own turns bright saturated

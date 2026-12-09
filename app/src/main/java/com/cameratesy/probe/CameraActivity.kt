@@ -1670,7 +1670,13 @@ class CameraActivity : Activity() {
                         if (meterEv != null) AppLog.log(this, String.format(Locale.US, "RAW exposure from the meter: %s EV_render %.2f · EV_capture %.2f · Y_target %.4f%s -> %+.2f EV",
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
-                        dev.develop(inpC, ev, white = dev.whitePoint(st, ev), crop = crop, hdr = true)
+                        val wp = dev.whitePoint(st, ev)
+                        // the half-float copy needs ~100 MB of native memory more: if memory runs out, the 8-bit develop
+                        try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
+                        catch (e: OutOfMemoryError) {
+                            AppLog.log(this, "RAW develop: out of memory with the half-float copy - 8-bit develop instead"); System.gc()
+                            dev.develop(inpC, ev, white = wp, crop = crop, hdr = false)
+                        }
                     }
                     // the half-float develop (highlights above white kept) when there is one, else the 8-bit
                     fun framed(src: Bitmap): Bitmap {

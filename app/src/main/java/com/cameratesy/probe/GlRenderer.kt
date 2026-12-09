@@ -400,17 +400,22 @@ class GlRenderer(private val ctx: Context) {
         pass("final", g, texs, u + mapOf("uGainOut" to 1f), rows)
         val full = readback(g, w, hh)
         val gw = max(1, w / 4); val gh = max(1, hh / 4)
-        val px = IntArray(w * hh); full.getPixels(px, 0, w, 0, 0, w, hh); full.recycle()
+        // four rows at a time (a whole-frame IntArray is 50 MB of Java heap at 12 MP)
+        val px = IntArray(w * 4)
         val a = ByteArray(gw * gh); var any = false
-        for (y in 0 until gh) for (x in 0 until gw) {
-            var sum = 0
-            for (j in 0 until 4) for (i in 0 until 4) {
-                val xx = min(w - 1, x * 4 + i); val yy = min(hh - 1, y * 4 + j)
-                sum += (px[yy * w + xx] shr 16) and 255
+        for (y in 0 until gh) {
+            val y0 = y * 4; val rows = min(4, hh - y0)
+            full.getPixels(px, 0, w, 0, y0, w, rows)
+            for (x in 0 until gw) {
+                var sum = 0; var n = 0
+                for (j in 0 until rows) for (i in 0 until 4) {
+                    val xx = min(w - 1, x * 4 + i); sum += (px[j * w + xx] shr 16) and 255; n++
+                }
+                val v = (sum + n / 2) / n; if (v > 2) any = true
+                a[y * gw + x] = v.toByte()
             }
-            val v = (sum + 8) / 16; if (v > 2) any = true
-            a[y * gw + x] = v.toByte()
         }
+        full.recycle()
         if (!any) return@onGl null
         Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8).apply { copyPixelsFromBuffer(ByteBuffer.wrap(a)) }
     }

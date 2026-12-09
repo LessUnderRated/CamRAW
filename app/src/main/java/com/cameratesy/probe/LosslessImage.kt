@@ -50,12 +50,11 @@ object LosslessImage {
         }
     }
 
-    /** A half-float bitmap (extended sRGB) from RawDevelop.Output.f16 (RGBA halves). */
-    fun f16Bitmap(w: Int, h: Int, f16: ShortArray): Bitmap {
+    /** A half-float bitmap (extended sRGB) from RawDevelop.Output.f16 (a direct buffer of RGBA halves): native memory
+     *  to native memory, nothing on the Java heap. */
+    fun f16Bitmap(w: Int, h: Int, f16: ByteBuffer): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGBA_F16, true, ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
-        val buf = ByteBuffer.allocateDirect(f16.size * 2).order(ByteOrder.nativeOrder())
-        buf.asShortBuffer().put(f16)
-        bmp.copyPixelsFromBuffer(buf)
+        f16.rewind(); bmp.copyPixelsFromBuffer(f16)
         return bmp
     }
 }
