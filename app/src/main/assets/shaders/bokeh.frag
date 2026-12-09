@@ -113,6 +113,7 @@ void main() {
     vec2 FR = frameRes();
     vec2 fieldScale = vec2(FR.x / FR.y, 1.0) / length(vec2(FR.x / FR.y, 1.0));
     vec3 bgC = vec3(0.0), bgW = vec3(0.0), fgC = vec3(0.0), fgW = vec3(0.0), fgA = vec3(0.0);
+    float fgR = 0.0;                 // weighted mean blur radius of the foreground samples (grain bookkeeping)
     float rot = hash(gl_FragCoord.xy + uSeed) * 2.0 * PI;
     float tapArea = PI * R * R / float(uTaps);
     // Each tap stands for ~tapArea pixels: read colour pre-averaged over that footprint so small
@@ -197,6 +198,7 @@ void main() {
             fgC += s.rgb * w;
             fgW += w;
             fgK += w.g * w.g * kl;
+            fgR += w.g * abs(c);
             fgA += w;
         } else {
             float vis = (c > cp + 1.0) ? clamp(abs(cp) - d + 1.0, 0.0, 1.0) : 1.0;
@@ -208,12 +210,23 @@ void main() {
     vec3 bg = mix(cen.rgb, bgC / max(bgW, vec3(1e-8)), step(vec3(1e-8), bgW));
     // a blur under about a pixel is no blur: fade in from the untouched pixel, so pixels just over the tile threshold
     // don't soften visibly next to ones that skipped the gather (seams along tile edges)
-    bg = mix(cen.rgb, bg, smoothstep(0.5, 1.5, abs(cp) + abs(uDisp)));
+    float fade = smoothstep(0.5, 1.5, abs(cp) + abs(uDisp));
+    bg = mix(cen.rgb, bg, fade);
     vec3 fg = fgC / max(fgW, vec3(1e-8));
     vec3 a = clamp(fgA, 0.0, 1.0);
-    // variance of a weighted mean of independent samples: sum w^2 k / (sum w)^2; background and foreground mix by a
+    // GRAIN LEFT (variance share) - what the final pass tops up to the photo's grain:
+    // variance of a weighted mean of independent samples, sum w^2 k / (sum w)^2 ... but the taps are not independent
+    // when the disc is small: 160 taps inside a 1 px disc read the same ~3 pixels (bilinear), and that sum said 2% of the
+    // grain was left where ~25% was. A disc of radius r averages ~pi r^2 pixels, ~pi r^2 / gA independent grain
+    // spots, so at least gA / (gA + pi r^2 area) is left - the same form as a mip texel's kl above.
     float kb = bgW.g > 1e-8 ? bgK / (bgW.g * bgW.g) : 1.0;
     float kf = fgW.g > 1e-8 ? fgK / (fgW.g * fgW.g) : 1.0;
+    float rb = max(abs(cp), 0.5), rf = fgW.g > 1e-8 ? max(fgR / fgW.g, 0.5) : 1.0;
+    kb = max(kb, gA / (gA + PI * rb * rb * areaF));
+    kf = max(kf, gA / (gA + PI * rf * rf * areaF));
+    // ...and the fade from the untouched pixel: its own grain at (1 - fade)^2, the gather's at fade^2, and their
+    // covariance (the pixel's share of the gather, ~kb) twice - measured grain was 1.37x the photo's at blur 0.3-1 px
+    kb = (1.0 - fade) * (1.0 - fade) + fade * fade * kb + 2.0 * fade * (1.0 - fade) * kb;
     float keep = clamp((1.0 - a.g) * (1.0 - a.g) * kb + a.g * a.g * kf, 0.0, 1.0);
     o = vec4(mix(bg, fg, a), keep);
 }

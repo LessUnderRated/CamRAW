@@ -178,10 +178,12 @@ function scene(kind, W, H) {
     // behind (right): the grain left + put back by the final pass should measure the same everywhere
     const id = g.createImageData(W, H); const r = rnd(12345);
     const gauss = () => { let u = 0; for (let i = 0; i < 12; i++) u += r(); return u - 6; };
-    for (let i = 0; i < W * H; i++) { const v = Math.max(0, Math.min(255, Math.round(115 + gauss() * (window.NOISE ? window.NOISE.sd : 8))));
+    const nz = corrNoise(W, H, gauss, window.NOISE ? window.NOISE.sigma || 0 : 0);
+    for (let i = 0; i < W * H; i++) { const v = Math.max(0, Math.min(255, Math.round(115 + nz[i] * (window.NOISE ? window.NOISE.sd : 8))));
       id.data[i * 4] = id.data[i * 4 + 1] = id.data[i * 4 + 2] = v; id.data[i * 4 + 3] = 255; }
     g.putImageData(id, 0, 0);
-    setD((x) => 1 / (1 / 1.5 - 0.55 * Math.max(0, x / W - 0.04))); focus = 1.5;
+    const sl = window.NOISE && window.NOISE.slope !== undefined ? window.NOISE.slope : 0.55;
+    setD((x) => 1 / (1 / 1.5 - sl * Math.max(0, x / W - 0.04))); focus = 1.5;
   } else if (kind === 'chart') {
     const sky = g.createLinearGradient(0, 0, W, 0); sky.addColorStop(0, '#2f6fb7'); sky.addColorStop(1, '#a9cdef'); g.fillStyle = sky; g.fillRect(0, 0, W, 120 * k);
     const pc = ['#735244', '#c29682', '#627a9d', '#576c43', '#8580b1', '#67bdaa', '#d67e2c', '#505ba6', '#c15a63', '#5e3c6c', '#9dbc40', '#e0a32e',
@@ -192,6 +194,17 @@ function scene(kind, W, H) {
   return {cv, inv, focus};
 }
 
+// unit-variance noise, Gaussian-correlated with [sigma] px (NoiseProfile.tile's kernel: weights over sqrt(sum w^2)), wrapping
+function corrNoise(W, H, gauss, sigma) {
+  const a = new Float32Array(W * H); for (let i = 0; i < a.length; i++) a[i] = gauss();
+  if (!(sigma > 0.05)) return a;
+  const R = Math.ceil(3 * sigma), k = []; let s2 = 0;
+  for (let i = -R; i <= R; i++) { const v = Math.exp(-i * i / (2 * sigma * sigma)); k.push(v); s2 += v * v; }
+  const kn = k.map(v => v / Math.sqrt(s2)); const t = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { let s = 0; for (let i = 0; i < kn.length; i++) s += kn[i] * a[y * W + ((x + i - R) % W + W) % W]; t[y * W + x] = s; }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) { let s = 0; for (let i = 0; i < kn.length; i++) s += kn[i] * t[((y + i - R) % H + H) % H * W + x]; a[y * W + x] = s; }
+  return a;
+}
 async function loadPhoto(dir) {
   const m = await (await fetch(dir + '/meta.json')).json();
   const im = new Image(); im.src = dir + '/photo.jpg'; await im.decode();
@@ -248,6 +261,8 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
     uRes: res, uDepthRes: [dw, dh], uDK: p.uDK, uEdge: 80 * p.edges, uSpatial: 0.7 / (p.smooth * p.smooth), uStride: Math.max(1, p.smooth * 1.5),
     uFarClip: p.farClip, uRange: p.range, uFieldSoft: L.fieldPx, uDiffPx: L.diffPx, uFocusD: p.focusD, uCocK: L.cocK, uMaxCoc: L.maxCoc, uStepM: L.stepM, uMinFocus: L.minFocus,
     uHighlights: p.highlights, uExposure: p.exposure, uMatchInv: [1,0,0,0,1,0,0,0,1], uMatchAmt: 0, uPhoneAmt: 0, uPhoneRes: [1, 1], uPhoneCrop: 1}, fu));
+  if (window.NOISE) { gl.bindFramebuffer(gl.FRAMEBUFFER, prep.fb); const pf = new Float32Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, pf);
+    window.COC = Array.from({length: w}, (_, x) => pf[(Math.floor(h / 2) * w + x) * 4 + 3]); }
   mips(prep);
   const tw = Math.ceil(w / 8), th = Math.ceil(h / 8);
   const t1 = target(key + 't1', tw, th, gl.R16F, gl.NEAREST), t2 = target(key + 't2', tw, th, gl.R16F, gl.NEAREST);
@@ -283,7 +298,7 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
   pass('final', fin, [['uBokeh', bok], ['uSrc', prep], ['uBloom', targets.b3], ['uLut', lut], ['uLutBase', img], ['uGrainTex', window.NOISE ? grainTile() : img], ['uFrameSrc', targets.prep], ['uGlowA', targets.ga], ['uGlowB', targets.gb], ['uFrameBok', targets.bok], ['uFrameBright', targets.b1], ['uStats', targets.stats]], Object.assign({
     uAbs: 0, uSimAmt: p.sim ? p.simAmt : 0, uChrome: p.chrome, uChromeBlue: p.chromeBlue, uFlareAmt: 1, uHaze: p.haze, uWarm: p.warm,
     uDistort: L.distortK, uRes: res, uLateral: p.lateral, uBloomAmt: L.bloom, uVignette: L.vignette, uVigNat: L.vigNat, uGrain: Math.min(1, Math.max(0, p.grain - 1)), uSeed: 3.1,
-    uNoiseAmt: window.NOISE ? 1 : 0, uNoiseY: {f: new Array(8).fill(window.NOISE ? window.NOISE.sd / 255 : 0)}, uNoiseC: 0, uSrcPx: 1, uGrainScale: 1 / 512,
+    uNoiseAmt: window.NOISE ? 1 : 0, uNoiseY: new Array(8).fill(window.NOISE ? window.NOISE.sd / 255 : 0), uNoiseC: 0, uSrcPx: 1, uGrainScale: 1 / 512,
     uGrainArea: window.NOISE ? [window.NOISE.area, window.NOISE.area] : [1, 1], uHood: p.hood, uLightGain: 72 * p.highlights, uGhostBlur: Math.min(2 * L.cocK, L.maxCoc),
     uFilterR: ACC.ghost(p.filter), uFilterTint: ACC.tint(p.filter), uFilterVeil: ACC.veil(p.filter)}, fu, (() => { const su = sourceUniforms(window.SOURCES || []); const nb = Math.round(p.blades);
       return {uLightN: su.n, uLight: {v4: su.a}, uLightCol: {v3: su.c}, uStars: L.starAmt, uStarN: L.starN, uStarLen: L.starLen,
@@ -302,8 +317,11 @@ function grainTile() {
   if (GRAIN) return GRAIN;
   const n = 512, d = new Uint8Array(n * n * 4), r = rnd(777);
   const gauss = () => { let u = 0; for (let i = 0; i < 12; i++) u += r(); return u - 6; };
-  for (let i = 0; i < n * n; i++) { for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.max(0, Math.min(255, Math.round(128 + 32 * gauss()))); d[i * 4 + 3] = 255; }
-  GRAIN = tex(n, n, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, d, gl.NEAREST);
+  const f = [0, 1, 2].map(() => corrNoise(n, n, gauss, window.NOISE ? window.NOISE.sigma || 0 : 0));
+  for (let i = 0; i < n * n; i++) { for (let c = 0; c < 3; c++) d[i * 4 + c] = Math.max(0, Math.min(255, Math.round(128 + 32 * f[c][i]))); d[i * 4 + 3] = 255; }
+  GRAIN = tex(n, n, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, d, gl.LINEAR_MIPMAP_LINEAR);     // as GlRenderer.setNoise
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+  gl.generateMipmap(gl.TEXTURE_2D);
   return GRAIN;
 }
 function toUrl(r) {
