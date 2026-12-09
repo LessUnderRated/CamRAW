@@ -97,6 +97,12 @@ class EditorActivity : Activity() {
      *  full-resolution photo at screen density and laid over it (placed by [detailRect], in preview-bitmap pixels). */
     private lateinit var detail: ImageView
     private var detailRect: RectF? = null
+    companion object {
+        /** save formats; the intent extra (the camera's HEIF mode) overrides the saved choice for one photo */
+        const val EXTRA_SAVE_FMT = "saveFmt"
+        const val FMT_UHDR = "uhdr"; const val FMT_JPEG = "jpeg"; const val FMT_HEIC_HLG = "heic_hlg"; const val FMT_HEIC_SDR = "heic_sdr"
+    }
+
     private lateinit var overlay: Overlay
     private lateinit var backdrop: ImageView
     private lateinit var spinner: ProgressBar
@@ -112,6 +118,7 @@ class EditorActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lenses = Lens.loadAll(this)
         buildUi()
+        updateHdrView()
         val uri = intent.data ?: run { finish(); return }
         phoneEq = intent.getFloatExtra("phoneEq", 0f)
         linear = intent.getBooleanExtra("linear", false)
@@ -307,7 +314,7 @@ class EditorActivity : Activity() {
             if (r == null || l == null) { synchronized(renderLock) { renderRunning = false }; return }
             try {
                 val taps = interactiveTaps()
-                val f = r.render(l, params.copy(), phoneEq, taps)
+                val f = r.render(l, params.copy(), phoneEq, taps, gain = hdrView)
                 lastRenderMs = f.ms
                 if (taps == fullTaps && params.view == 0) fullMs = f.ms
                 ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); overlay.invalidate(); if (taps == fullTaps) scheduleDetail() }
@@ -330,7 +337,7 @@ class EditorActivity : Activity() {
             try {
                 val r = renderer; val l = lens
                 if (r != null && l != null) {
-                    val f = r.render(l, params.copy(), phoneEq, fullTaps)
+                    val f = r.render(l, params.copy(), phoneEq, fullTaps, gain = hdrView)
                     if (params.view == 0) fullMs = f.ms
                     renderInfo(f.bitmap, fullTaps)
                     synchronized(renderLock) { if (generation == gen) ui.post { lastFrame = f.bitmap; if (!comparing) image.setImageBitmap(f.bitmap); scheduleDetail() } }
@@ -346,25 +353,28 @@ class EditorActivity : Activity() {
         if (merging) { setPill("Still merging — one moment"); return }
         val r = renderer ?: return; val l = lens ?: return; val f = full ?: return; val pv = preview ?: return
         spinner.visibility = View.VISIBLE
+        val fmt = saveFmt()
         work.execute {
             try {
                 r.setImage(f)
                 val t0 = System.currentTimeMillis()
                 val out = r.render(l, params.copy(), phoneEq, 384, strips = true).bitmap
+                var note = ""
+                if (fmt == FMT_HEIC_HLG || fmt == FMT_HEIC_SDR) {
+                    val heic = try { saveHeic(r, l, out.width, out.height, if (fmt == FMT_HEIC_HLG) Heif10.Tf.HLG else Heif10.Tf.SDR) }
+                        catch (t: Throwable) { AppLog.log(this, "10-bit HEIC failed: $t"); setPill("10-bit HEIC failed (${t.message}) — saving Ultra HDR JPEG instead"); null }
+                    if (heic != null) {
+                        r.trim(); r.setImage(pv)
+                        AppLog.log(this, "Saved ${out.width}x${out.height} 10-bit HEIC $heic in ${System.currentTimeMillis() - t0} ms")
+                        ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC (${if (fmt == FMT_HEIC_HLG) "HLG HDR" else "SDR"}) to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
+                        return@execute
+                    }
+                }
                 // ULTRA HDR: the same JPEG plus a gain map (Android 14+): HDR screens show the highlights the SDR picture
                 // compressed - the RAW develop's headroom, bright lights, bloom and flare - other viewers the plain JPEG
-                var hdrNote = ""
-                if (saveHdr() && android.os.Build.VERSION.SDK_INT >= 34) {
+                if (fmt != FMT_JPEG && android.os.Build.VERSION.SDK_INT >= 34) {
                     val gm = try { r.renderGainmap() } catch (t: Throwable) { AppLog.log(this, "Gain map failed: ${t.message}"); null }
-                    if (gm != null) {
-                        val H = GlRenderer.HDR_MAX
-                        out.gainmap = android.graphics.Gainmap(gm).apply {
-                            setRatioMin(1f, 1f, 1f); setRatioMax(H, H, H); setGamma(1f, 1f, 1f)
-                            setEpsilonSdr(0f, 0f, 0f); setEpsilonHdr(0f, 0f, 0f)
-                            setMinDisplayRatioForHdrTransition(1f); setDisplayRatioForFullHdr(H)
-                        }
-                        hdrNote = " (Ultra HDR)"
-                    } else hdrNote = " (nothing over white: plain JPEG)"
+                    if (gm != null) { GlRenderer.withGainmap(out, gm); note = " (Ultra HDR)" } else note = " (nothing over white: plain JPEG)"
                 }
                 r.trim(); r.setImage(pv)
                 val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
@@ -373,8 +383,8 @@ class EditorActivity : Activity() {
                     put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
                 })!!
                 contentResolver.openOutputStream(uri)!!.use { out.compress(Bitmap.CompressFormat.JPEG, 97, it) }
-                AppLog.log(this, "Saved ${out.width}x${out.height}$hdrNote in ${System.currentTimeMillis() - t0} ms")
-                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved$hdrNote to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
+                AppLog.log(this, "Saved ${out.width}x${out.height}$note in ${System.currentTimeMillis() - t0} ms")
+                ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved$note to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
             } catch (t: Throwable) {
                 ui.post { spinner.visibility = View.GONE }; setPill("Save failed: ${t.message}")
                 try { r.trim(); r.setImage(pv) } catch (_: Throwable) {}
@@ -382,17 +392,70 @@ class EditorActivity : Activity() {
         }
     }
 
-    /** Save format (long press on Save): Ultra HDR JPEG (default where supported) or plain JPEG. */
-    private fun saveHdr() = getSharedPreferences("camraw", MODE_PRIVATE).getBoolean("saveHdr", android.os.Build.VERSION.SDK_INT >= 34)
+    /**
+     * 10-BIT HEIC of the picture [r] just rendered at full size: the final pass again in half float (Heif10: P010 ->
+     * HEVC Main 10 -> HEIF). Work thread. Returns the encoder note, or throws (the caller falls back to Ultra HDR JPEG).
+     */
+    private fun saveHeic(r: GlRenderer, l: Lens, rw: Int, rh: Int, tf: Heif10.Tf): String {
+        val w = rw and 1.inv(); val h = rh and 1.inv()
+        val why = StringBuilder()
+        val codec = Heif10.pick(w, h, why) ?: run {
+            AppLog.log(this, "10-bit HEIC: no encoder with P010 input and HEVC Main 10:\n$why")
+            error("no 10-bit HEVC encoder on this phone")
+        }
+        AppLog.log(this, "10-bit HEIC encoders:\n$why→ ${codec.name}")
+        val p010 = Heif10.P010(w, h, tf)
+        val t0 = System.currentTimeMillis()
+        check(r.renderHdr16 { y0, n, data -> p010.put(y0, n, rw, data) }) { "nothing rendered" }
+        val t1 = System.currentTimeMillis()
+        val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.heic"
+        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/heic")
+            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
+        })!!
+        try {
+            val note = contentResolver.openFileDescriptor(uri, "rw")!!.use { Heif10.write(it.fileDescriptor, p010, codec) }
+            return "$note · convert ${t1 - t0} ms, encode ${System.currentTimeMillis() - t1} ms"
+        } catch (t: Throwable) {
+            try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+            throw t
+        }
+    }
+
+    /** Save format (long press on Save, or the camera's HEIF mode for this photo). */
+    private fun saveFmt(): String {
+        intent.getStringExtra(EXTRA_SAVE_FMT)?.let { return it }
+        val sp = getSharedPreferences("camraw", MODE_PRIVATE)
+        return sp.getString("saveFmt", null) ?: if (sp.getBoolean("saveHdr", android.os.Build.VERSION.SDK_INT >= 34)) FMT_UHDR else FMT_JPEG
+    }
+
+    /** The viewer shows what the save will look like on this screen: HDR (gain map on every render) for HDR formats. */
+    @Volatile private var hdrView = false
+    private fun updateHdrView() {
+        val f = saveFmt()
+        hdrView = android.os.Build.VERSION.SDK_INT >= 34 && (f == FMT_UHDR || f == FMT_HEIC_HLG)
+        // per the Ultra HDR display guide, the window asks for HDR only while HDR is shown (saves power otherwise)
+        window.colorMode = if (hdrView) android.content.pm.ActivityInfo.COLOR_MODE_HDR else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+    }
+
     private fun saveFormatDialog() {
         val hdrOk = android.os.Build.VERSION.SDK_INT >= 34
-        val items = arrayOf("Ultra HDR JPEG" + (if (hdrOk) "" else " (needs Android 14)"), "JPEG")
+        val fmts = listOf(FMT_UHDR, FMT_JPEG, FMT_HEIC_HLG, FMT_HEIC_SDR)
+        val items = arrayOf("Ultra HDR JPEG" + (if (hdrOk) "" else " (needs Android 14)"), "JPEG",
+            "10-bit HEIC · HLG HDR (experimental)", "10-bit HEIC · SDR (experimental)")
         android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Save as")
-            .setSingleChoiceItems(items, if (saveHdr() && hdrOk) 0 else 1) { d, i ->
-                getSharedPreferences("camraw", MODE_PRIVATE).edit().putBoolean("saveHdr", i == 0 && hdrOk).apply(); d.dismiss()
-                Toast.makeText(this, if (i == 0 && hdrOk) "Ultra HDR: HDR screens show the brighter highlights; a normal JPEG everywhere else"
-                    else "Plain JPEG", Toast.LENGTH_SHORT).show()
+            .setSingleChoiceItems(items, fmts.indexOf(saveFmt()).coerceAtLeast(0)) { d, i ->
+                val f = if (fmts[i] == FMT_UHDR && !hdrOk) FMT_JPEG else fmts[i]
+                getSharedPreferences("camraw", MODE_PRIVATE).edit().putString("saveFmt", f).apply()
+                intent.removeExtra(EXTRA_SAVE_FMT)
+                d.dismiss()
+                updateHdrView(); requestRender()
+                Toast.makeText(this, when (f) {
+                    FMT_UHDR -> "Ultra HDR: HDR screens show the brighter highlights; a normal JPEG everywhere else"
+                    FMT_HEIC_HLG -> "10-bit HEIC, HLG HDR (BT.2100): the same HDR as Ultra HDR, in 10 bits"
+                    FMT_HEIC_SDR -> "10-bit HEIC, standard range: smoother gradients than JPEG"
+                    else -> "Plain JPEG" }, Toast.LENGTH_SHORT).show()
             }
             .show()
     }
@@ -882,7 +945,7 @@ class EditorActivity : Activity() {
                 val k = min(1f, min(want, 2560f) / crop.width)
                 if (k < 0.98f) crop = Bitmap.createScaledBitmap(crop, max(8, (crop.width * k).toInt()), max(8, (crop.height * k).toInt()), true)
                 val fr = floatArrayOf(x0.toFloat() / fo.width, y0.toFloat() / fo.height, (x1 - x0).toFloat() / fo.width, (y1 - y0).toFloat() / fo.height)
-                val out = r.renderCrop(l, params.copy(), phoneEq, crop, fr, fullTaps).bitmap
+                val out = r.renderCrop(l, params.copy(), phoneEq, crop, fr, fullTaps, gain = hdrView).bitmap
                 val rect = RectF(fr[0] * pvW, fr[1] * pvH, (fr[0] + fr[2]) * pvW, (fr[1] + fr[3]) * pvH)
                 ui.post {
                     val same = synchronized(renderLock) { generation == gen }

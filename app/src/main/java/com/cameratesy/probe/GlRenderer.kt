@@ -242,7 +242,7 @@ class GlRenderer(private val ctx: Context) {
     class Frame(val bitmap: Bitmap, val ms: Long, val cocK: Float)
 
     /** Render the current photo with [lens]/[p]. [taps] controls quality; [strips] splits heavy passes. */
-    fun render(lens: Lens, p: LensParams, phoneEq: Float, taps: Int, strips: Boolean = false): Frame = onGl {
+    fun render(lens: Lens, p: LensParams, phoneEq: Float, taps: Int, strips: Boolean = false, gain: Boolean = false): Frame = onGl {
         val img = image ?: error("no image"); val dep = depth ?: error("no depth"); val gd = guide!!; val dm = depthMap!!
         val t0 = System.nanoTime()
         val w = img.w; val hh = img.h
@@ -260,7 +260,10 @@ class GlRenderer(private val ctx: Context) {
             return@onGl Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
         }
         val fin = pipeline("", img, lens, p, L, null, floatArrayOf(w.toFloat(), hh.toFloat()), taps, rows, true)
-        Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+        lastFinal = pipeFinal
+        val bmp = readback(fin, w, hh)
+        if (gain) gainmapOf(pipeFinal!!, w, hh)?.let { withGainmap(bmp, it) }
+        Frame(bmp, (System.nanoTime() - t0) / 1_000_000, L.cocK)
     }
 
     /**
@@ -269,7 +272,7 @@ class GlRenderer(private val ctx: Context) {
      * swirl, cat's eye, field softness) as in the whole frame; bloom and flare from the last full render. Call render()
      * first with the same settings.
      */
-    fun renderCrop(lens: Lens, p: LensParams, phoneEq: Float, crop: Bitmap, frame: FloatArray, taps: Int): Frame = onGl {
+    fun renderCrop(lens: Lens, p: LensParams, phoneEq: Float, crop: Bitmap, frame: FloatArray, taps: Int, gain: Boolean = false): Frame = onGl {
         val t0 = System.nanoTime()
         val img = upload(crop)
         try {
@@ -277,7 +280,9 @@ class GlRenderer(private val ctx: Context) {
             val fr = floatArrayOf(w / frame[2], hh / frame[3])
             val L = LensMath.uniforms(lens, p, phoneEq, Math.round(max(fr[0], fr[1])))
             val fin = pipeline("crop_", img, lens, p, L, frame, fr, taps, 192, false)
-            Frame(readback(fin, w, hh), (System.nanoTime() - t0) / 1_000_000, L.cocK)
+            val bmp = readback(fin, w, hh)
+            if (gain) gainmapOf(pipeFinal!!, w, hh)?.let { withGainmap(bmp, it) }
+            Frame(bmp, (System.nanoTime() - t0) / 1_000_000, L.cocK)
         } finally { del(img) }
     }
 
@@ -350,7 +355,7 @@ class GlRenderer(private val ctx: Context) {
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
             "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteT, "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
         pass("final", fin, finTex, finU, rows)
-        lastFinal = Triple(finTex, finU, rows)
+        pipeFinal = Triple(finTex, finU, rows)
         return fin
     }
 
@@ -386,7 +391,9 @@ class GlRenderer(private val ctx: Context) {
     }
     private var mipFb = 0
 
+    /** The final pass' inputs of the last [render] (whole frame) and of the last [pipeline] run (frame or zoom crop). */
     private var lastFinal: Triple<List<Pair<String, Tex>>, Map<String, Any>, Int>? = null
+    private var pipeFinal: Triple<List<Pair<String, Tex>>, Map<String, Any>, Int>? = null
 
     /**
      * ULTRA HDR gain map for the picture just rendered by [render] (same settings): the final pass again with uGainOut,
@@ -394,8 +401,13 @@ class GlRenderer(private val ctx: Context) {
      * ALPHA_8 bitmap - log2(HDR / SDR) / log2(HDR_MAX). Null if nothing over white (no gain map worth writing).
      */
     fun renderGainmap(): Bitmap? = onGl {
-        val (texs, u, rows) = lastFinal ?: return@onGl null
+        val fin = lastFinal ?: return@onGl null
         val w = image?.w ?: return@onGl null; val hh = image?.h ?: return@onGl null
+        gainmapOf(fin, w, hh)
+    }
+
+    private fun gainmapOf(fin: Triple<List<Pair<String, Tex>>, Map<String, Any>, Int>, w: Int, hh: Int): Bitmap? {
+        val (texs, u, rows) = fin
         val g = target("gainmap", w, hh, GL_RGBA8, GL_NEAREST)
         pass("final", g, texs, u + mapOf("uGainOut" to 1f), rows)
         val full = readback(g, w, hh)
@@ -404,11 +416,11 @@ class GlRenderer(private val ctx: Context) {
         val px = IntArray(w * 4)
         val a = ByteArray(gw * gh); var any = false
         for (y in 0 until gh) {
-            val y0 = y * 4; val rows = min(4, hh - y0)
-            full.getPixels(px, 0, w, 0, y0, w, rows)
+            val y0 = y * 4; val rr = min(4, hh - y0)
+            full.getPixels(px, 0, w, 0, y0, w, rr)
             for (x in 0 until gw) {
                 var sum = 0; var n = 0
-                for (j in 0 until rows) for (i in 0 until 4) {
+                for (j in 0 until rr) for (i in 0 until 4) {
                     val xx = min(w - 1, x * 4 + i); sum += (px[j * w + xx] shr 16) and 255; n++
                 }
                 val v = (sum + n / 2) / n; if (v > 2) any = true
@@ -416,8 +428,36 @@ class GlRenderer(private val ctx: Context) {
             }
         }
         full.recycle()
-        if (!any) return@onGl null
-        Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8).apply { copyPixelsFromBuffer(ByteBuffer.wrap(a)) }
+        if (!any) return null
+        return Bitmap.createBitmap(gw, gh, Bitmap.Config.ALPHA_8).apply { copyPixelsFromBuffer(ByteBuffer.wrap(a)) }
+    }
+
+    /**
+     * 10-bit output of the picture just rendered by [render]: the final pass again into a half-float target (uGainOut 2:
+     * the SDR picture undithered, sRGB-encoded, and the HDR / SDR ratio in alpha), read back [STRIP] rows at a time as
+     * RGBA floats and handed to [sink] (first row, row count, data). Returns false if there is nothing to render.
+     */
+    fun renderHdr16(sink: (y0: Int, rows: Int, data: java.nio.FloatBuffer) -> Unit): Boolean = onGl {
+        val (texs, u, rows) = lastFinal ?: return@onGl false
+        val w = image?.w ?: return@onGl false; val hh = image?.h ?: return@onGl false
+        val t = target("hdr16", w, hh, GL_RGBA16F, GL_NEAREST)
+        pass("final", t, texs, u + mapOf("uGainOut" to 2f), rows)
+        val buf = ByteBuffer.allocateDirect(w * STRIP * 16).order(ByteOrder.nativeOrder())
+        val fb = buf.asFloatBuffer()
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo)
+        var y = 0
+        while (y < hh) {
+            val n = min(STRIP, hh - y)
+            buf.clear()
+            glReadPixels(0, y, w, n, GL_RGBA, GL_FLOAT, buf)
+            val err = glGetError()
+            check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)} reading the half-float picture" }
+            fb.clear(); fb.limit(w * n * 4)
+            sink(y, n, fb)
+            y += n
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        true
     }
 
     /** BLOOM's glow: [src] (mipmapped, long side [srcLong] px) blurred into [a] (sigma 1% of the long side) and [b] (2.5%)
@@ -462,6 +502,19 @@ class GlRenderer(private val ctx: Context) {
         /** Largest HDR / SDR ratio written into an Ultra HDR gain map (2 stops: bright lights and the highlights the
          *  shoulder compressed, without flattening the SDR picture's look). */
         const val HDR_MAX = 4f
+        /** rows per half-float read-back strip (renderHdr16); even, so 4:2:0 chroma pairs never straddle strips */
+        const val STRIP = 64
+
+        /** Attach an Ultra HDR gain map ([gm]: ALPHA_8, log2(HDR / SDR) / log2(HDR_MAX)) to [b]; Android 14+, else nothing. */
+        fun withGainmap(b: Bitmap, gm: Bitmap) {
+            if (android.os.Build.VERSION.SDK_INT < 34) return
+            val H = HDR_MAX
+            b.gainmap = android.graphics.Gainmap(gm).apply {
+                setRatioMin(1f, 1f, 1f); setRatioMax(H, H, H); setGamma(1f, 1f, 1f)
+                setEpsilonSdr(0f, 0f, 0f); setEpsilonHdr(0f, 0f, 0f)
+                setMinDisplayRatioForHdrTransition(1f); setDisplayRatioForFullHdr(H)
+            }
+        }
         const val GLOW_STEP_A = 0.9f
         const val GLOW_STEP_B = 2.06f
         private const val GRAIN_N = 512

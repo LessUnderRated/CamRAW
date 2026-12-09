@@ -68,7 +68,9 @@ class CameraActivity : Activity() {
         const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
         /** METER: one RAW frame with its light map; metering is chosen in the editor afterwards. The live meter runs only here. */
         const val MODE_METER = 3
-        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER")
+        /** HEIF: as HDR (RAW burst merged), and the editor saves the photo as 10-bit HEIC (HLG HDR; experimental) */
+        const val MODE_HEIF = 4
+        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HEIF")
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
         const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6
         /** HDR burst at most this many frames (the GPU merge takes up to 8) */
@@ -117,7 +119,8 @@ class CameraActivity : Activity() {
     // ---- multi-frame (HDR+-style) capture: a burst of identical under-exposed YUV frames, aligned + merged (BurstMerge)
     private var yuvReader: ImageReader? = null
     private var mode = MODE_HDR                // user setting (pill): HDR+ burst / single JPEG / RAW (linear develop)
-    private val burstOn get() = mode == MODE_HDR
+    private val burstOn get() = hdrLike
+    private val hdrLike get() = mode == MODE_HDR || mode == MODE_HEIF
     // ---- RAW mode: RAW_SENSOR + the phone's JPEG of the same frame -> RawDevelop (linear) -> absolute Fuji LUTs in the editor
     private var rawReader: ImageReader? = null
     // Ultra-wide in the RAW modes. A logical RAW stream pins the logical camera to its main sensor (AOSP multi-camera:
@@ -439,9 +442,9 @@ class CameraActivity : Activity() {
             setOnClickListener { takePicture() }
         }
         val probe = pill("HDR", 13f) {
-            mode = (mode + 1) % 4; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
+            mode = (mode + 1) % MODE_NAMES.size; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
             toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · RAW with the live light meter on")[mode])
+                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC (HLG HDR) · experimental")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -802,7 +805,7 @@ class CameraActivity : Activity() {
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
-        val rawMode = (mode == MODE_RAW || mode == MODE_HDR || mode == MODE_METER) && camId !in rawRefused
+        val rawMode = (mode == MODE_RAW || hdrLike || mode == MODE_METER) && camId !in rawRefused
         rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
@@ -824,7 +827,7 @@ class CameraActivity : Activity() {
         if (confKind == 2) Unit
         else if (confKind == 1) {
             val lensName = if (zoom < 1f) "Ultra-wide" else "Telephoto"
-            toast(if (mode == MODE_HDR) "$lensName: no RAW on this phone — HDR from processed frames" else "$lensName: no RAW on this phone — single shot")
+            toast(if (hdrLike) "$lensName: no RAW on this phone — HDR from processed frames" else "$lensName: no RAW on this phone — single shot")
         } else if (rawMode && rr != null) {
             val rb = base + OutputConfiguration(rr.surface)
             if (supported(rb)) { base = rb; rawSession = true } else if (mode == MODE_RAW) toast("RAW not supported here — single shot")
@@ -845,7 +848,7 @@ class CameraActivity : Activity() {
                 toast("Camera session failed")
             }
         }
-        AppLog.log(this, "Session · mode ${MODE_NAMES[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (mode == MODE_HDR) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
+        AppLog.log(this, "Session · mode ${MODE_NAMES[mode]} · zoom ${"%.2f".format(zoom)} · " + "camera $camId · " + when { rawSession -> (if (rawPhys != null) "RAW from tele physical $rawPhys" + (if (previewPhys != null) " · viewfinder from it too" else " · viewfinder from the logical camera") else "RAW output") + (if (hdrLike) " (HDR merges RAW frames)" else ""); burstSession -> "YUV burst (no RAW here: processed-frame HDR+)"; else -> "JPEG only" })
         var cfg = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, if (lb != null) base + OutputConfiguration(lb) else base, exec, cb)
         if (lb != null && !(try { d.isSessionConfigurationSupported(cfg) } catch (_: Throwable) { true })) {
             liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }
@@ -1142,7 +1145,7 @@ class CameraActivity : Activity() {
         if (targetFor(z).id != camId || (camId == logicalId && sessionKind(z) != confKind)) ui.postDelayed(reconfigure, 350)
     }
 
-    private fun rawModeOn() = mode == MODE_RAW || mode == MODE_HDR || mode == MODE_METER
+    private fun rawModeOn() = mode == MODE_RAW || hdrLike || mode == MODE_METER
     /** The camera for zoom [z]: in the RAW modes the lens whose own 1x is the largest at or below [z]; else the logical. */
     private fun targetFor(z: Float): CamOpt {
         if (!rawModeOn()) return logicalOpt
@@ -1297,7 +1300,7 @@ class CameraActivity : Activity() {
     private fun takePicture() {
         Shared.meterShot = null
         if (burstSession) { takeBurst(); return }
-        if (rawSession) { if (mode == MODE_HDR) waitSteady { takeRaw(true) } else takeRaw(false); return }
+        if (rawSession) { if (hdrLike) waitSteady { takeRaw(true) } else takeRaw(false); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
         AppLog.log(this, String.format(Locale.US, "SINGLE capture · zoom %.2f · preview AE %.2f ms ISO %d · live clip %.2f%%", zoom, lastExp / 1e6, lastIso, (live?.clipFrac ?: 0f) * 100))
         val eq = baseEq * zoom
@@ -2213,7 +2216,8 @@ class CameraActivity : Activity() {
     private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false) {
         if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
-            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true) }
+            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true)
+                if (mode == MODE_HEIF) putExtra(EditorActivity.EXTRA_SAVE_FMT, EditorActivity.FMT_HEIC_HLG) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 

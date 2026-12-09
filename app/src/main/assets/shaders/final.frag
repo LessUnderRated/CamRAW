@@ -13,7 +13,8 @@ uniform float uFilterVeil;       // FILTER veiling glare, share of the mean scen
 uniform float uGhostBlur;        // ghost defocus radius in frame px: 2 x CoC at infinity
 uniform float uHood;             // 1 hood on, 0 off
 uniform float uWhiteT;          // RAW: the develop's shoulder white (RawDevelop.Output.whiteT, t-space); 1 = identity up to white
-uniform float uGainOut;         // 1: write the Ultra HDR gain map (log2 of HDR / SDR over log2 uHdrMax) instead of the picture
+uniform float uGainOut;         // 1: write the Ultra HDR gain map (log2 of HDR / SDR over log2 uHdrMax) instead of the picture;
+                                // 2: the picture undithered (RGBA16F target, 10-bit HEIC) with the linear HDR / SDR ratio in alpha
 uniform float uHdrMax;          // largest HDR / SDR ratio in the gain map
 uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (72 x highlights, as prep.frag)
 uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
@@ -459,10 +460,10 @@ void main() {
     // WARMTH: + a blue cut like yellowed (thoriated) glass, 1 = (1, 0.97, 0.8) ~ +40 mired; - the opposite
     col *= uWarm >= 0.0 ? vec3(1.0, 1.0 - 0.03 * uWarm, 1.0 - 0.2 * uWarm) : vec3(1.0 + 0.2 * uWarm, 1.0 + 0.03 * uWarm, 1.0);
     vec3 sdr = uAbs > 0.5 ? rawShoulder(col) : shoulder(col);
-    if (uGainOut > 0.5) {
-        // ULTRA HDR gain map: how much brighter than the SDR picture the scene is here (highlights the shoulder
-        // compressed, boosted lights, bloom, flare), log-encoded 0..1 over 1..uHdrMax (Gainmap ratioMin 1, gamma 1)
-        float gain = clamp(lumaL(max(col, vec3(0.0))) / max(lumaL(sdr), 1e-4), 1.0, uHdrMax);
+    // ULTRA HDR gain map: how much brighter than the SDR picture the scene is here (highlights the shoulder
+    // compressed, boosted lights, bloom, flare), log-encoded 0..1 over 1..uHdrMax (Gainmap ratioMin 1, gamma 1)
+    float gain = clamp(lumaL(max(col, vec3(0.0))) / max(lumaL(sdr), 1e-4), 1.0, uHdrMax);
+    if (uGainOut > 0.5 && uGainOut < 1.5) {
         o = vec4(vec3(log2(gain) / log2(uHdrMax)), 1.0);
         return;
     }
@@ -478,6 +479,9 @@ void main() {
         if (uSimAmt > 0.001) s = mix(s, lut(s), uSimAmt);
     }
     if (uGrain > 0.001) s += filmGrain(fu, FR, s);
+    // 10-bit output: the finished SDR picture (sRGB-encoded) without the 8-bit dither, and the same HDR / SDR ratio the
+    // Ultra HDR gain map carries (unquantised), so HDR = linear(s) * gain - the look identical to the Ultra HDR save
+    if (uGainOut > 1.5) { o = vec4(clamp(s, 0.0, 1.0), gain); return; }
     // DITHER: triangular (TPDF) noise of +-1 code value before the 8-bit target, so faint smooth gradients - a ghost's
     // soft rim, glow, haze on a dark sky - don't quantise into visible contour steps (as Unity's final pass dithers)
     vec2 dq = gl_FragCoord.xy + fract(uSeed * 7.31) * 113.0;
