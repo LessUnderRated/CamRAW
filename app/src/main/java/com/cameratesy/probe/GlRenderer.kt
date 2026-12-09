@@ -132,10 +132,12 @@ class GlRenderer(private val ctx: Context) {
         val id = newTex(bmp.width, bmp.height, GL_LINEAR)
         if (bmp.config == Bitmap.Config.RGBA_F16) {
             // the half-float RAW develop (extended sRGB, highlights above 1): uploaded as is, 16-bit float
-            val buf = ByteBuffer.allocateDirect(bmp.byteCount).order(ByteOrder.nativeOrder())
-            bmp.copyPixelsToBuffer(buf); buf.rewind()
-            glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, bmp.width, bmp.height, 0, GL_RGBA, GL_HALF_FLOAT, buf)
+            val buf = NativeMem.alloc(bmp.byteCount, "upload")
+            try {
+                bmp.copyPixelsToBuffer(buf); buf.rewind()
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, bmp.width, bmp.height, 0, GL_RGBA, GL_HALF_FLOAT, buf)
+            } finally { NativeMem.free(buf) }
         } else GLUtils.texImage2D(GL_TEXTURE_2D, 0, bmp, 0)
         return Tex(id, bmp.width, bmp.height)
     }
@@ -484,12 +486,14 @@ class GlRenderer(private val ctx: Context) {
     }
 
     private fun readback(fin: Tex, w: Int, hh: Int): Bitmap {
-        val buf = ByteBuffer.allocateDirect(w * hh * 4).order(ByteOrder.nativeOrder())
-        glBindFramebuffer(GL_FRAMEBUFFER, fin.fbo)
-        glReadPixels(0, 0, w, hh, GL_RGBA, GL_UNSIGNED_BYTE, buf)
-        val err = glGetError()
-        check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)}" }
-        return Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
+        val buf = NativeMem.alloc(w * hh * 4, "readback")       // 50 MB at 12 MP: off the Java heap
+        try {
+            glBindFramebuffer(GL_FRAMEBUFFER, fin.fbo)
+            glReadPixels(0, 0, w, hh, GL_RGBA, GL_UNSIGNED_BYTE, buf)
+            val err = glGetError()
+            check(err == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(err)}" }
+            return Bitmap.createBitmap(w, hh, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
+        } finally { NativeMem.free(buf) }
     }
 
     companion object {

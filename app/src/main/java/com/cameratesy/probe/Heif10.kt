@@ -32,8 +32,10 @@ import kotlin.math.sqrt
  *  - HLG: BT.2100 HLG, BT.2020 primaries, limited range. HDR = linear(SDR picture) x the gain map's ratio (the same
  *    HDR the Ultra HDR save carries), SDR white placed at 203 cd/m2 = HLG 75 % (ITU-R BT.2408) of a 1000 cd/m2
  *    display, through BT.2100's inverse OOTF (system gamma 1.2) and the HLG OETF.
- *  - SDR: the finished sRGB picture as BT.601 Y'CbCr, full range - what JFIF, camera HEICs and HeifWriter use, and
- *    what Android's decoder assumes: 4x finer steps than JPEG, shown exactly as the editor shows it.
+ *  - SDR: the finished sRGB picture, as BT.2020-matrix Y'CbCr, limited range: what Android's 10-bit converter falls
+ *    back to (ColorConverter::getMatrix: P010 with unspecified aspects -> BT2020_LTD_10BIT), so the picture decodes the
+ *    same whether or not the colour tags reach it. Full-range BT.601 (v0.91) came out with stretched contrast and reds
+ *    ~1.2x too saturated: the tags didn't reach the converter. 4x finer steps than JPEG.
  *
  * Android shows HLG wrong: its HEIF decoder (frameworks/av HeifDecoderImpl -> Skia SkHeifCodec) hands Skia only an
  * ICC profile for colour, never the nclx HLG / BT.2020 tag, and MediaMuxer writes no ICC into HEIF (MPEG4Writer's
@@ -44,7 +46,7 @@ object Heif10 {
 
     const val TILE = 512
 
-    class Codec(val name: String, val mime: String, val hw: Boolean)
+    class Codec(val name: String, val mime: String, val hw: Boolean, val cq: Boolean = false)
 
     /** The encoder to use for [w] x [h], or null with the reason in [why]. */
     fun pick(w: Int, h: Int, why: StringBuilder? = null): Codec? {
@@ -57,10 +59,12 @@ object Heif10 {
                 val main10 = caps.profileLevels.any { it.profile == CodecProfileLevel.HEVCProfileMain10 }
                 val size = if (mime == MediaFormat.MIMETYPE_IMAGE_ANDROID_HEIC) caps.videoCapabilities.isSizeSupported(w, h)
                     else caps.videoCapabilities.isSizeSupported(TILE, TILE)
-                why?.append("${info.name} ($mime): P010 $p010, Main10 $main10, size $size\n")
+                why?.append("${info.name} ($mime): P010 $p010, Main10 $main10, size $size, CQ ${caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ)}\n")
                 if (!p010 || !main10 || !size) continue
-                val c = Codec(info.name, mime, info.isHardwareAccelerated)
-                if (best == null || (c.hw && !best.hw)) best = c
+                val cq = caps.encoderCapabilities.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ)
+                val c = Codec(info.name, mime, info.isHardwareAccelerated, cq)
+                // constant quality first (as HeifWriter's encoder pick), then hardware
+                if (best == null || (c.cq && !best.cq) || (c.cq == best.cq && c.hw && !best.hw)) best = c
             }
             if (best != null) return best
         }
@@ -72,7 +76,8 @@ object Heif10 {
      * value in the top 10 bits) in [dst] (w * h * 3 bytes, w and h even).
      */
     class P010(val w: Int, val h: Int, val tf: Tf) {
-        val buf: ByteBuffer = ByteBuffer.allocateDirect(w * h * 3).order(ByteOrder.LITTLE_ENDIAN)
+        val buf: ByteBuffer = NativeMem.alloc(w * h * 3, "p010").order(ByteOrder.LITTLE_ENDIAN)
+        fun release() = NativeMem.free(buf)
         private val cOff = w * h * 2
         private val lut = FloatArray(4097) { srgbToLinear(it / 4096f) }
 
@@ -103,8 +108,8 @@ object Heif10 {
         private fun encode(r: Float, g: Float, b: Float, gain: Float, k: Int, yv: FloatArray, cb: FloatArray, cr: FloatArray) {
             if (tf == Tf.SDR) {
                 val rr = r.coerceIn(0f, 1f); val gg = g.coerceIn(0f, 1f); val bb = b.coerceIn(0f, 1f)
-                val yy = 0.299f * rr + 0.587f * gg + 0.114f * bb
-                yv[k] = 1023f * yy; cb[k] = 1023f * (bb - yy) / 1.772f + 512f; cr[k] = 1023f * (rr - yy) / 1.402f + 512f
+                val yy = 0.2627f * rr + 0.6780f * gg + 0.0593f * bb
+                yv[k] = 876f * yy + 64f; cb[k] = 896f * (bb - yy) / 1.8814f + 512f; cr[k] = 896f * (rr - yy) / 1.4746f + 512f
                 return
             }
             // HDR linear in BT.709 primaries, SDR white = 1
@@ -146,6 +151,7 @@ object Heif10 {
         val grid = !heic && nTiles > 1
         val enc = MediaCodec.createByCodecName(codec.name)
         val caps = enc.codecInfo.getCapabilitiesForType(codec.mime)
+        var rateNote = ""
         val fmt = MediaFormat.createVideoFormat(codec.mime, tw, th).apply {
             if (grid) {
                 setInteger(MediaFormat.KEY_TILE_WIDTH, tw); setInteger(MediaFormat.KEY_TILE_HEIGHT, th)
@@ -161,21 +167,24 @@ object Heif10 {
                 setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG)
             } else {
-                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC)   // as HeifWriter
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                // the matrix and range written (see Tf.SDR); the primaries are sRGB's - Android draws HEIF as sRGB (no ICC)
+                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
+                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
                 setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
             }
             val ec = caps.encoderCapabilities
             if (ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ)) {
                 val q = ec.qualityRange
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CQ)
-                setInteger(MediaFormat.KEY_QUALITY, (q.lower + (q.upper - q.lower) * quality / 100.0).toInt())
+                val qv = (q.lower + (q.upper - q.lower) * quality / 100.0).toInt()
+                setInteger(MediaFormat.KEY_QUALITY, qv); rateNote = "constant quality $qv of ${q.lower}..${q.upper}"
             } else {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, if (ec.isBitrateModeSupported(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR))
                     MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR else MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                 // HeifWriter's budget (w h 1.5 8 bits x max compression 0.25 x quality); the frame rate is the tile count,
                 // so this is the bits of the whole picture
-                setInteger(MediaFormat.KEY_BIT_RATE, caps.videoCapabilities.bitrateRange.clamp((w.toLong() * h * 1.5 * 8 * 0.25 * quality / 100.0).toInt()))
+                val br = caps.videoCapabilities.bitrateRange.clamp((w.toLong() * h * 1.5 * 8 * 0.25 * quality / 100.0).toInt())
+                setInteger(MediaFormat.KEY_BIT_RATE, br); rateNote = "bitrate ${br / 1000} kbit"
             }
         }
         val mux = MediaMuxer(fd, MediaMuxer.OutputFormat.MUXER_OUTPUT_HEIF)
@@ -231,7 +240,7 @@ object Heif10 {
                 }
             }
             check(written >= nTiles) { "encoder gave $written of $nTiles tiles" }
-            return "${codec.name} (${if (heic) "HEIC image encoder" else "HEVC $cols x $rowsN tiles"}), ${src.tf}"
+            return "${codec.name} (${if (heic) "HEIC image encoder" else "HEVC $cols x $rowsN tiles"}, ${rateNote}), ${src.tf}"
         } finally {
             try { enc.stop() } catch (_: Exception) {}
             enc.release()

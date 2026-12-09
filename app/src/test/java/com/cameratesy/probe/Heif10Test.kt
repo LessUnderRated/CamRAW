@@ -33,11 +33,12 @@ class Heif10Test {
         assertEquals(64, px(Heif10.Tf.HLG, 0f, 0f, 0f, 1f)[0])
     }
 
-    @Test fun sdrFullRange() {
-        assertEquals(1023, px(Heif10.Tf.SDR, 1f, 1f, 1f, 1f)[0])
-        assertEquals(0, px(Heif10.Tf.SDR, 0f, 0f, 0f, 1f)[0])
+    @Test fun sdrMatchesAndroidDefault() {
+        // BT.2020 matrix, limited range: what Android's P010 converter assumes when the colour tags are missing
+        assertEquals(940, px(Heif10.Tf.SDR, 1f, 1f, 1f, 1f)[0])
+        assertEquals(64, px(Heif10.Tf.SDR, 0f, 0f, 0f, 1f)[0])
         val (y, cb, cr) = px(Heif10.Tf.SDR, 1f, 0f, 0f, 1f).toList()
-        assertEquals(Math.round(1023 * 0.299).toInt(), y); assertTrue(cr > 1000); assertTrue(cb < 512)
+        assertEquals(Math.round(64 + 876 * 0.2627).toInt(), y); assertEquals(960, cr); assertTrue(cb < 512)
     }
 
     @Test fun oetfKnots() {

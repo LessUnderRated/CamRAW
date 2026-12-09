@@ -24,13 +24,15 @@ object LosslessImage {
         val head = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
             .putInt(MAGIC).putInt(bmp.width).putInt(bmp.height).putInt(if (f16) 1 else 0).putFloat(whiteT).putInt(0)
         head.flip()
-        val px = ByteBuffer.allocateDirect(bmp.byteCount).order(ByteOrder.nativeOrder())
-        bmp.copyPixelsToBuffer(px); px.flip()
-        RandomAccessFile(f, "rw").use { raf ->
-            raf.setLength(0)
-            val ch = raf.channel
-            ch.write(head); while (px.hasRemaining()) ch.write(px)
-        }
+        val px = NativeMem.alloc(bmp.byteCount, "crf")
+        try {
+            bmp.copyPixelsToBuffer(px); px.flip()
+            RandomAccessFile(f, "rw").use { raf ->
+                raf.setLength(0)
+                val ch = raf.channel
+                ch.write(head); while (px.hasRemaining()) ch.write(px)
+            }
+        } finally { NativeMem.free(px) }
     }
 
     fun read(f: File): Image {
@@ -43,15 +45,17 @@ object LosslessImage {
             val w = head.int; val h = head.int; val f16 = head.int == 1; val whiteT = head.float
             val bmp = if (f16) Bitmap.createBitmap(w, h, Bitmap.Config.RGBA_F16, true, ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
                 else Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val px = ByteBuffer.allocateDirect(bmp.byteCount).order(ByteOrder.nativeOrder())
-            while (px.hasRemaining()) if (ch.read(px) < 0) error("truncated pixels")
-            px.flip(); bmp.copyPixelsFromBuffer(px)
+            val px = NativeMem.alloc(bmp.byteCount, "crf")
+            try {
+                while (px.hasRemaining()) if (ch.read(px) < 0) error("truncated pixels")
+                px.flip(); bmp.copyPixelsFromBuffer(px)
+            } finally { NativeMem.free(px) }
             return Image(bmp, if (whiteT > 0f) whiteT else 1f)
         }
     }
 
     /** A half-float bitmap (extended sRGB) from RawDevelop.Output.f16 (a direct buffer of RGBA halves): native memory
-     *  to native memory, nothing on the Java heap. */
+     *  to native memory (NativeMem), nothing on the Java heap. */
     fun f16Bitmap(w: Int, h: Int, f16: ByteBuffer): Bitmap {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGBA_F16, true, ColorSpace.get(ColorSpace.Named.EXTENDED_SRGB))
         f16.rewind(); bmp.copyPixelsFromBuffer(f16)

@@ -414,7 +414,7 @@ class EditorActivity : Activity() {
             put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CamRaw")
         })!!
         try {
-            val note = contentResolver.openFileDescriptor(uri, "rw")!!.use { Heif10.write(it.fileDescriptor, p010, codec) }
+            val note = try { contentResolver.openFileDescriptor(uri, "rw")!!.use { Heif10.write(it.fileDescriptor, p010, codec) } } finally { p010.release() }
             return "$note · convert ${t1 - t0} ms, encode ${System.currentTimeMillis() - t1} ms"
         } catch (t: Throwable) {
             try { contentResolver.delete(uri, null, null) } catch (_: Throwable) {}

@@ -887,7 +887,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val ow0 = if (half) w / 2 else w; val oh0 = if (half) h / 2 else h
-        val f16 = if (hdr) java.nio.ByteBuffer.allocateDirect(ow0 * oh0 * 8).order(java.nio.ByteOrder.nativeOrder()) else null
+        val f16 = if (hdr) NativeMem.alloc(ow0 * oh0 * 8, "develop") else null       // native: ~100 MB at 12 MP
         val f16s = f16?.asShortBuffer()                                   // absolute puts: safe from the worker threads
         fun pack(r: Float, gg: Float, b: Float, lg: Float = 1f, idx: Int = -1): Int {
             val gk = g * lg

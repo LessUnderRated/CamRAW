@@ -1694,7 +1694,7 @@ class CameraActivity : Activity() {
                         }
                         return b
                     }
-                    var bmp = framed(out.f16?.let { LosslessImage.f16Bitmap(out.w, out.h, it) } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
+                    var bmp = framed(out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
                     // the 8-bit develop (through its shoulder) for the phone-look match: it compares pictures as displayed
                     val sdr8 = if (out.f16 != null) framed(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
                     // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab)
@@ -1971,7 +1971,7 @@ class CameraActivity : Activity() {
      */
     private fun saveMeteredDng(inp: RawDevelop.Input, res: CaptureResult, ch: CameraCharacteristics, shot: Meter.Shot?, evCap: Float): String {
         val name = "CamRaw_" + java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date()) + ".dng"
-        val buf = java.nio.ByteBuffer.allocateDirect(inp.w * inp.h * 2).order(java.nio.ByteOrder.nativeOrder())
+        val buf = NativeMem.alloc(inp.w * inp.h * 2, "dng")
         if (inp.dngDiv > 1) { val sb = buf.asShortBuffer(); val d = inp.dngDiv; for (v in inp.data) sb.put((((v.toInt() and 0xFFFF) + d / 2) / d).toShort()) }
         else buf.asShortBuffer().put(inp.data)
         buf.rewind()
