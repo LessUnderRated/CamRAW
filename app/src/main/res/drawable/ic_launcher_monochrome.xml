@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- themed (monochrome) icon: the same lines -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4" android:strokeLineJoin="miter" android:strokeLineCap="butt" android:pathData="M31.000,54.000a23.000,23.000 0 1,0 46.000,0a23.000,23.000 0 1,0 -46.000,0z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineJoin="miter" android:strokeLineCap="butt" android:pathData="M36.500,54.000a17.500,17.500 0 1,0 35.000,0a17.500,17.500 0 1,0 -35.000,0z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineJoin="miter" android:strokeLineCap="butt" android:pathData="M54.000,47.000 L60.062,50.500 L60.062,57.500 L54.000,61.000 L47.938,57.500 L47.938,50.500z"/>
+    <path android:fillColor="#00000000" android:strokeColor="#FFFFFFFF" android:strokeWidth="1.8" android:strokeLineJoin="miter" android:strokeLineCap="butt" android:pathData="M54.000,47.000L42.814,40.542M60.062,50.500L60.062,37.584M60.062,57.500L71.248,51.042M54.000,61.000L65.186,67.458M47.938,57.500L47.938,70.416M47.938,50.500L36.752,56.958"/>
+</vector>
