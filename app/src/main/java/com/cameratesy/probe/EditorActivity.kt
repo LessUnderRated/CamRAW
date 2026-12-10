@@ -305,7 +305,7 @@ class EditorActivity : Activity() {
 
     private fun meterNote(i: Int): String = when {
         Shared.meterShot == null && merging -> "developing the RAW…"
-        Shared.meterShot == null -> "RAW, HDR and METER shots only (this picture has no light map)"
+        Shared.meterShot == null -> "RAW, HDR and HDR+ shots only (this picture has no light map)"
         i == 0 -> "as developed · matched to the phone's exposure"
         meterRead.isNaN() -> "no reading there (clipped or too dark)"
         else -> String.format(Locale.US, "%s · scene EV %.1f · %+.1f EV%s", listOf("", "matrix", "average", "centre-weighted", "spot", "highlights kept")[i], meterRead, params.meterShift,

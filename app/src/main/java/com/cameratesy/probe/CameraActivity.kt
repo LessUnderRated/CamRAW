@@ -65,13 +65,13 @@ class CameraActivity : Activity() {
         const val BURST_MAX = 8
         /** RAW: share of the picture that may be saturated on the sensor before the frame is shot again darker */
         const val RAW_CLIP_OK = 0.003f
-        const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
-        /** METER: one RAW frame with its light map; metering is chosen in the editor afterwards. The live meter runs only here. */
-        const val MODE_METER = 3
+        /** Modes in the order the button cycles: one processed shot, one RAW frame, the merged RAW burst, the bracket.
+         *  (The light meter is on its own button in the RAW modes: the old METER mode was RAW with it forced on.) */
+        const val MODE_SINGLE = 0; const val MODE_RAW = 1; const val MODE_HDR = 2
         /** HDR+: exposure bracketing - short frames for the highlights, long frames for the shadows, merged on the GPU
          *  into one picture with the whole range (re-exposable in the editor) */
-        const val MODE_HDRP = 4
-        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HDR+")
+        const val MODE_HDRP = 3
+        val MODE_NAMES = listOf("1×", "RAW", "HDR", "HDR+")
         /** HDR+: short and long frames, and the most the long ones may collect over the short (16-bit merge: ~5 EV) */
         const val HDRP_SHORT = 4; const val HDRP_LONG = 2; const val HDRP_MAX_RATIO = 32.0
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
@@ -253,11 +253,13 @@ class CameraActivity : Activity() {
             directs.joinToString { "${it.label} ${it.id} (${"%.2f".format(it.native)}x)" }.ifEmpty { "none" })
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
             mode = if (sp.contains("mode")) sp.getInt("mode", MODE_HDR) else if (sp.getBoolean("burst", true)) MODE_HDR else MODE_SINGLE
-            // v1.0 had HEIF at 4 and HDR+ at 5; HEIF (= HDR + a HEIC save, now only in the editor's Save menu) is gone
-            if (!sp.getBoolean("modeV2", false)) {
-                mode = when (mode) { 4 -> MODE_HDR; 5 -> MODE_HDRP; else -> mode }
-                sp.edit().putInt("mode", mode).putBoolean("modeV2", true).apply()
+            // stored mode numbers of earlier versions: v1.0 HDR 0, 1x 1, RAW 2, METER 3, HEIF 4, HDR+ 5; v1.0.1 the same
+            // without HEIF (HDR+ 4); now 1x, RAW, HDR, HDR+ (HEIF -> HDR, METER -> RAW: the meter has its own button)
+            if (sp.contains("mode") && !sp.getBoolean("modeV3", false)) {
+                val v2 = if (sp.getBoolean("modeV2", false)) mode else when (mode) { 4 -> 0; 5 -> 4; else -> mode }
+                mode = when (v2) { 0 -> MODE_HDR; 1 -> MODE_SINGLE; 2, 3 -> MODE_RAW; 4 -> MODE_HDRP; else -> MODE_HDR }
             }
+            sp.edit().putInt("mode", mode).putBoolean("modeV2", true).putBoolean("modeV3", true).apply()
             mode = mode.coerceIn(0, MODE_NAMES.size - 1)
         }
         lenses = Lens.loadAll(this)
@@ -454,8 +456,7 @@ class CameraActivity : Activity() {
         }
         val probe = pill("HDR", 13f) {
             mode = (mode + 1) % MODE_NAMES.size; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
-            toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · RAW with the live light meter on",
+            toast(listOf("Single shot", "RAW · one frame, Fuji film curves on the linear sensor data", "HDR · RAW burst merged, then developed",
                 "HDR+ · short frames for the highlights, long frames for the shadows, merged: the whole range, re-exposable")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
@@ -554,8 +555,8 @@ class CameraActivity : Activity() {
         d.bind(); dial.invalidate()
     }
 
-    /** The live meter runs (RAW meter frames, readings, the readout) only while it is in use: always in METER mode; in
-     *  RAW and HDR while its card is open, or after you closed it while it still does something for the photo: an AE lock,
+    /** The live meter runs (RAW meter frames, readings, the readout) only while it is in use: in
+     *  RAW, HDR and HDR+ while its card is open, or after you closed it while it still does something for the photo: an AE lock,
      *  saved spots, or driving the exposure (only once opened this session - the saved AUTO-METER setting alone doesn't
      *  start it). False colour / zebra are settings of its display, not a reason to run. Otherwise nothing is measured
      *  or shown. Single JPEG: none. */
@@ -564,7 +565,7 @@ class CameraActivity : Activity() {
 
     private fun meterForMode() {
         val offered = mode != MODE_SINGLE
-        val on = !Shared.safeMode && (mode == MODE_METER || (offered && meterInUse()))
+        val on = !Shared.safeMode && offered && meterInUse()
         if (!on && meterMode) toggleMeter(false)
         if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN }; camH.post { repeat() } }
         meterDock.visibility = if (offered) View.VISIBLE else View.GONE
@@ -573,7 +574,7 @@ class CameraActivity : Activity() {
 
     /** The meter pill: off -> switches the live meter on (RAW / HDR); on -> opens / closes its card. */
     private fun meterTap() {
-        if (mode == MODE_SINGLE) { toast("The light meter works in RAW, HDR and METER modes"); return }
+        if (mode == MODE_SINGLE) { toast("The light meter works in RAW, HDR and HDR+"); return }
         if (!meter.enabled) { meterOpening = true; meterForMode(); meterOpening = false; toggleMeter(true) }
         else toggleMeter()
     }
@@ -817,7 +818,7 @@ class CameraActivity : Activity() {
         var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
-        val rawMode = (mode == MODE_RAW || hdrLike || mode == MODE_METER) && camId !in rawRefused
+        val rawMode = (mode == MODE_RAW || hdrLike) && camId !in rawRefused
         rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
@@ -1157,7 +1158,7 @@ class CameraActivity : Activity() {
         if (targetFor(z).id != camId || (camId == logicalId && sessionKind(z) != confKind)) ui.postDelayed(reconfigure, 350)
     }
 
-    private fun rawModeOn() = mode == MODE_RAW || hdrLike || mode == MODE_METER
+    private fun rawModeOn() = mode == MODE_RAW || hdrLike
     /** The camera for zoom [z]: in the RAW modes the lens whose own 1x is the largest at or below [z]; else the logical. */
     private fun targetFor(z: Float): CamOpt {
         if (!rawModeOn()) return logicalOpt
