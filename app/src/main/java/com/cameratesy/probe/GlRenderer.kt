@@ -91,6 +91,18 @@ class GlRenderer(private val ctx: Context) {
     @Volatile var linearSrc = false
     /** RAW develop's shoulder white (RawDevelop.Output.whiteT); 1 for 8-bit sources. */
     @Volatile var whiteT = 1f
+
+    /**
+     * The RAW shoulder's white for this render: brightening (EXPOSURE + metering) raises the brightest value the
+     * picture holds by the same factor, and the shoulder (final.frag rawShoulder: linear to 0.5, extended Reinhard
+     * reaching white at 0.5 + 0.5 [whiteT]) is widened to match - what the picture held above the middle still fits
+     * under white instead of clipping (tapping a dark spot blew the rest out). Darkening keeps the develop's shoulder.
+     */
+    fun whiteFor(p: LensParams): Float {
+        val g = Math.pow(2.0, (p.exposure + p.meterShift).toDouble()).toFloat()
+        if (!linearSrc || g <= 1f) return whiteT
+        return maxOf(whiteT, (g * (0.5f + 0.5f * whiteT) - 0.5f) / 0.5f)
+    }
     /** RAW develop: inverse of its colour-match matrix (row-major), null when there is none */
     @Volatile var matchInv: FloatArray? = null
     /** RAW develop: the phone JPEG's look as a low-res difference map + its guide (PhoneLook), null when there is none */
@@ -363,7 +375,7 @@ class GlRenderer(private val ctx: Context) {
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteT, "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteFor(p), "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
         pass("final", fin, finTex, finU, rows)
         pipeFinal = Triple(finTex, finU, rows)
         return fin

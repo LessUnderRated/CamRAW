@@ -8,10 +8,10 @@ import kotlin.math.max
 import kotlin.math.pow
 
 /**
- * TAP metering on a RAW shot, two ways, on a real phone RAW dump (-Ddev.in=<dump.bin> -Ddev.out=<dir>): a dark spot
- * tapped, (a) the finished develop brightened by EXPOSURE (the editor's shader gain, then its rawShoulder) - v1.0.3 -
- * against (b) the data developed again at the exposure that puts the spot's scene luma at 18% (Shared.devShot). Writes
- * both as PPM and prints the clipped share, the tapped spot's level and the spread of the picture's brightness.
+ * TAP metering on a RAW shot, on a real phone RAW dump (-Ddev.in=<dump.bin> -Ddev.out=<dir>, -Ddev.gpustats=<k>: the
+ * k-th darkest spot): the develop brightened so the tapped spot is at 18%, (a) with the develop's own shoulder (v1.0.3:
+ * the rest blew out) and (b) with the shoulder widened by the same gain (GlRenderer.whiteFor). Writes PPMs and prints
+ * the clipped share, the spot's level and the spread of the picture's brightness.
  */
 class TapExposeExport {
     private fun half(h: Int): Float {
@@ -26,6 +26,19 @@ class TapExposeExport {
         for (i in 0..2) c[i] *= k
     }
 
+    /** Median linear luma of the half-float develop around (x, y) (0..1), radius r (share of the long side). */
+    private fun spotLuma(o: RawDevelop.Output, x: Float, y: Float, r: Float): Float {
+        val f = o.f16!!.duplicate().order(ByteOrder.nativeOrder()); val w = o.w; val h = o.h
+        val cx = (x * w).toInt(); val cy = (y * h).toInt(); val rr = max(2, (r * max(w, h)).toInt())
+        val ys = ArrayList<Float>()
+        for (yy in cy - rr..cy + rr step 2) for (xx in cx - rr..cx + rr step 2) if (xx in 0 until w && yy in 0 until h) {
+            val i = (yy * w + xx) * 4
+            val c = FloatArray(3) { dec(half(f.getShort((i + it) * 2).toInt() and 0xFFFF)) }
+            ys += 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]
+        }
+        ys.sort(); return ys[ys.size / 2]
+    }
+
     @Test fun export() {
         val inp = System.getProperty("dev.in")?.takeIf { it.isNotEmpty() } ?: return
         val dir = File(System.getProperty("dev.out")?.takeIf { it.isNotEmpty() } ?: return).apply { mkdirs() }
@@ -38,30 +51,26 @@ class TapExposeExport {
             val ip = RawDevelop.Input(W, H, data, cfa, black, white, gains, ccm)
             val st = dev.stats(ip)
             val ev0 = 1f
-            // the tapped spot: the 8th-darkest of a 10 x 10 grid of spots (a dark corner, as in the screenshot)
-            val spots = (0 until 100).map { i -> val u = 0.05f + 0.1f * (i % 10); val v = 0.05f + 0.1f * (i / 10); Triple(u, v, dev.spotLuma(ip, u, v, 0.0125f)) }
+            val a = dev.develop(ip, ev0, white = dev.whitePoint(st, ev0), hdr = true)
+            // the tapped spot: the k-th darkest of a 10 x 10 grid of spots in the developed picture
+            val spots = (0 until 100).map { i -> val u = 0.05f + 0.1f * (i % 10); val v = 0.05f + 0.1f * (i / 10); Triple(u, v, spotLuma(a, u, v, 0.0125f)) }
                 .filter { it.third > 0f }.sortedBy { it.third }
             val (u, v, lum) = spots[System.getProperty("dev.gpustats")?.toIntOrNull() ?: 7]
-            val ev1 = kotlin.math.log2(0.18f / lum).coerceIn(ev0 - 6f, ev0 + 6f)
-            println(String.format("tapped spot (%.2f, %.2f): scene luma %.5f -> develop at %+.2f EV (shot at %+.2f: %+.2f EV)", u, v, lum, ev1, ev0, ev1 - ev0))
-            fun run(ev: Float, ratio: Float = 8f) = dev.develop(ip, ev, white = dev.whitePoint(st, ev), hdr = true, maxRatio = ratio)
-            val a = run(ev0); val b1 = run(ev1)
-            val (b, evB) = RawDevelop.exposeForSpot(ev1, ev0 - 6f, ev0 + 6f,
-                { e -> run(e, RawDevelop.TAP_RATIO) }, { o -> RawDevelop.outSpotLuma(o, u, v, 0.0125f) }, {}, log = { println(it) })
-            println(String.format("TAP: %+.2f EV over the shot", evB - ev0))
+            println(String.format("tapped spot (%.2f, %.2f) at %.1f%% grey -> %+.2f EV", u, v, lum * 100, kotlin.math.log2(0.18f / lum)))
             val w = a.w; val h = a.h
-            fun picture(o: RawDevelop.Output, gain: Float): FloatArray {
+            fun picture(o: RawDevelop.Output, gain: Float, widen: Boolean = false): FloatArray {
+                val wT = if (widen && gain > 1f) max(o.whiteT, (gain * (0.5f + 0.5f * o.whiteT) - 0.5f) / 0.5f) else o.whiteT
                 val f = o.f16!!.order(ByteOrder.nativeOrder()); f.rewind()
                 val out = FloatArray(w * h * 3); val c = FloatArray(3)
                 for (i in 0 until w * h) {
                     for (k in 0..2) c[k] = dec(half(f.short.toInt() and 0xFFFF)) * gain
                     f.short
-                    rawShoulder(c, o.whiteT)
+                    rawShoulder(c, wT)
                     for (k in 0..2) out[i * 3 + k] = enc(c[k])
                 }
                 return out
             }
-            val pa = picture(a, 0.18f / RawDevelop.outSpotLuma(a, u, v, 0.0125f)); val pb = picture(b, 1f)
+            val pa = picture(a, 0.18f / lum)
             fun report(name: String, p: FloatArray) {
                 var clip = 0; val ys = FloatArray(w * h)
                 for (i in 0 until w * h) { val y = 0.2126f * dec(p[i * 3]) + 0.7152f * dec(p[i * 3 + 1]) + 0.0722f * dec(p[i * 3 + 2]); ys[i] = y; if (y > 0.97f) clip++ }
@@ -74,8 +83,7 @@ class TapExposeExport {
                     os.write("P6\n$w $h\n255\n".toByteArray()); val bt = ByteArray(w * h * 3) { (p[it] * 255f + 0.5f).toInt().coerceIn(0, 255).toByte() }; os.write(bt)
                 }
             }
-            report("as_shot", picture(a, 1f)); report("old_gain", pa); report("one_redevelop", picture(b1, 1f)); report("new_redevelop", pb)
-            println("develop: ${b.info}")
+            report("as_shot", picture(a, 1f)); report("old_gain", pa); report("instant", picture(a, 0.18f / lum, true))
         }
     }
 }
