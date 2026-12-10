@@ -25,6 +25,13 @@ object PhoneLook {
      * lands closest, empty nodes (colours the LUT never makes) take a neighbour's seed, then Newton steps with the full
      * 3x3 Jacobian and backtracking refine it.
      */
+    /** Provia's inverse, computed once per process (~1 s of Newton iterations; it was recomputed for every RAW shot).
+     *  [CameraActivity] starts it in the background when the camera opens. */
+    fun proviaInverse(ctx: android.content.Context): CpuLut = proviaInv ?: synchronized(this) {
+        proviaInv ?: inverse(FilmSim.cpu(ctx, FilmSim.PROVIA, true)).also { proviaInv = it }
+    }
+    @Volatile private var proviaInv: CpuLut? = null
+
     fun inverse(lut: CpuLut): CpuLut {
         val n = CpuLut.N; val nn = n * n * n; val m = 64
         val seed = FloatArray(nn * 3); val best = FloatArray(nn) { Float.MAX_VALUE }; val o = FloatArray(3)

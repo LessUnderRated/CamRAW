@@ -1,0 +1,114 @@
+<!doctype html><html><body><script>
+// GPU alignment validation: GpuAlign's passes in WebGL2 with the app's shaders (assets/shaders/align), on the burst
+// exported by AlignGpuExport; the flow compared with the CPU aligner's.
+const A = '/app/src/main/assets/shaders/';
+let gl; const P = {};
+const txt = async u => (await fetch(u)).text();
+async function init() {
+  gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl.getExtension('EXT_color_buffer_float')) return 'no EXT_color_buffer_float';
+  const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'align/common.glsl');
+  for (const n of ['grey', 'blur121', 'down2', 'grad', 'hess', 'bm', 'ica', 'transfer', 'median3', 'sharp']) {
+    const p = gl.createProgram();
+    for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, '#version 300 es\n' + common + '\n' + await txt(A + 'align/' + n + '.frag')]]) {
+      const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return n + ': ' + gl.getShaderInfoLog(sh);
+      gl.attachShader(p, sh);
+    }
+    gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return n + ' link: ' + gl.getProgramInfoLog(p);
+    P[n] = p;
+  }
+  return 'ok';
+}
+const F = {R32F: ['R32F', 'RED'], RG32F: ['RG32F', 'RG'], RGBA32F: ['RGBA32F', 'RGBA']};
+function tex(w, h, f, data = null) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl[F[f][0]], w, h, 0, gl[F[f][1]], gl.FLOAT, data);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return {t, w, h};
+}
+const del = T => T && gl.deleteTexture(T.t);
+let FB, RAW;
+function draw(name, out, texs = [], u = {}) {
+  const p = P[name]; gl.useProgram(p); FB = FB || gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, FB);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out.t, 0); gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+  gl.viewport(0, 0, out.w, out.h);
+  const L = n => gl.getUniformLocation(p, n);
+  texs.forEach(([n, T], i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, T.t); gl.uniform1i(L(n), i); });
+  if (L('uRaw')) { gl.activeTexture(gl.TEXTURE7); gl.bindTexture(gl.TEXTURE_2D_ARRAY, RAW); gl.uniform1i(L('uRaw'), 7); }
+  for (const [n, v] of Object.entries(u)) { const l = L(n); if (l === null) continue;
+    if (v.i) { if (v.i.length === 2) gl.uniform2i(l, ...v.i); else gl.uniform1i(l, v.i[0]); } else if (v.v4) gl.uniform4f(l, ...v.v4); else gl.uniform1f(l, v); }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const e = gl.getError(); if (e) throw new Error(name + ' gl error ' + e);
+}
+function read(T) { gl.bindFramebuffer(gl.FRAMEBUFFER, FB); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0);
+  const a = new Float32Array(T.w * T.h * 4); gl.readPixels(0, 0, T.w, T.h, gl.RGBA, gl.FLOAT, a); return a; }
+// GpuAlign, step by step
+let W, H, QW, QH, BLK, WHT;
+function grey(layer, gain = 1, apply = 0) {
+  const g0 = tex(QW, QH, 'R32F'); const k = 0.25 / Math.max(1, WHT - BLK);
+  draw('grey', g0, [], {uLayer: {i: [layer]}, uBlack: {v4: [BLK, BLK, BLK, BLK]}, uK: {v4: [k, k, k, k]}});
+  const g = tex(QW, QH, 'R32F'); draw('blur121', g, [['uSrc', g0]], {uN: {i: [QW, QH]}, uGain: gain, uApply: {i: [apply]}}); del(g0); return g;
+}
+function down(s, f) { let p = s, own = false; while (f > 1) { const d = tex((p.w + 1) >> 1, (p.h + 1) >> 1, 'R32F'); draw('down2', d, [['uSrc', p]], {uN: {i: [p.w, p.h]}}); if (own) del(p); p = d; own = true; f >>= 1; } return p; }
+function levels(g, cfg) { const l = [g]; for (const f of cfg.factors) l.push(down(l[l.length - 1], f)); return l; }
+function reference(g, cfg) {
+  const img = levels(g, cfg), grad = [], hess = [];
+  img.forEach((im, lv) => { const gr = tex(im.w, im.h, 'RG32F'); draw('grad', gr, [['uSrc', im]], {uN: {i: [im.w, im.h]}});
+    const ts = cfg.tiles[lv]; const hs = tex(Math.max(1, (im.w / ts) | 0), Math.max(1, (im.h / ts) | 0), 'RGBA32F'); draw('hess', hs, [['uGrad', gr]], {uTs: {i: [ts]}}); grad.push(gr); hess.push(hs); });
+  return {cfg, img, grad, hess};
+}
+const flowT = (t, tx, ty, ts, stride) => ({t, tx, ty, ts, stride});
+function bm(ref, mov, init, ts, r, l2) { const tx = (ref.w / ts) | 0, ty = (ref.h / ts) | 0; const o = tex(tx, ty, 'RGBA32F');
+  draw('bm', o, [['uRef', ref], ['uMov', mov], ['uInit', init.t]], {uMovN: {i: [mov.w, mov.h]}, uTs: {i: [ts]}, uR: {i: [r]}, uL2: {i: [l2 ? 1 : 0]}}); return flowT(o, tx, ty, ts, ts); }
+function ica(R, lv, mov, f, n) { for (let k = 0; k < n; k++) { const o = tex(f.tx, f.ty, 'RGBA32F');
+  draw('ica', o, [['uRef', R.img[lv]], ['uGrad', R.grad[lv]], ['uHess', R.hess[lv]], ['uMov', mov], ['uFlow', f.t]], {uMovN: {i: [mov.w, mov.h]}, uTs: {i: [f.ts]}}); del(f.t); f = flowT(o, f.tx, f.ty, f.ts, f.stride); } return f; }
+function transfer(src, ref, mov, ts, stride, ratio, scale, off, tx, ty) { const o = tex(tx, ty, 'RGBA32F');
+  draw('transfer', o, [['uSrc', src.t], ['uRef', ref], ['uMov', mov]], {uSrcN: {i: [src.tx, src.ty]}, uRefN: {i: [ref.w, ref.h]}, uMovN: {i: [mov.w, mov.h]}, uTs: {i: [ts]}, uStride: {i: [stride]}, uRatio: ratio, uScale: scale, uOff: off});
+  return flowT(o, tx, ty, ts, stride); }
+function align(R, mg) {
+  const cfg = R.cfg, mov = levels(mg, cfg), top = mov.length - 1, ts0 = cfg.tiles[top];
+  const tx0 = (R.img[top].w / ts0) | 0, ty0 = (R.img[top].h / ts0) | 0;
+  let flow = flowT(tex(tx0, ty0, 'RGBA32F', new Float32Array(tx0 * ty0 * 4)), tx0, ty0, ts0, ts0), lv = top;
+  while (true) {
+    const ts = cfg.tiles[lv]; const nf = bm(R.img[lv], mov[lv], flow, ts, cfg.radii[lv], cfg.l2[lv]); del(flow.t); flow = nf;
+    if (cfg.ica > 0) flow = ica(R, lv, mov[lv], flow, cfg.ica);
+    if (lv === 0) break;
+    const tgt = lv - 1, tts = cfg.tiles[tgt], f = cfg.factors[tgt], ratio = f * flow.stride / tts, off = flow.ts * f / 2 - tts / 2, ti = R.img[tgt];
+    const t2 = transfer(flow, ti, mov[tgt], tts, tts, ratio, f, off, (ti.w / tts) | 0, (ti.h / tts) | 0); del(flow.t); flow = t2; lv = tgt;
+  }
+  const g = R.img[0], fw = ((g.w - 16) / 8 | 0) + 1, fh = ((g.h - 16) / 8 | 0) + 1;
+  const t3 = transfer(flow, g, mov[0], 16, 8, flow.stride / 8, 1, flow.ts / 2 - 8, fw, fh); del(flow.t);
+  const md = tex(fw, fh, 'RGBA32F'); draw('median3', md, [['uSrc', t3.t]], {uN: {i: [fw, fh]}}); del(t3.t);
+  const a = read(md); del(md); mov.forEach((m, i) => i > 0 && del(m));
+  return {fw, fh, a};
+}
+function gainOf(ra, aa) {   // BurstAlign.gain on half-size planes
+  const r = [], s = []; for (let i = 0; i < ra.length; i += 7) { if (ra[i] >= 0.01 && ra[i] <= 0.8) r.push(ra[i]); } for (let i = 0; i < aa.length; i += 7) { if (aa[i] >= 0.01 && aa[i] <= 0.8) s.push(aa[i]); }
+  if (r.length < 100 || s.length < 100) return 1; r.sort((a, b) => a - b); s.sort((a, b) => a - b); return Math.min(8, Math.max(0.125, r[r.length >> 1] / s[s.length >> 1]));
+}
+function halfPlane(g) { const d = tex((g.w + 1) >> 1, (g.h + 1) >> 1, 'R32F'); draw('down2', d, [['uSrc', g]], {uN: {i: [g.w, g.h]}}); const a = read(d); del(d); const o = new Float32Array(d.w * d.h); for (let i = 0; i < o.length; i++) o[i] = a[i * 4]; return o; }
+async function run(dir) {
+  const J = await (await fetch(dir + '/align.json')).json();
+  W = J.w; H = J.h; QW = W >> 1; QH = H >> 1; BLK = J.black; WHT = J.white;
+  const fr = new Uint16Array(await (await fetch(dir + '/frames.u16')).arrayBuffer()); const n = fr.length / (W * H);
+  RAW = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, RAW); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R16UI, W, H, n, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, fr);
+  gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  const cfg = {tiles: J.tiles, factors: J.factors, radii: J.radii, l2: J.l2, ica: J.ica};
+  const g0 = grey(0); const sh = tex(1, g0.h, 'R32F'); draw('sharp', sh, [['uSrc', g0]], {uN: {i: [g0.w, g0.h]}}); const sa = read(sh); let s = 0; for (let y = 0; y < g0.h; y++) s += sa[y * 4];
+  const out = {sharpGpu: s / (g0.w * g0.h), sharpCpu: J.sharp0, frames: []};
+  const half0 = halfPlane(g0);
+  const R = reference(g0, cfg);
+  for (const fm of J.frames) {
+    let mg = grey(fm.k); const gain = window.CPUGAIN ? fm.gain : gainOf(half0, halfPlane(mg));
+    if (Math.abs(gain - 1) > 0.02) { del(mg); mg = grey(fm.k, gain, 1); }
+    const r = align(R, mg); del(mg);
+    const cpu = new Float32Array(await (await fetch(dir + '/flow_' + fm.k + '.f32')).arrayBuffer());
+    let same = 0, mx = 0, sum = 0;
+    for (let i = 0; i < r.fw * r.fh; i++) { const d = Math.hypot(r.a[i * 4] - cpu[i * 2], r.a[i * 4 + 1] - cpu[i * 2 + 1]); if (d < 1e-3) same++; mx = Math.max(mx, d); sum += d; }
+    out.frames.push({k: fm.k, gainCpu: fm.gain, gainGpu: gain, tiles: r.fw * r.fh, same: same / (r.fw * r.fh), mean: sum / (r.fw * r.fh), max: mx, centreGpu: [r.a[((r.fh >> 1) * r.fw + (r.fw >> 1)) * 4] * 2, r.a[((r.fh >> 1) * r.fw + (r.fw >> 1)) * 4 + 1] * 2]});
+  }
+  return out;
+}
+</script></body></html>

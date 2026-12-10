@@ -212,6 +212,8 @@ class CameraActivity : Activity() {
         started = true
         if (intent?.hasExtra(EXTRA_SAFE) == true) Shared.safeMode = intent.getBooleanExtra(EXTRA_SAFE, false)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // the RAW develop's film LUT and its inverse (phone-look match), once, in the background: ready by the first shot
+        Thread({ try { PhoneLook.proviaInverse(applicationContext) } catch (_: Throwable) {} }, "lut-warmup").apply { priority = Thread.MIN_PRIORITY }.start()
         mgr = getSystemService(CameraManager::class.java)
         logicalId = pickLogical(); camId = logicalId
         chars = mgr.getCameraCharacteristics(camId)
@@ -1713,7 +1715,7 @@ class CameraActivity : Activity() {
                         val jm = jbm; val fjp = maxOf(1, (maxOf(jm.width, jm.height) + 383) / 384)
                         val jpg = PhoneLook.boxDown({ x, y, w, h, o -> jm.getPixels(o, 0, w, x, y, w, h) }, jm.width, jm.height, fjp)
                         val m = PhoneLook.build(dev, dv.width / fd, dv.height / fd, jpg, jm.width / fjp, jm.height / fjp,
-                            PhoneLook.inverse(FilmSim.cpu(this, FilmSim.PROVIA, true)))
+                            PhoneLook.proviaInverse(this))
                         jm.recycle()
                         AppLog.log(this, "RAW " + (m?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
                         m

@@ -41,6 +41,9 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
     private var tFlow = 0; private var flowN = intArrayOf(1, 1)
     private var upBuf: ShortBuffer? = null
     val renderer: String
+    /** The burst aligner on the GPU (same context and raw frames); null if it could not start ([alignError]). */
+    val align: GpuAlign?
+    var alignError = ""; private set
 
     init {
         dpy = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -55,7 +58,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
         check(EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) { "eglMakeCurrent failed" }
         renderer = glGetString(GL_RENDERER) ?: "?"
         val vs = src("fullscreen.vert"); val common = src("merge/common.glsl")
-        for (name in listOf("guide", "blurstats", "reject", "min5", "precision", "fusion")) progs[name] = program(vs, "#version 300 es\n" + common + "\n" + src("merge/$name.frag"), name)
+        for (name in listOf("guide", "blurstats", "reject", "min5", "precision", "fusion", "encode", "rowsum")) progs[name] = program(vs, "#version 300 es\n" + common + "\n" + src("merge/$name.frag"), name)
         fbo = IntArray(1).also { glGenFramebuffers(1, it, 0) }[0]
         tRaw = tex(GL_TEXTURE_2D_ARRAY, GL_R16UI, w, h, maxFrames, GL_NEAREST)
         tStatsRef = tex(GL_TEXTURE_2D, GL_RGBA16F, qw, qh, 1, GL_LINEAR)
@@ -65,6 +68,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
         tRobust = tex(GL_TEXTURE_2D_ARRAY, GL_R16F, qw, qh, maxFrames, GL_LINEAR)
         tPrec = tex(GL_TEXTURE_2D, GL_RGBA16F, qw, qh, 1, GL_LINEAR)
         glErr("setup")
+        align = try { GpuAlign(src, tRaw, w, h, black, white) } catch (t: Throwable) { alignError = t.toString(); null }
     }
 
     private fun glErr(where: String) { val e = glGetError(); check(e == GL_NO_ERROR) { "GL error 0x${Integer.toHexString(e)} at $where" } }
@@ -209,7 +213,77 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
         }
     }
 
+    /**
+     * [fuse] finished on the GPU: the merged R, G, B planes and the mosaic encoded as HdrBurst.enc does (16-bit, black at
+     * [b0], the sensor's white at [b0] + [range]) are read straight into [planes] / [mosaic] - no per-pixel loop on the
+     * CPU (that loop took ~2.7 s at 12 MP). Returns the sum of the frames used per pixel (for the log).
+     */
+    fun fuseEncoded(n: Int, ref: Int, gains: FloatArray, clipSkip: BooleanArray, frameT: Float, b0: Float, range: Float,
+                    planes: Array<ShortArray>, mosaic: ShortArray, boost: Float = 2f, strip: Int = 256): Double {
+        val tOut = tex(GL_TEXTURE_2D, GL_RGBA32F, w, strip, 1, GL_NEAREST)
+        val tEnc = IntArray(4) { tex(GL_TEXTURE_2D, GL_R16UI, w, strip, 1, GL_NEAREST) }
+        val tRow = tex(GL_TEXTURE_2D, GL_R32F, 1, strip, 1, GL_NEAREST)
+        val sb = ByteBuffer.allocateDirect(w * strip * 16).order(ByteOrder.nativeOrder())
+        val rb = ByteBuffer.allocateDirect(strip * 16).order(ByteOrder.nativeOrder())
+        var used = 0.0
+        try {
+            var y0 = 0
+            while (y0 < h) {
+                val rows = minOf(strip, h - y0)
+                draw("fusion", tOut, w, rows) { p ->
+                    glUniform1i(loc(p, "uN"), n); glUniform1i(loc(p, "uRef"), ref)
+                    glUniform1fv(loc(p, "uGain"), n, gains, 0)
+                    glUniform1fv(loc(p, "uClipSkip"), n, FloatArray(n) { if (clipSkip[it]) 1f else 0f }, 0)
+                    bind(p, 3, GL_TEXTURE_2D_ARRAY, tRobust, "uRobust"); bind(p, 4, GL_TEXTURE_2D, tPrec, "uPrec")
+                    glUniform1f(loc(p, "uFrameT"), frameT); glUniform1f(loc(p, "uFallbackBoost"), boost)
+                    glUniform1i(loc(p, "uY0"), y0)
+                }
+                // encode: 4 x R16UI (R, G, B, mosaic) in one pass
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+                for (i in 0 until 4) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, tEnc[i], 0)
+                glDrawBuffers(4, intArrayOf(GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1, GL_COLOR_ATTACHMENT2, GL_COLOR_ATTACHMENT3), 0)
+                check(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) { "encode target incomplete" }
+                glViewport(0, 0, w, rows)
+                val pe = progs.getValue("encode"); glUseProgram(pe); common(pe)
+                bind(pe, 3, GL_TEXTURE_2D, tOut, "uFused"); glUniform1f(loc(pe, "uB0"), b0); glUniform1f(loc(pe, "uRange"), range); glUniform1i(loc(pe, "uY0"), y0)
+                glDrawArrays(GL_TRIANGLES, 0, 3); glErr("encode")
+                for (c in 0 until 4) {
+                    glReadBuffer(GL_COLOR_ATTACHMENT0 + c)
+                    val dst = if (c < 3) planes[c] else mosaic
+                    val fmt = IntArray(1); val typ = IntArray(1)
+                    glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, fmt, 0); glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, typ, 0)
+                    sb.position(0); glPixelStorei(GL_PACK_ALIGNMENT, 2)
+                    if (fmt[0] == GL_RED_INTEGER && typ[0] == GL_UNSIGNED_SHORT) {
+                        glReadPixels(0, 0, w, rows, GL_RED_INTEGER, GL_UNSIGNED_SHORT, sb)
+                        sb.position(0); sb.asShortBuffer().get(dst, y0 * w, w * rows)          // bulk copy
+                    } else {
+                        // the always-supported form: 4 x 32-bit per pixel
+                        glPixelStorei(GL_PACK_ALIGNMENT, 4)
+                        glReadPixels(0, 0, w, rows, GL_RGBA_INTEGER, GL_UNSIGNED_INT, sb)
+                        val ib = sb.asIntBuffer(); for (i in 0 until w * rows) dst[y0 * w + i] = ib.get(i * 4).toShort()
+                    }
+                    glErr("read encoded $c strip $y0")
+                }
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0)
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT2, GL_TEXTURE_2D, 0, 0)
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT3, GL_TEXTURE_2D, 0, 0)
+                glDrawBuffers(1, intArrayOf(GL_COLOR_ATTACHMENT0), 0)
+                // frames used per pixel: row sums
+                draw("rowsum", tRow, 1, rows) { p -> bind(p, 3, GL_TEXTURE_2D, tOut, "uFused"); glUniform1i(loc(p, "uW"), w) }
+                glReadBuffer(GL_COLOR_ATTACHMENT0); rb.position(0); glPixelStorei(GL_PACK_ALIGNMENT, 4)
+                glReadPixels(0, 0, 1, rows, GL_RGBA, GL_FLOAT, rb); glErr("row sums")
+                val fb = rb.asFloatBuffer(); for (r in 0 until rows) used += fb.get(r * 4)
+                y0 += rows
+            }
+        } finally {
+            val all = intArrayOf(tOut, tRow) + tEnc
+            glDeleteTextures(all.size, all, 0); all.forEach { texs.remove(it) }
+        }
+        return used
+    }
+
     override fun close() {
+        try { align?.close() } catch (_: Throwable) {}
         try {
             if (texs.isNotEmpty()) glDeleteTextures(texs.size, texs.toIntArray(), 0)
             glDeleteFramebuffers(1, intArrayOf(fbo), 0)

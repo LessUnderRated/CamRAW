@@ -45,6 +45,11 @@ class HdrBurst(
     private var ref = -1
     private var refGrey: BurstAlign.Plane? = null
     private var refPyr: BurstAlign.RefPyramid? = null
+    // GPU alignment (GpuAlign, in the merge's context): greys on the GPU, the reference pyramid, its half-size grey
+    private val ggreys = arrayOfNulls<GpuAlign.T>(n)
+    private var gRef: GpuAlign.Ref? = null
+    private var refHalf: BurstAlign.Plane? = null
+    private val ga get() = gpu?.align
     var info = ""; private set
     /** camera noise profile (variance = a * x + b, x normalised; SENSOR_NOISE_PROFILE); null: measured from the reference */
     @Volatile var noiseProfile: FloatArray? = null
@@ -58,7 +63,7 @@ class HdrBurst(
         exec.execute {
             try {
                 gpu = GpuMerge({ ctx.assets.open("shaders/$it").bufferedReader().readText() }, w, h, n, cfa, black, white)
-                log("HDR GPU merge on ${gpu!!.renderer}")
+                log("HDR GPU merge on ${gpu!!.renderer}" + if (gpu!!.align != null) " · alignment on the GPU" else " · alignment on the CPU (${gpu!!.alignError})")
             } catch (t: Throwable) { gpu = null; log("HDR GPU merge unavailable (${t.message}), CPU merge instead") }
         }
     }
@@ -72,7 +77,7 @@ class HdrBurst(
             if (k !in 0 until n || have[k]) return@execute
             have[k] = true; ts[k] = tsNs; exps[k] = expNs
             gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
-            if (gpu != null) greys[k] = al.grey(data, w, h, black, white)
+            if (gpu != null && ga == null) greys[k] = al.grey(data, w, h, black, white)
             if (ref < 0) {
                 datas[k] = data
                 if (candidates().all { have[it] }) chooseRef()
@@ -88,7 +93,7 @@ class HdrBurst(
         val cand = candidates().filter { have[it] }.ifEmpty { (0 until n).filter { have[it] } }
         if (cand.isEmpty()) return
         val scores = cand.associateWith { k ->
-            val sharp = greys[k]?.let { al.sharpness(it) } ?: 1.0
+            val sharp = ga?.let { a -> a.sharpness(ggreys[k] ?: a.grey(k).also { ggreys[k] = it }) } ?: greys[k]?.let { al.sharpness(it) } ?: 1.0
             val blur = geom?.let { gm -> gyro?.speedDuring(ts[k], exps[k])?.let { it * gm.fPx * exps[k] * 1e-9f * (if (gm.ois) 0.3f else 1f) } } ?: 0f
             sharp / (1.0 + (blur / 1.5) * (blur / 1.5)) to blur
         }
@@ -105,9 +110,19 @@ class HdrBurst(
         val g = gpu
         if (g != null) {
             try {
-                val rg = greys[ref]!!; refGrey = rg
-                val cfg = al.config(rg, prm.tile)
-                refPyr = al.reference(rg, cfg)
+                val a = ga
+                val cfg: BurstAlign.Config
+                if (a != null) {
+                    val rgT = ggreys[ref] ?: a.grey(ref); ggreys[ref] = null
+                    refHalf = a.half(rgT)
+                    cfg = al.config(BurstAlign.Plane(a.qw, a.qh, FloatArray(0)), prm.tile)
+                    refGrey = BurstAlign.Plane(a.qw, a.qh, FloatArray(0))      // sizes only
+                    gRef = a.reference(rgT, cfg)
+                } else {
+                    val rg = greys[ref]!!; refGrey = rg
+                    cfg = al.config(rg, prm.tile)
+                    refPyr = al.reference(rg, cfg)
+                }
                 val lut = BurstAlign.noiseLut(nm[0], nm[1])
                 val ub = BurstAlign.unblocker(rd, w, h, black, white, intArrayOf(pat.indexOf(1), pat.lastIndexOf(1)), nm[0], nm[1])
                 g.prepare(ref, lut, 10, prm, ub, w / 8, h / 8)
@@ -129,13 +144,26 @@ class HdrBurst(
         if (c != null) { log("HDR merge (CPU) " + c.add(data)); gains[k] = 1f; return }
         val g = gpu ?: return
         val tA = System.currentTimeMillis()
-        val rg = refGrey!!; var mg = greys[k]!!
-        val gain = BurstAlign.gain(rg, mg)
-        if (kotlin.math.abs(gain - 1f) > 0.02f) mg = BurstAlign.Plane(mg.w, mg.h, FloatArray(mg.p.size) { (mg.p[it] * gain).coerceAtMost(1f) })
+        val rg = refGrey!!
+        val a = ga
+        // brightness match + alignment: on the GPU (greys from the uploaded raw frame), else on the CPU
+        val gain: Float
+        var mg: BurstAlign.Plane? = null; var mgT: GpuAlign.T? = null
+        if (a != null) {
+            var t = ggreys[k] ?: a.grey(k); ggreys[k] = null
+            gain = BurstAlign.gain(refHalf!!, a.half(t))
+            if (kotlin.math.abs(gain - 1f) > 0.02f) { a.del(t); t = a.grey(k, gain, true) }
+            mgT = t
+        } else {
+            var p = greys[k]!!
+            gain = BurstAlign.gain(rg, p)
+            if (kotlin.math.abs(gain - 1f) > 0.02f) p = BurstAlign.Plane(p.w, p.h, FloatArray(p.p.size) { (p.p[it] * gain).coerceAtMost(1f) })
+            mg = p
+        }
         // gyroscope: how the picture moved between the reference and this frame, as a candidate start for the search
         val rot = if (geom != null && gyro != null) gyro.rotation(mid(ref), mid(k)) else null
         val prior: ((Float, Float) -> FloatArray)? = rot?.let { r -> { gx, gy -> Gyro.imageShift(r, 2 * gx, 2 * gy, w, h, geom!!.fPx, geom.orient).let { s -> floatArrayOf(s[0] / 2, s[1] / 2) } } }
-        val f = al.align(refPyr!!, mg, prior)
+        val f = if (a != null) a.align(gRef!!, mgT!!, prior) else al.align(refPyr!!, mg!!, prior)
         val rig = al.rigidify(f)
         rigidShift[k] = floatArrayOf(rig.cx, rig.cy)
         val fl = al.flowTexture(f, rg.w, rg.h)
@@ -147,7 +175,7 @@ class HdrBurst(
         log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px (frame %+.2f/%+.2f%s) · gyro %s · brightness x%.3f · %d ms",
             k, (ts[k] - ts[ref]) / 1e6, cs[0] * 2, cs[1] * 2, rig.cx * 2, rig.cy * 2,
             if (rig.snapped > 0) String.format(Locale.US, ", %d of %d tiles off it snapped", rig.snapped, rig.tiles) else "",
-            if (pr != null) String.format(Locale.US, "%+.1f/%+.1f px (start used on %d tiles)", pr[0] * 2, pr[1] * 2, al.priorUsed) else "n/a",
+            if (pr != null) String.format(Locale.US, "%+.1f/%+.1f px (start used on %d tiles)", pr[0] * 2, pr[1] * 2, a?.priorUsed ?: al.priorUsed) else "n/a",
             gain, System.currentTimeMillis() - tA))
     }
 
@@ -176,20 +204,29 @@ class HdrBurst(
         val gl = FloatArray(n) { if (it == ref) 1f else if (done[it] && gains[it] > 0f) gains[it] else 0f }
         for (k in outliers(gl)) gl[k] = 0f
         val planes = Array(3) { ShortArray(w * h) }; val data = ShortArray(w * h)
-        var usedSum = 0.0
         val nOther = (0 until n).count { it != ref && gl[it] > 0f }
-        g.fuse(n, ref, gl, clipSkip, frameT = min(4f, max(0.5f, 0.6f * nOther))) { y0, rows, buf ->
-            for (r in 0 until rows) {
-                val y = y0 + r; var rowUsed = 0.0
-                for (x in 0 until w) {
-                    val o = (r * w + x) * 4; val i = y * w + x
-                    for (c in 0 until 3) planes[c][i] = enc(buf.get(o + c))
-                    rowUsed += buf.get(o + 3)
-                    data[i] = planes[pat[(y and 1) * 2 + (x and 1)]][i]
+        // fused and encoded on the GPU, read straight into the planes and the mosaic
+        val frameT = min(4f, max(0.5f, 0.6f * nOther))
+        val usedSum = try { g.fuseEncoded(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, planes = planes, mosaic = data) }
+        catch (t: Throwable) {
+            // the read-back of the encoded strips failed on this driver: the float strips and the CPU encoding (slower)
+            log("HDR GPU encoding failed ($t) - CPU encoding")
+            var used = 0.0
+            g.fuse(n, ref, gl, clipSkip, frameT = frameT) { y0, rows, buf ->
+                for (r in 0 until rows) {
+                    val y = y0 + r
+                    for (x in 0 until w) {
+                        val o = (r * w + x) * 4; val i = y * w + x
+                        for (c in 0 until 3) planes[c][i] = enc(buf.get(o + c))
+                        used += buf.get(o + 3)
+                        data[i] = planes[pat[(y and 1) * 2 + (x and 1)]][i]
+                    }
                 }
-                usedSum += rowUsed
             }
+            used
         }
+        // the GPU's aligner and greys are done with
+        ga?.let { a -> a.del(gRef); gRef = null; for (k in 0 until n) { a.del(ggreys[k]); ggreys[k] = null } }
         info += String.format(Locale.US, " · %d frames, %.2f used per pixel", used, usedSum / (w.toDouble() * h))
         log(String.format(Locale.US, "HDR merged %d frames on the GPU (reference %d) · %.2f frames per pixel · fusion %d ms · total %d ms",
             used, ref, usedSum / (w.toDouble() * h), System.currentTimeMillis() - tF, System.currentTimeMillis() - t0))

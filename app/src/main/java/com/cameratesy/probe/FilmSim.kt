@@ -39,11 +39,15 @@ object FilmSim {
         }
     }
 
-    fun cpu(ctx: Context, i: Int, abs: Boolean): CpuLut {
-        val bmp = ctx.assets.open(path(i, abs)).use { BitmapFactory.decodeStream(it) }
-        val px = IntArray(1024 * 32); bmp.getPixels(px, 0, 1024, 0, 0, 1024, 32); bmp.recycle()
-        return CpuLut.fromStrip(px)
+    /** The LUT on the CPU, loaded once per process (every RAW shot's exposure solve asked for Provia again). */
+    fun cpu(ctx: Context, i: Int, abs: Boolean): CpuLut = synchronized(cpuCache) {
+        cpuCache.getOrPut(path(i, abs)) {
+            val bmp = ctx.assets.open(path(i, abs)).use { BitmapFactory.decodeStream(it) }
+            val px = IntArray(1024 * 32); bmp.getPixels(px, 0, 1024, 0, 0, 1024, 32); bmp.recycle()
+            CpuLut.fromStrip(px)
+        }
     }
+    private val cpuCache = HashMap<String, CpuLut>()
 }
 
 /** Trilinear 32^3 LUT on the CPU (exposure solve for the RAW develop, depth/preview input). Values 0..1. */
