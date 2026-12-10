@@ -1,0 +1,159 @@
+<!doctype html><html><body><script>
+// GPU develop validation: the passes of GpuDevelop.develop in WebGL2 with the app's shaders (assets/shaders/develop),
+// on data exported by DevelopGpuExport (raw, plan, the CPU develop's 8-bit output); returns the difference.
+const A = '/app/src/main/assets/shaders/';
+let gl; const P = {};
+const txt = async u => (await fetch(u)).text();
+async function init() {
+  gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl.getExtension('EXT_color_buffer_float')) return 'no EXT_color_buffer_float';
+  const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'develop/common.glsl');
+  for (const n of ['mosaic', 'hlrebuild', 'hlrim', 'ltmlevel0', 'down', 'ltmcollapse', 'ltmgain', 'ltmsample', 'chdir', 'chgreen', 'median', 'atrous', 'final']) {
+    const fs = '#version 300 es\n' + common + '\n' + await txt(A + 'develop/' + n + '.frag');
+    const p = gl.createProgram();
+    for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+      const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return n + ': ' + gl.getShaderInfoLog(sh);
+      gl.attachShader(p, sh);
+    }
+    gl.linkProgram(p); if (!gl.getProgramParameter(p, gl.LINK_STATUS)) return n + ' link: ' + gl.getProgramInfoLog(p);
+    P[n] = p;
+  }
+  return 'ok';
+}
+const FMT = { RGBA32F: [gl => gl.RGBA32F, gl => gl.RGBA, gl => gl.FLOAT], RG32F: [gl => gl.RG32F, gl => gl.RG, gl => gl.FLOAT], R32F: [gl => gl.R32F, gl => gl.RED, gl => gl.FLOAT],
+  RGBA8: [gl => gl.RGBA8, gl => gl.RGBA, gl => gl.UNSIGNED_BYTE], RGBA16F: [gl => gl.RGBA16F, gl => gl.RGBA, gl => gl.HALF_FLOAT], R16UI: [gl => gl.R16UI, gl => gl.RED_INTEGER, gl => gl.UNSIGNED_SHORT],
+  RGB32F: [gl => gl.RGB32F, gl => gl.RGB, gl => gl.FLOAT] };
+function tex(w, h, f, data = null) {
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); const [i, fm, ty] = FMT[f];
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.texImage2D(gl.TEXTURE_2D, 0, i(gl), w, h, 0, fm(gl), ty(gl), data);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+  return {t, w, h};
+}
+function del(T) { if (T) gl.deleteTexture(T.t); }
+const fb = () => window.FB || (window.FB = gl.createFramebuffer());
+// one pass: common uniforms (as GpuDevelop.draw) + the pass's own; texs [name, T, unit, target?]
+function draw(name, J, outs, u = {}, texs = [], w, h) {
+  const p = P[name]; gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, fb());
+  for (let i = 0; i < 2; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, i < outs.length ? outs[i].t : null, 0);
+  gl.drawBuffers(outs.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER); if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error(name + ' incomplete ' + st);
+  gl.viewport(0, 0, w || outs[0].w, h || outs[0].h);
+  const L = n => gl.getUniformLocation(p, n), pl = J.plan;
+  gl.uniform4f(L('uBlack'), ...pl.black); gl.uniform4f(L('uScale'), ...pl.scale); gl.uniform4i(L('uPat'), ...pl.pat);
+  gl.uniform2i(L('uSize'), pl.w, pl.h); gl.uniform2i(L('uQ'), pl.w >> 1, pl.h >> 1); gl.uniform2i(L('uGB'), pl.gbw, pl.gbh);
+  const all = [['uRaw', J.raw, 0], ['uGains', J.gains, 1]].concat(J.rgb ? [['uRgb', J.rgb, 2, gl.TEXTURE_2D_ARRAY]] : []).concat(texs);
+  for (const [n, T, unit, target] of all) { const l = L(n); if (l === null) continue; gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(target || gl.TEXTURE_2D, T.t); gl.uniform1i(l, unit); }
+  for (const [n, v] of Object.entries(u)) {
+    const l = L(n); if (l === null) continue;
+    if (v.i !== undefined) { if (v.i.length === 2) gl.uniform2i(l, ...v.i); else gl.uniform1i(l, v.i[0]); }
+    else if (v.m3) gl.uniformMatrix3fv(l, true, v.m3);
+    else if (v.v4) gl.uniform4fv(l, v.v4);
+    else if (Array.isArray(v)) gl.uniform2f(l, v[0], v[1]); else gl.uniform1f(l, v);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+  const e = gl.getError(); if (e) throw new Error(name + ' gl error ' + e);
+}
+function readF(T, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0); gl.readBuffer(gl.COLOR_ATTACHMENT0);
+  const a = new Float32Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, a); return a; }
+
+async function run(dir, name) {
+  const plan = await (await fetch(dir + '/plan_' + name + '.json')).json();
+  const w = plan.w, h = plan.h, qw = w >> 1, qh = h >> 1;
+  const raw = new Uint16Array(await (await fetch(dir + '/raw_' + name + '.u16')).arrayBuffer());
+  const cpu = new Uint8Array(await (await fetch(dir + '/cpu_' + name + '.rgb')).arrayBuffer());
+  const J = {plan, raw: tex(w, h, 'R16UI', raw), gains: tex(plan.gbw, plan.gbh, 'RGB32F', new Float32Array(plan.gains))};
+  if (plan.merged) {
+    const rgb = new Uint16Array(await (await fetch(dir + '/rgb_' + name + '.u16')).arrayBuffer());
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t); gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R16UI, w, h, 3, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, rgb);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    J.rgb = {t};
+  } else {
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D_ARRAY, t);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.R16UI, 1, 1, 1, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, new Uint16Array(1));
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    J.rgb = {t};
+  }
+  const t0 = performance.now();
+  let m = tex(qw, qh, 'RGBA32F'); draw('mosaic', J, [m]);
+  if (plan.hl) {
+    const fwT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fw)), fsT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fs));
+    const m2 = tex(qw, qh, 'RGBA32F');
+    draw('hlrebuild', J, [m2], {uGW: {i: [plan.gw, plan.gh]}, uBq: {i: [plan.bq]}, uGlob4: {v4: new Float32Array(plan.glob)}}, [['uM', m, 3], ['uFW', fwT, 4], ['uFS', fsT, 5]]);
+    draw('hlrim', J, [m], {}, [['uM', m2, 3]]); del(m2); del(fwT); del(fsT);
+  }
+  let gainT = null, ltmMul = 1;
+  if (plan.ltm) {
+    const g0 = plan.g; let gl_ = g0; const grid = plan.grid;
+    for (let iter = 0; iter < 2; iter++) {
+      const l0 = tex(qw, qh, 'RGBA32F'); draw('ltmlevel0', J, [l0], {uCcm: {m3: plan.ccm}, uGs: gl_ / plan.ratio, uGl: gl_}, [['uM', m, 3]]);
+      const pyr = [l0];
+      while (pyr[pyr.length - 1].w > 8 && pyr[pyr.length - 1].h > 8) {
+        const s = pyr[pyr.length - 1], ow = (s.w + 1) >> 1, oh = (s.h + 1) >> 1;
+        const tmp = tex(ow, s.h, 'RGBA32F'); draw('down', J, [tmp], {uSrcN: {i: [s.w, s.h]}, uDir: {i: [1, 0]}}, [['uSrc', s, 3]]);
+        const d = tex(ow, oh, 'RGBA32F'); draw('down', J, [d], {uSrcN: {i: [tmp.w, tmp.h]}, uDir: {i: [0, 1]}}, [['uSrc', tmp, 3]]);
+        del(tmp); pyr.push(d);
+      }
+      const top = pyr.length - 1;
+      let acc = tex(pyr[top].w, pyr[top].h, 'R32F'); draw('ltmcollapse', J, [acc], {uTop: {i: [1]}}, [['uFine', pyr[top], 3], ['uCoarse', pyr[top], 4], ['uPrev', pyr[top], 5]]);
+      for (let l = top - 1; l >= 0; l--) {
+        const nx = tex(pyr[l].w, pyr[l].h, 'R32F');
+        draw('ltmcollapse', J, [nx], {uCoarseN: {i: [pyr[l + 1].w, pyr[l + 1].h]}, uTop: {i: [0]}}, [['uFine', pyr[l], 3], ['uCoarse', pyr[l + 1], 4], ['uPrev', acc, 5]]);
+        del(acc); acc = nx;
+      }
+      for (let k = 1; k < pyr.length; k++) del(pyr[k]);
+      del(gainT);
+      const gT = tex(qw, qh, 'RG32F'); draw('ltmgain', J, [gT], {uGl: gl_, uRatio: plan.ratio}, [['uFused', acc, 3], ['uLevel0', l0, 4]]);
+      del(acc); del(l0); gainT = gT;
+      if (iter === 1) break;
+      const [gx0, gy0, st, nx, ny] = grid;
+      const sT = tex(nx, ny, 'RGBA32F'); draw('ltmsample', J, [sT], {uOrg: {i: [gx0, gy0]}, uSt: {i: [st]}}, [['uGain', gT, 3]]);
+      const s = readF(sT, nx, ny); del(sT);
+      const before = new Float32Array(nx * ny), after = new Float32Array(nx * ny);
+      for (let i = 0; i < nx * ny; i++) { before[i] = Math.fround(s[i * 4 + 1] * gl_); after[i] = Math.fround(s[i * 4 + 1] * gl_ * s[i * 4]); }
+      before.sort(); after.sort();
+      const mb = before[before.length >> 1], ma = after[after.length >> 1];
+      const k = ma > 1e-5 ? Math.min(2, Math.max(1, mb / ma)) : 1;
+      window.LTMK = k;
+      if (k < 1.02) break;
+      gl_ *= k;
+    }
+    ltmMul = gl_ / g0;
+  }
+  const dir2 = tex(qw, qh, 'RG32F'); draw('chdir', J, [dir2], {uNoise: plan.noise}, [['uM', m, 3]]);
+  let c = tex(qw, qh, 'RGBA32F'); const gpl = tex(qw, qh, 'RGBA32F');
+  draw('chgreen', J, [c, gpl], {uMerged: {i: [plan.merged ? 1 : 0]}, uCe: plan.ce}, [['uM', m, 3], ['uDir', dir2, 4]]);
+  del(dir2); del(m);
+  let c2 = tex(qw, qh, 'RGBA32F'); draw('median', J, [c2], {}, [['uC', c, 3]]); [c, c2] = [c2, c];
+  if (plan.denoise > 0) {
+    const kc0 = 1 / (3 * 3 * plan.denoise * plan.denoise);
+    for (let lv = 0; lv < 5; lv++) { draw('atrous', J, [c2], {uS: {i: [1 << lv]}, uNoise: plan.noise, uCe: plan.ce, uKy: 1 / 9, uKc: kc0 * (1 << lv)}, [['uC', c, 3]]); [c, c2] = [c2, c]; }
+  }
+  // output in one strip (the harness has the memory); RGBA8 read back
+  const o8 = tex(w, h, 'RGBA8'), o16 = tex(w, h, 'RGBA16F');
+  draw('final', J, [o8, o16], {uLtm: {i: [gainT ? 1 : 0]}, uLtmMul: ltmMul, uCcm: {m3: plan.ccm}, uExpG: plan.g, uNoise: plan.noise, uCe: plan.ce, uWT: plan.wT, uY0: {i: [0]}},
+    [['uG', gpl, 3], ['uC', c, 4], ['uGain', gainT || gpl, 5]]);
+  gl.readBuffer(gl.COLOR_ATTACHMENT0);
+  const out = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  const ms = performance.now() - t0;
+  // compare with the CPU develop
+  let sum = 0, mx = 0, n1 = 0, n2 = 0, n8 = 0; const hist = new Array(9).fill(0);
+  let worst = null;
+  for (let i = 0; i < w * h; i++) for (let k = 0; k < 3; k++) {
+    const d = Math.abs(out[i * 4 + k] - cpu[i * 3 + k]); sum += d; if (d > mx) { mx = d; worst = [i % w, (i / w) | 0, k, out[i * 4 + k], cpu[i * 3 + k]]; }
+    if (d > 1) n1++; if (d > 2) n2++; if (d > 8) n8++; hist[Math.min(8, d)]++;
+  }
+  const N = w * h * 3;
+  // image of the difference (x16) for a look
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const id = cv.getContext('2d').createImageData(w, h);
+  for (let i = 0; i < w * h; i++) { for (let k = 0; k < 3; k++) id.data[i * 4 + k] = Math.min(255, Math.abs(out[i * 4 + k] - cpu[i * 3 + k]) * 16); id.data[i * 4 + 3] = 255; }
+  cv.getContext('2d').putImageData(id, 0, 0);
+  const gv = document.createElement('canvas'); gv.width = w; gv.height = h; const gd = gv.getContext('2d').createImageData(w, h);
+  for (let i = 0; i < w * h; i++) { for (let k = 0; k < 3; k++) gd.data[i * 4 + k] = out[i * 4 + k]; gd.data[i * 4 + 3] = 255; }
+  gv.getContext('2d').putImageData(gd, 0, 0);
+  return {name, ms: Math.round(ms), mean: sum / N, max: mx, worst, gt1: n1 / N, gt2: n2 / N, gt8: n8 / N, hist: hist.map(v => +(v / N).toFixed(5)), ltmK: window.LTMK,
+    diff: cv.toDataURL('image/png'), gpu: gv.toDataURL('image/png')};
+}
+</script></body></html>

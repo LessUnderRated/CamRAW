@@ -11,8 +11,8 @@ android {
         applicationId = "com.cameratesy.probe"
         minSdk = 31
         targetSdk = 36
-        versionCode = 95
-        versionName = "0.95"
+        versionCode = 96
+        versionName = "0.96"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
@@ -54,7 +54,7 @@ dependencies {
 tasks.withType<Test>().configureEach {
     systemProperty("burst.photo", System.getProperty("burst.photo") ?: "")
     systemProperty("burst.out", System.getProperty("burst.out") ?: "")
-    for (k in listOf("raw.in", "raw.luts", "raw.out", "raw.dbg", "raw.over", "noise.in", "noise.out")) systemProperty(k, System.getProperty(k) ?: "")
+    for (k in listOf("raw.in", "raw.luts", "raw.out", "raw.dbg", "raw.over", "noise.in", "noise.out", "dev.in", "dev.out", "dev.lut")) systemProperty(k, System.getProperty(k) ?: "")
     testLogging { showStandardStreams = true }
     maxHeapSize = "3g"
 }

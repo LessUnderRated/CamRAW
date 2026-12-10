@@ -1674,8 +1674,13 @@ class CameraActivity : Activity() {
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
                         val wp = dev.whitePoint(st, ev)
+                        // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
+                        // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
+                        val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
+                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop), hdr = true) }
+                        } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop instead"); null } else null
                         // the half-float copy needs ~100 MB of native memory more: if memory runs out, the 8-bit develop
-                        try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
+                        gpu ?: try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
                         catch (e: OutOfMemoryError) {
                             AppLog.log(this, "RAW develop: out of memory with the half-float copy - 8-bit develop instead"); System.gc()
                             dev.develop(inpC, ev, white = wp, crop = crop, hdr = false)
