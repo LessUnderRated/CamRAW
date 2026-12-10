@@ -2283,7 +2283,7 @@ class CameraActivity : Activity() {
     private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false) {
         if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
-            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true) }
+            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true); if (mode == MODE_HDRP) putExtra("hdrPlus", true) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 

@@ -106,6 +106,8 @@ class EditorActivity : Activity() {
     companion object {
         /** save formats; the intent extra (the camera's HEIF mode) overrides the saved choice for one photo */
         const val EXTRA_SAVE_FMT = "saveFmt"
+        /** METERING option: expose for the tapped spot of the picture itself ([tapMeter]); the default for HDR+ shots */
+        const val METER_TAP = 6
         const val FMT_UHDR = "uhdr"; const val FMT_JPEG = "jpeg"; const val FMT_HEIC_HLG = "heic_hlg"; const val FMT_HEIC_SDR = "heic_sdr"
     }
 
@@ -162,6 +164,8 @@ class EditorActivity : Activity() {
                     ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
                 selectLens(start)
                 if (fromCamera) Shared.params?.let { params.copyFrom(it); params.view = 0; updateTitle(); requestRender() }
+                // HDR+: tapping the picture exposes for that spot (and focuses there), as the bracket was shot for
+                if (intent.getBooleanExtra("hdrPlus", false)) { params.metering = METER_TAP; params.meterShift = 0f; if (currentTab == "LIGHT") selectTab("LIGHT") }
             }
             if (merging) setPill("Merging…")
         } catch (t: Throwable) {
@@ -290,6 +294,7 @@ class EditorActivity : Activity() {
     /** METERING: the exposure shift that puts what the chosen mode reads at middle grey, from the shot's light map. */
     private fun applyMetering() {
         val ms = Shared.meterShot; val m = params.metering
+        if (m == METER_TAP) { tapMeter(); return }
         if (ms == null || m == 0) { params.meterShift = 0f; meterRead = Float.NaN; return }
         // the tapped point, in the uncropped picture, then in the sensor frame (the picture is rotated and centre-cropped)
         val c = if (curCrop > 0f) curCrop else 1f
@@ -303,7 +308,46 @@ class EditorActivity : Activity() {
         params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.evCapture, ms.grid.yTarget)) - ms.evDev).coerceIn(-5f, 5f)    // an HDR+ bracket holds ~5 EV more
     }
 
+    /** The tapped spot's brightness (linear, before EXPOSURE), [tapMeter]; NaN: none yet. */
+    @Volatile private var tapLuma = Float.NaN
+
+    /**
+     * TAP metering: the picture itself around the tapped point - the median brightness of a spot ~2.5% of the frame
+     * across, read from the photo being edited (the RAW / HDR / HDR+ develop with all its range, highlights above white
+     * included) - is put at middle grey (18%). Like a camera's tap-to-expose, after the shot; EXPOSURE stays on top as
+     * compensation. Needs no light map, so it works on any photo.
+     */
+    @Volatile private var tapped = false
+    private fun tapMeter() {
+        // nothing until a tap: the picture stays as developed (also when the finished develop swaps in)
+        if (!tapped) { params.meterShift = 0f; tapLuma = Float.NaN; return }
+        val pv = preview ?: run { params.meterShift = 0f; return }
+        val cx = (focusUv[0] * pv.width).toInt().coerceIn(0, pv.width - 1); val cy = (focusUv[1] * pv.height).toInt().coerceIn(0, pv.height - 1)
+        val r = maxOf(3, (0.0125f * maxOf(pv.width, pv.height)).toInt())
+        val ys = ArrayList<Float>((2 * r + 1) * (2 * r + 1))
+        val step = maxOf(1, r / 8)
+        var y = cy - r
+        while (y <= cy + r) {
+            var x = cx - r
+            while (x <= cx + r) {
+                if (x in 0 until pv.width && y in 0 until pv.height && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) {
+                    // getColor keeps values above 1 of the half-float develop (getPixel would clip them at white)
+                    val c = pv.getColor(x, y)
+                    ys += 0.2126f * RawDevelop.dec(c.red()) + 0.7152f * RawDevelop.dec(c.green()) + 0.0722f * RawDevelop.dec(c.blue())
+                }
+                x += step
+            }
+            y += step
+        }
+        if (ys.isEmpty()) return
+        ys.sort(); val lum = ys[ys.size / 2]
+        tapLuma = lum
+        params.meterShift = if (lum > 1e-5f) kotlin.math.log2(0.18f / lum).coerceIn(-6f, 6f) else 6f
+    }
+
     private fun meterNote(i: Int): String = when {
+        i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: that spot becomes middle grey"
+            else String.format(Locale.US, "tapped spot at %.1f%% grey -> %+.1f EV · tap elsewhere to re-expose", tapLuma * 100, params.meterShift)
         Shared.meterShot == null && merging -> "developing the RAW…"
         Shared.meterShot == null -> "RAW, HDR and HDR+ shots only (this picture has no light map)"
         i == 0 -> "as developed · matched to the phone's exposure"
@@ -637,7 +681,7 @@ class EditorActivity : Activity() {
     private fun controls(tab: String): List<Ctl> = when (tab) {
         // exposure first, as a develop starts (METERING: chosen after the shot from the capture's light map)
         "LIGHT" -> listOf(
-            Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
+            Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH", "TAP"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
                 note = { meterNote(it) }),
             Ctl("EXPOSURE", -4f, 4f, 0f, listOf("-4", "-2", "0", "+2", "+4"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
@@ -821,7 +865,7 @@ class EditorActivity : Activity() {
                 val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                 fun refresh() {
                     row.removeAllViews(); val cur = c.getOpt(params); valueText.text = c.note(cur)
-                    for ((i, lbl) in c.options.withIndex()) row.addView(text(lbl, 11.5f, if (i == cur) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
+                    for ((i, lbl) in c.options.withIndex()) row.addView(text(lbl, if (c.options.size > 6) 10f else 11.5f, if (i == cur) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
                         gravity = Gravity.CENTER
                         background = roundBg(if (i == cur) Color.argb(70, 255, 255, 255) else Color.argb(60, 0, 0, 0), 10f, if (i == cur) 1 else 0, accent)
                         setOnClickListener { c.setOpt(params, i); updateTitle(); requestRender(); refresh() }
@@ -1225,7 +1269,8 @@ class EditorActivity : Activity() {
             if (now - lastMoveFocus < 60) return
             lastMoveFocus = now
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
-            if (params.metering == 4) applyMetering()          // spot metering follows the tapped point
+            if (params.metering == METER_TAP) tapped = true
+            if (params.metering == 4 || params.metering == METER_TAP) applyMetering()    // spot / tap metering follow the tapped point
             requestRender()
         }
     }
