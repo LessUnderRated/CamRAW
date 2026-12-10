@@ -1679,7 +1679,7 @@ class CameraActivity : Activity() {
                         // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
                         // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
                         val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
-                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop), hdr = true, orient = sensorOrientation, crop = crop) }
+                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop, gpuStats = true), hdr = true, orient = sensorOrientation, crop = crop) }
                         } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop instead"); null } else null
                         // the half-float copy needs ~100 MB of native memory more: if memory runs out, the 8-bit develop
                         gpu ?: try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
@@ -1884,7 +1884,7 @@ class CameraActivity : Activity() {
                 if (jpeg != null) { toast("RAW timed out — using JPEG"); openJpeg() } else { done.set(true); hb?.close(); stopReaders(); burstBusy = false; toast("Capture timed out") }
                 return@Runnable
             }
-            if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); openEarly(); mergeExec.execute { mergedFinish() }; return@Runnable }
+            if (merger != null) { AppLog.log(this, "HDR: burst timed out after $mergeGot of $mergeWant frames, merging what arrived"); openEarly(); if (!mergeExec.isShutdown) try { mergeExec.execute { mergedFinish() } } catch (_: java.util.concurrent.RejectedExecutionException) {}; return@Runnable }
             AppLog.log(this, "RAW timeout at frame $shot · jpeg ${jpeg != null} · image ${rawImg != null} · result ${rawRes != null}")
             if (phys != null && best == null) { physRawBroken = true; AppLog.log(this, "Tele physical RAW never arrived: from now on the optical tele without RAW") }
             val b = best
@@ -1921,10 +1921,10 @@ class CameraActivity : Activity() {
                 val data = try { rawData(img) } catch (t: Throwable) { null } finally { img.close() }
                 val last = mergeGot == mergeWant
                 if (last) openEarly()
-                mergeExec.execute {
+                if (!mergeExec.isShutdown) try { mergeExec.execute {
                     if (data != null && !mergeDone.get()) try { AppLog.log(this, "HDR merge " + m.add(data)) } catch (t: Throwable) { AppLog.log(this, "HDR merge frame failed: ${t.message}") }
                     if (last) mergedFinish()
-                }
+                } } catch (_: java.util.concurrent.RejectedExecutionException) {}     // a frame after the merge was finished
                 return@setOnImageAvailableListener
             }
             rawImg?.close(); rawImg = img; onRaw()

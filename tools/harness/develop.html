@@ -8,7 +8,7 @@ async function init() {
   gl = document.createElement('canvas').getContext('webgl2');
   if (!gl.getExtension('EXT_color_buffer_float')) return 'no EXT_color_buffer_float';
   const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'develop/common.glsl');
-  for (const n of ['mosaic', 'hlrebuild', 'hlrim', 'ltmlevel0', 'down', 'ltmcollapse', 'ltmgain', 'ltmsample', 'chdir', 'chgreen', 'median', 'atrous', 'final']) {
+  for (const n of ['mosaic', 'hlblock', 'hlrebuild', 'hlrim', 'ltmlevel0', 'down', 'ltmcollapse', 'ltmgain', 'ltmsample', 'chdir', 'chgreen', 'median', 'atrous', 'final']) {
     const fs = '#version 300 es\n' + common + '\n' + await txt(A + 'develop/' + n + '.frag');
     const p = gl.createProgram();
     for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -58,6 +58,30 @@ function draw(name, J, outs, u = {}, texs = [], w, h) {
 function readF(T, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0); gl.readBuffer(gl.COLOR_ATTACHMENT0);
   const a = new Float32Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, a); return a; }
 
+// RawDevelop.fillField: push to FILL_LEVELS (3) coarser levels, then pull back with each parent's say at 1/4
+function fillField(fld, gw, gh) {
+  const lv = [fld], lw = [gw], lh = [gh];
+  while (lv.length <= 3 && (lw[lw.length - 1] > 1 || lh[lh.length - 1] > 1)) {
+    const cw = lw[lw.length - 1], ch = lh[lh.length - 1], pw = (cw + 1) >> 1, ph = (ch + 1) >> 1, src = lv[lv.length - 1], dst = new Float32Array(pw * ph * 12);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const so = (y * cw + x) * 12, d = ((y >> 1) * pw + (x >> 1)) * 12; for (let k = 0; k < 12; k++) dst[d + k] = Math.fround(dst[d + k] + src[so + k]); }
+    lv.push(dst); lw.push(pw); lh.push(ph);
+  }
+  const t = lv[lv.length - 1]; let ew = new Float32Array(lw[lw.length - 1] * lh[lh.length - 1] * 6), es = new Float32Array(ew.length);
+  for (let i = 0; i < ew.length; i++) { ew[i] = t[i * 2]; es[i] = t[i * 2 + 1]; }
+  for (let lev = lv.length - 2; lev >= 0; lev--) {
+    const cw = lw[lev], ch = lh[lev], pw = lw[lev + 1], ph = lh[lev + 1], src = lv[lev], nw = new Float32Array(cw * ch * 6), ns = new Float32Array(cw * ch * 6);
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+      const px = Math.min(Math.max((x + 0.5) / 2 - 0.5, 0), pw - 1), py = Math.min(Math.max((y + 0.5) / 2 - 0.5, 0), ph - 1);
+      const x0 = px | 0, y0 = py | 0, x1 = Math.min(pw - 1, x0 + 1), y1 = Math.min(ph - 1, y0 + 1), fx = px - x0, fy = py - y0, so = (y * cw + x) * 12, eo = (y * cw + x) * 6;
+      for (let k = 0; k < 6; k++) {
+        const bil = T => (T[(y0 * pw + x0) * 6 + k] * (1 - fx) + T[(y0 * pw + x1) * 6 + k] * fx) * (1 - fy) + (T[(y1 * pw + x0) * 6 + k] * (1 - fx) + T[(y1 * pw + x1) * 6 + k] * fx) * fy;
+        nw[eo + k] = src[so + k * 2] + 0.25 * bil(ew); ns[eo + k] = src[so + k * 2 + 1] + 0.25 * bil(es);
+      }
+    }
+    ew = nw; es = ns;
+  }
+  return [ew, es];
+}
 async function run(dir, name) {
   const plan = await (await fetch(dir + '/plan_' + name + '.json')).json();
   const w = plan.w, h = plan.h, qw = w >> 1, qh = h >> 1;
@@ -78,6 +102,35 @@ async function run(dir, name) {
   }
   const t0 = performance.now();
   let m = tex(qw, qh, 'RGBA32F'); draw('mosaic', J, [m]);
+  if (plan.hl && plan.fw.length === 0) {
+    // GpuDevelop: per-block statistics on the GPU, read back, the fill pyramid (RawDevelop.fillField) here
+    const b = [0, 1, 2, 3].map(() => tex(plan.gw, plan.gh, 'RGBA32F'));
+    draw('hlblock', J, b.slice(0, 2), {uBq: {i: [plan.bq]}});   // WebGL2 harness: 2 targets per draw, twice
+    const fld = new Float32Array(plan.gw * plan.gh * 12); let nb = 0;
+    const rd = T => { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0); gl.readBuffer(gl.COLOR_ATTACHMENT0);
+      const a = new Float32Array(plan.gw * plan.gh * 4); gl.readPixels(0, 0, plan.gw, plan.gh, gl.RGBA, gl.FLOAT, a); return a; };
+    const r0 = rd(b[0]), r1 = rd(b[1]);
+    window.HLMRT = [r0, r1];
+    for (let i = 0; i < plan.gw * plan.gh; i++) for (let c = 0; c < 4; c++) { fld[i * 12 + c] = r0[i * 4 + c]; fld[i * 12 + 4 + c] = r1[i * 4 + c]; }
+    b.forEach(del);
+    // outputs 2, 3 need a second draw with them on attachments 0, 1 (layout locations fixed): re-run with all four
+    const b4 = [0, 1, 2, 3].map(() => tex(plan.gw, plan.gh, 'RGBA32F'));
+    { const p = P['hlblock']; gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, fb());
+      for (let i = 0; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, b4[i].t, 0);
+      gl.drawBuffers([0, 1, 2, 3].map(i => gl.COLOR_ATTACHMENT0 + i)); gl.viewport(0, 0, plan.gw, plan.gh);
+      const L = n => gl.getUniformLocation(p, n);
+      gl.uniform4f(L('uBlack'), ...plan.black); gl.uniform4f(L('uScale'), ...plan.scale); gl.uniform4i(L('uPat'), ...plan.pat);
+      gl.uniform2i(L('uSize'), plan.w, plan.h); gl.uniform2i(L('uQ'), plan.w >> 1, plan.h >> 1); gl.uniform2i(L('uGB'), plan.gbw, plan.gbh); gl.uniform1i(L('uBq'), plan.bq);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, J.raw.t); gl.uniform1i(L('uRaw'), 0);
+      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, J.gains.t); gl.uniform1i(L('uGains'), 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      for (let i = 1; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, null, 0); gl.drawBuffers([gl.COLOR_ATTACHMENT0]); }
+    const r2 = rd(b4[2]), r3 = rd(b4[3]);
+    for (let i = 0; i < plan.gw * plan.gh; i++) { for (let c = 0; c < 4; c++) fld[i * 12 + 8 + c] = r2[i * 4 + c]; nb += r3[i * 4 + 1]; }
+    b4.forEach(del);
+    window.HLNB = nb;
+    if (nb > 0) { const [ew, es] = fillField(fld, plan.gw, plan.gh); plan.fw = Array.from(ew); plan.fs = Array.from(es); } else plan.hl = false;
+  }
   if (plan.hl) {
     const fwT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fw)), fsT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fs));
     const m2 = tex(qw, qh, 'RGBA32F');

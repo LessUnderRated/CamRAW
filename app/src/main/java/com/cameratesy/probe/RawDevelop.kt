@@ -890,18 +890,61 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         }
     }
 
-    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f): Plan {
+    /** [gpuStats]: leave the per-block highlight statistics to the GPU ([GpuDevelop] fills them in; the frame-wide
+     *  colour statistic then comes from every other quad in each direction, weights x4). */
+    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false): Plan {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val scale = scales(inp)
         val ltm = white > LTM_FROM
         val ratio = min(max(1f, white), LTM_RATIO)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val gg = gainGrid(inp)
-        val hs = hlStats(inp, gg)
+        val hs = if (gpuStats) hlGlob(inp, gg) else hlStats(inp, gg)
         val noise = noiseModel(inp)
         val ce = 4f * kotlin.math.sqrt(max(noise[1], 1e-12f)) * gg.g.let { g -> var sg = 0f; var k = 1; while (k < g.size) { sg += g[k]; k += 3 }; sg / (g.size / 3) } + 1e-4f
         return Plan(pat, scale, gg.bw, gg.bh, gg.g, hs.any, hs.bq, hs.gw, hs.gh, hs.fw, hs.fs, hs.glob, hs.clipped, noise, ce, 2f.pow(ev),
             ltm, ratio, wT, inp.ccm.copyOf(), denoise, crop, System.currentTimeMillis() - t0)
+    }
+
+    /** [hlStats]' frame-wide statistic alone, from every other quad in each direction (weights x4). */
+    private fun hlGlob(inp: Input, gg: Gains): HlStats {
+        val pat = pattern(inp.cfa); val scale = scales(inp); val w = inp.w
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val bq = (qw / 128).coerceIn(4, 32)
+        val gw = (qw + bq - 1) / bq; val gh = (qh + bq - 1) / bq
+        val glob = FloatArray(3 * GBINS * 2)
+        parallel((qh + 1) / 2) { a, b ->
+            val f = FloatArray(3); val v = FloatArray(3); val l = FloatArray(3); val gl = FloatArray(3 * GBINS * 2)
+            for (qy2 in a until b) { val qy = qy2 * 2
+                val gRow = min(gg.bh - 1, qy / 4) * gg.bw
+                var qx = 0
+                while (qx < qw) {
+                    f.fill(0f); v.fill(0f)
+                    val i0 = qy * 2 * w + qx * 2; val go = (gRow + min(gg.bw - 1, qx / 4)) * 3
+                    for (p in 0 until 4) {
+                        val i = i0 + (p and 1) + (p shr 1) * w; val c = pat[p]
+                        val fr = ((inp.data[i].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                        if (fr > f[c]) f[c] = fr
+                        val mv = min(fr, 1f) * gg.g[go + c]
+                        v[c] += if (c == 1) 0.5f * mv else mv
+                    }
+                    for (c in 0 until 3) l[c] = if (f[c] < CLIP_LO && v[c] > 1e-4f) ln(v[c]) else Float.NaN
+                    for (c in 0 until 3) {
+                        if (l[c].isNaN()) continue
+                        val t = f[c] / CLIP_LO; val t2 = t * t; val t4 = t2 * t2; val wt = 4f * t4 * t4
+                        if (wt < 4e-7f) continue
+                        val u1 = if (c == 0) 1 else 0; val u2 = if (c == 2) 1 else 2
+                        if (!l[u1].isNaN() && !l[u2].isNaN()) {
+                            val k = (c * GBINS + gbin(l[u1] - l[u2]).toInt()) * 2
+                            gl[k] += wt; gl[k + 1] += wt * (l[c] - l[u1])
+                        }
+                    }
+                    qx += 2
+                }
+            }
+            synchronized(glob) { for (k in gl.indices) glob[k] += gl[k] }
+        }
+        return HlStats(true, bq, gw, gh, FloatArray(0), FloatArray(0), glob, 0f)
     }
 
     private class HlStats(val any: Boolean, val bq: Int, val gw: Int, val gh: Int, val fw: FloatArray, val fs: FloatArray, val glob: FloatArray, val clipped: Float)
@@ -957,35 +1000,6 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         return HlStats(true, bq, gw, gh, ew, es, glob, cl)
     }
 
-    /** [highlights]' push / pull over [FILL_LEVELS] coarser levels: per block and ratio, weight and weighted log ratio. */
-    private fun fillField(fld: FloatArray, gw: Int, gh: Int): Pair<FloatArray, FloatArray> {
-        val lv = ArrayList<FloatArray>(); val lw = ArrayList<Int>(); val lh = ArrayList<Int>()
-        lv += fld; lw += gw; lh += gh
-        while (lv.size <= FILL_LEVELS && (lw.last() > 1 || lh.last() > 1)) {
-            val cw = lw.last(); val ch = lh.last(); val pw = (cw + 1) / 2; val ph = (ch + 1) / 2
-            val src = lv.last(); val dst = FloatArray(pw * ph * 12)
-            for (y in 0 until ch) for (x in 0 until cw) { val so = (y * cw + x) * 12; val d = ((y / 2) * pw + x / 2) * 12; for (k in 0 until 12) dst[d + k] += src[so + k] }
-            lv += dst; lw += pw; lh += ph
-        }
-        var ew = FloatArray(lw.last() * lh.last() * 6); var es = FloatArray(ew.size)
-        run { val t = lv.last(); for (i in ew.indices) { ew[i] = t[i * 2]; es[i] = t[i * 2 + 1] } }
-        for (lev in lv.size - 2 downTo 0) {
-            val cw = lw[lev]; val ch = lh[lev]; val pw = lw[lev + 1]; val ph = lh[lev + 1]; val src = lv[lev]
-            val nw = FloatArray(cw * ch * 6); val ns = FloatArray(cw * ch * 6)
-            for (y in 0 until ch) for (x in 0 until cw) {
-                val px = ((x + 0.5f) / 2f - 0.5f).coerceIn(0f, pw - 1f); val py = ((y + 0.5f) / 2f - 0.5f).coerceIn(0f, ph - 1f)
-                val x0 = px.toInt(); val y0 = py.toInt(); val x1 = min(pw - 1, x0 + 1); val y1 = min(ph - 1, y0 + 1); val fx = px - x0; val fy = py - y0
-                val so = (y * cw + x) * 12; val eo = (y * cw + x) * 6
-                for (k in 0 until 6) {
-                    fun bil(t: FloatArray) = (t[(y0 * pw + x0) * 6 + k] * (1 - fx) + t[(y0 * pw + x1) * 6 + k] * fx) * (1 - fy) +
-                        (t[(y1 * pw + x0) * 6 + k] * (1 - fx) + t[(y1 * pw + x1) * 6 + k] * fx) * fy
-                    nw[eo + k] = src[so + k * 2] + 0.25f * bil(ew); ns[eo + k] = src[so + k * 2 + 1] + 0.25f * bil(es)
-                }
-            }
-            ew = nw; es = ns
-        }
-        return ew to es
-    }
 
     /**
      * Full develop. [half]: 2x2 superpixels (for very large sensors), else full resolution: Malvar-He-Cutler green, red
@@ -1147,6 +1161,36 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             val x0 = (qw - cw) / 2; val y0 = (qh - ch) / 2
             val nx = ((qw + cw) / 2 - x0 + st - 1) / st; val ny = ((qh + ch) / 2 - y0 + st - 1) / st
             return intArrayOf(x0, y0, st, nx, ny)
+        }
+
+        /** [highlights]' push / pull over [FILL_LEVELS] coarser levels: per block and ratio, weight and weighted log ratio. */
+        fun fillField(fld: FloatArray, gw: Int, gh: Int): Pair<FloatArray, FloatArray> {
+            val lv = ArrayList<FloatArray>(); val lw = ArrayList<Int>(); val lh = ArrayList<Int>()
+            lv += fld; lw += gw; lh += gh
+            while (lv.size <= FILL_LEVELS && (lw.last() > 1 || lh.last() > 1)) {
+                val cw = lw.last(); val ch = lh.last(); val pw = (cw + 1) / 2; val ph = (ch + 1) / 2
+                val src = lv.last(); val dst = FloatArray(pw * ph * 12)
+                for (y in 0 until ch) for (x in 0 until cw) { val so = (y * cw + x) * 12; val d = ((y / 2) * pw + x / 2) * 12; for (k in 0 until 12) dst[d + k] += src[so + k] }
+                lv += dst; lw += pw; lh += ph
+            }
+            var ew = FloatArray(lw.last() * lh.last() * 6); var es = FloatArray(ew.size)
+            run { val t = lv.last(); for (i in ew.indices) { ew[i] = t[i * 2]; es[i] = t[i * 2 + 1] } }
+            for (lev in lv.size - 2 downTo 0) {
+                val cw = lw[lev]; val ch = lh[lev]; val pw = lw[lev + 1]; val ph = lh[lev + 1]; val src = lv[lev]
+                val nw = FloatArray(cw * ch * 6); val ns = FloatArray(cw * ch * 6)
+                for (y in 0 until ch) for (x in 0 until cw) {
+                    val px = ((x + 0.5f) / 2f - 0.5f).coerceIn(0f, pw - 1f); val py = ((y + 0.5f) / 2f - 0.5f).coerceIn(0f, ph - 1f)
+                    val x0 = px.toInt(); val y0 = py.toInt(); val x1 = min(pw - 1, x0 + 1); val y1 = min(ph - 1, y0 + 1); val fx = px - x0; val fy = py - y0
+                    val so = (y * cw + x) * 12; val eo = (y * cw + x) * 6
+                    for (k in 0 until 6) {
+                        fun bil(t: FloatArray) = (t[(y0 * pw + x0) * 6 + k] * (1 - fx) + t[(y0 * pw + x1) * 6 + k] * fx) * (1 - fy) +
+                            (t[(y1 * pw + x0) * 6 + k] * (1 - fx) + t[(y1 * pw + x1) * 6 + k] * fx) * fy
+                        nw[eo + k] = src[so + k * 2] + 0.25f * bil(ew); ns[eo + k] = src[so + k * 2 + 1] + 0.25f * bil(es)
+                    }
+                }
+                ew = nw; es = ns
+            }
+            return ew to es
         }
 
         /** Inverse of a row-major 3x3 matrix (identity if singular). */

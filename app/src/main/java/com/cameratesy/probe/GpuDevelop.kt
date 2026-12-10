@@ -167,11 +167,35 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
         // mosaic, highlight reconstruction, rim
         var m = tex(qw, qh, GL_RGBA32F)
         draw("mosaic", j, listOf(m))
-        if (plan.hl) {
+        // per-block highlight statistics on the GPU when the plan left them out (RawDevelop.plan(gpuStats = true)):
+        // read back (a few hundred blocks), the fill pyramid on the CPU
+        var hl = plan.hl; var fwA = plan.fw; var fsA = plan.fs; var clipped = plan.clipped
+        if (plan.hl && plan.fw.isEmpty()) {
+            val b = List(4) { tex(plan.gw, plan.gh, GL_RGBA32F) }
+            draw("hlblock", j, b) { p -> glUniform1i(loc(p, "uBq"), plan.bq) }
+            val fld = FloatArray(plan.gw * plan.gh * 12); var n = 0.0; var nb = 0.0
+            val rb = ByteBuffer.allocateDirect(plan.gw * plan.gh * 16).order(ByteOrder.nativeOrder())
+            for (k in 0 until 4) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo)
+                for (i in 0 until 2) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, if (i == 0) b[k].id else 0, 0)
+                glReadBuffer(GL_COLOR_ATTACHMENT0); rb.position(0)
+                glReadPixels(0, 0, plan.gw, plan.gh, GL_RGBA, GL_FLOAT, rb); glErr("highlight blocks $k")
+                val fb = rb.asFloatBuffer()
+                for (i in 0 until plan.gw * plan.gh) {
+                    if (k < 3) for (c in 0 until 4) fld[i * 12 + k * 4 + c] = fb.get(i * 4 + c)
+                    else { n += fb.get(i * 4); nb += fb.get(i * 4 + 1) }
+                }
+            }
+            b.forEach { del(it) }
+            clipped = (n / (qw.toDouble() * qh)).toFloat()
+            hl = nb > 0.0
+            if (hl) { val (ew, es) = RawDevelop.fillField(fld, plan.gw, plan.gh); fwA = ew; fsA = es }
+        }
+        if (hl) {
             val fwT = tex(plan.gw * 6, plan.gh, GL_R32F); val fsT = tex(plan.gw * 6, plan.gh, GL_R32F)
             glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
-            glBindTexture(GL_TEXTURE_2D, fwT.id); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plan.gw * 6, plan.gh, GL_RED, GL_FLOAT, floatBuf(plan.fw))
-            glBindTexture(GL_TEXTURE_2D, fsT.id); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plan.gw * 6, plan.gh, GL_RED, GL_FLOAT, floatBuf(plan.fs))
+            glBindTexture(GL_TEXTURE_2D, fwT.id); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plan.gw * 6, plan.gh, GL_RED, GL_FLOAT, floatBuf(fwA))
+            glBindTexture(GL_TEXTURE_2D, fsT.id); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, plan.gw * 6, plan.gh, GL_RED, GL_FLOAT, floatBuf(fsA))
             val m2 = tex(qw, qh, GL_RGBA32F)
             draw("hlrebuild", j, listOf(m2)) { p ->
                 bindTex(p, 3, "uM", m.id); bindTex(p, 4, "uFW", fwT.id); bindTex(p, 5, "uFS", fsT.id)
@@ -270,7 +294,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
         if (rgb != 0) { glDeleteTextures(1, intArrayOf(rgb), 0); texs.remove(rgb) }
         val tOut = System.currentTimeMillis()
         val info = String.format(java.util.Locale.US, "GPU develop (%s) · plan %d ms · upload %d ms · highlights %s · local tone map %s · chroma %d ms · output %d ms",
-            renderer, plan.ms, tUp - t0, if (plan.hl) "${tHl - tUp} ms" else "none", if (plan.ltm) String.format(java.util.Locale.US, "x%.1f %d ms", plan.ratio, tLtm - tHl) else "off",
+            renderer, plan.ms, tUp - t0, if (hl) String.format(java.util.Locale.US, "%d ms (%.2f%% clipped quads)", tHl - tUp, clipped * 100) else "none", if (plan.ltm) String.format(java.util.Locale.US, "x%.1f %d ms", plan.ratio, tLtm - tHl) else "off",
             tCh - tLtm, tOut - tCh)
         return RawDevelop.Output(ow, oh, argb, kotlin.math.ln(plan.g) / kotlin.math.ln(2f), plan.ms + tOut - t0, info, f16, plan.wT, upright = true)
     }
@@ -345,7 +369,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
     }
 
     companion object {
-        val PASSES = listOf("mosaic", "hlrebuild", "hlrim", "ltmlevel0", "down", "ltmcollapse", "ltmgain", "ltmsample",
+        val PASSES = listOf("mosaic", "hlblock", "hlrebuild", "hlrim", "ltmlevel0", "down", "ltmcollapse", "ltmgain", "ltmsample",
             "chdir", "chgreen", "median", "atrous", "final")
     }
 }

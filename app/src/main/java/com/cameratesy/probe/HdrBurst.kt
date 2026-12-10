@@ -72,9 +72,12 @@ class HdrBurst(
     private fun candidates() = (if (n > 1) (1 until n) else (0 until n)).take(3)
 
     /** Frame [k] of the burst: raw samples, SENSOR_TIMESTAMP and exposure time (ns). */
-    fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long) = exec.execute {
+    /** Queue on the burst's thread; a camera frame arriving after [close] is dropped, not a RejectedExecutionException. */
+    private fun onExec(job: () -> Unit) { if (exec.isShutdown) return; try { exec.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) {} }
+
+    fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long) = onExec {
         try {
-            if (k !in 0 until n || have[k]) return@execute
+            if (k !in 0 until n || have[k]) return@onExec
             have[k] = true; ts[k] = tsNs; exps[k] = expNs
             gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
             if (gpu != null && ga == null) greys[k] = al.grey(data, w, h, black, white)
@@ -183,7 +186,8 @@ class HdrBurst(
     /** Merge what arrived; [meta] supplies WB gains, colour matrix and shading (frame 0's capture). */
     fun finish(meta: RawDevelop.Input): CompletableFuture<RawDevelop.Input?> {
         val out = CompletableFuture<RawDevelop.Input?>()
-        exec.execute {
+        if (exec.isShutdown) { out.complete(null); return out }
+        onExec {
             try { out.complete(merge(meta)) } catch (t: Throwable) { log("HDR merge failed: ${t.message}"); out.complete(null) }
             finally { try { gpu?.close() } catch (_: Throwable) {}; gpu = null }
         }
@@ -266,7 +270,7 @@ class HdrBurst(
     }
 
     override fun close() {
-        exec.execute { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null }
+        onExec { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null }
         exec.shutdown(); pool.shutdown()
     }
 

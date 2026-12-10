@@ -45,7 +45,7 @@ class DevelopGpuExport {
             for ((name, ip, e) in cases) {
                 val s2 = dev.stats(ip)
                 val wp = maxOf(dev.whitePoint(s2, e), if (name == "over4") 3f else 1f)
-                val plan = dev.plan(ip, e, white = wp)
+                val plan = dev.plan(ip, e, white = wp, gpuStats = System.getProperty("dev.gpustats") == "1")
                 val out = dev.develop(ip, e, white = wp)
                 File(dir, "raw_$name.u16").outputStream().use { o -> val b = ByteBuffer.allocate(w * h * 2).order(ByteOrder.LITTLE_ENDIAN); for (v in ip.data) b.putShort(v); o.write(b.array()) }
                 ip.rgb?.let { pl -> File(dir, "rgb_$name.u16").outputStream().use { o -> val b = ByteBuffer.allocate(w * h * 6).order(ByteOrder.LITTLE_ENDIAN); for (c in 0 until 3) for (v in pl[c]) b.putShort(v); o.write(b.array()) } }

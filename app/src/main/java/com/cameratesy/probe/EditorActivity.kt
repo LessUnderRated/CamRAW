@@ -49,6 +49,12 @@ import kotlin.math.min
 class EditorActivity : Activity() {
 
     private val ui = Handler(Looper.getMainLooper())
+    /** Queue [job] on the work thread. After the editor closed (work shut down) a late callback - a finished
+     *  full-resolution tile, a render posted from the UI - is dropped instead of crashing (RejectedExecutionException). */
+    private fun onWork(job: () -> Unit) {
+        if (work.isShutdown) return
+        try { work.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
     private val work = Executors.newSingleThreadExecutor()
     private val dp by lazy { resources.displayMetrics.density }
     private val accent = Color.rgb(255, 110, 60)
@@ -126,9 +132,9 @@ class EditorActivity : Activity() {
         val pend = if (intent.getBooleanExtra("pending", false)) Shared.pending else null
         AppLog.log(this, "Editor open ${uri.lastPathSegment} · linear $linear · pending ${pend != null} · eq $phoneEq")
         merging = pend != null
-        work.execute { load(uri) }
+        onWork { load(uri) }
         // queued behind load on the single work thread, so the swap always lands on a loaded editor
-        pend?.whenComplete { p, _ -> work.execute { swapIn(p) } }
+        pend?.whenComplete { p, _ -> onWork { swapIn(p) } }
     }
 
     // ------------------------------------------------------------------ loading
@@ -246,14 +252,14 @@ class EditorActivity : Activity() {
             if (renderRunning) return
             renderRunning = true
         }
-        work.execute { renderLoop() }
+        onWork { renderLoop() }
     }
 
     /** Re-run Depth Pro 2 (e.g. after toggling LOW LIGHT), then rebuild crop/renderer state. */
     private fun reestimateDepth() {
         val fo = fullOrig ?: return
         spinner.visibility = View.VISIBLE
-        work.execute {
+        onWork {
             try { rebuild(fo) } catch (t: Throwable) { setPill("Depth failed: ${t.message}") }
             ui.post { spinner.visibility = View.GONE; if (currentTab == "DEPTH") selectTab("DEPTH"); requestRender() }
         }
@@ -337,7 +343,7 @@ class EditorActivity : Activity() {
 
     private fun refine(gen: Int) {
         synchronized(renderLock) { if (generation != gen || renderRunning) return; renderRunning = true }
-        work.execute {
+        onWork {
             try {
                 val r = renderer; val l = lens
                 if (r != null && l != null) {
@@ -358,7 +364,7 @@ class EditorActivity : Activity() {
         val r = renderer ?: return; val l = lens ?: return; val f = full ?: return; val pv = preview ?: return
         spinner.visibility = View.VISIBLE
         val fmt = saveFmt()
-        work.execute {
+        onWork {
             try {
                 r.setImage(f)
                 val t0 = System.currentTimeMillis()
@@ -371,7 +377,7 @@ class EditorActivity : Activity() {
                         r.trim(); r.setImage(pv); ui.post { requestRender() }
                         AppLog.log(this, "Saved ${out.width}x${out.height} 10-bit HEIC $heic in ${System.currentTimeMillis() - t0} ms")
                         ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC${if (fmt == FMT_HEIC_HLG) " (HLG)" else ""} to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
-                        return@execute
+                        return@onWork
                     }
                 }
                 // ULTRA HDR: the same JPEG plus a gain map (Android 14+): HDR screens show the highlights the SDR picture
@@ -743,7 +749,7 @@ class EditorActivity : Activity() {
 
     private fun closeInfo() {
         info?.let { uiRoot.removeView(it) }; info = null
-        work.execute { try { renderer?.trim() } catch (_: Throwable) {} }
+        onWork { try { renderer?.trim() } catch (_: Throwable) {} }
         selectTab(currentTab)
     }
 
@@ -963,9 +969,9 @@ class EditorActivity : Activity() {
         if (hiGen == gen) return
         hiGen = gen
         val hdr = hdrView
-        work.execute {
+        onWork {
             try {
-                if (synchronized(renderLock) { generation != gen } || full !== fo) return@execute
+                if (synchronized(renderLock) { generation != gen } || full !== fo) return@onWork
                 val w = fo.width; val h = fo.height
                 // the preview's own pixels (getPixels leaves its gain map out), upscaled: the start, replaced tile by tile
                 val fw = frame.width; val fh = frame.height
@@ -989,7 +995,7 @@ class EditorActivity : Activity() {
                     if (hiGen != gen || synchronized(renderLock) { generation != gen }) return@post
                     hiRes = hr; hiGm = gm; hiGmBytes = gb; hiDone = done; hiShown = true
                     hideDetail(); if (!comparing) show(hr)
-                    work.execute { hiTile(gen, fo, tx, ty) }
+                    onWork { hiTile(gen, fo, tx, ty) }
                 }
             } catch (t: Throwable) { AppLog.log(this, "Full-resolution view failed: $t") }
         }
@@ -1042,7 +1048,7 @@ class EditorActivity : Activity() {
                 if (gb != null && gm != null) { gm.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(gb)); GlRenderer.withGainmap(hr, gm) }
                 done[best] = true
                 image.invalidate()
-                work.execute { hiTile(gen, fo, tx, ty) }
+                onWork { hiTile(gen, fo, tx, ty) }
             }
             if (best == 0) AppLog.log(this, "Full-resolution view: first tile ${cw}x$ch in $ms ms")
         } catch (t: Throwable) { AppLog.log(this, "Full-resolution tile failed: $t") }
@@ -1064,9 +1070,9 @@ class EditorActivity : Activity() {
         val pvW = frame.width; val pvH = frame.height
         val gen = synchronized(renderLock) { generation }
         val zoomAt = Matrix(image.imageMatrix)
-        work.execute {
+        onWork {
             val r = renderer; val l = lens; val fo = full
-            if (r == null || l == null || fo == null) return@execute
+            if (r == null || l == null || fo == null) return@onWork
             try {
                 // the area plus a margin for blur reaching in from outside, at the photo's density but no finer than the screen
                 val L = max(fo.width, fo.height).toFloat()
@@ -1225,7 +1231,7 @@ class EditorActivity : Activity() {
     }
 
     override fun onDestroy() {
-        work.execute { renderer?.release() }
+        onWork { renderer?.release() }
         work.shutdown()
         super.onDestroy()
     }
