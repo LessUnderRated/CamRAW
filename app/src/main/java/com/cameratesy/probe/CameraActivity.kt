@@ -68,12 +68,10 @@ class CameraActivity : Activity() {
         const val MODE_HDR = 0; const val MODE_SINGLE = 1; const val MODE_RAW = 2
         /** METER: one RAW frame with its light map; metering is chosen in the editor afterwards. The live meter runs only here. */
         const val MODE_METER = 3
-        /** HEIF: as HDR (RAW burst merged), and the editor saves the photo as 10-bit HEIC (standard range) */
-        const val MODE_HEIF = 4
         /** HDR+: exposure bracketing - short frames for the highlights, long frames for the shadows, merged on the GPU
          *  into one picture with the whole range (re-exposable in the editor) */
-        const val MODE_HDRP = 5
-        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HEIF", "HDR+")
+        const val MODE_HDRP = 4
+        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HDR+")
         /** HDR+: short and long frames, and the most the long ones may collect over the short (16-bit merge: ~5 EV) */
         const val HDRP_SHORT = 4; const val HDRP_LONG = 2; const val HDRP_MAX_RATIO = 32.0
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
@@ -123,9 +121,9 @@ class CameraActivity : Activity() {
     private var jpegReader: ImageReader? = null
     // ---- multi-frame (HDR+-style) capture: a burst of identical under-exposed YUV frames, aligned + merged (BurstMerge)
     private var yuvReader: ImageReader? = null
-    private var mode = MODE_HDR                // user setting (pill): HDR+ burst / single JPEG / RAW (linear develop)
+    private var mode = MODE_HDR                // user setting (pill): HDR burst / single JPEG / RAW / METER / HDR+ bracket
     private val burstOn get() = hdrLike
-    private val hdrLike get() = mode == MODE_HDR || mode == MODE_HEIF || mode == MODE_HDRP
+    private val hdrLike get() = mode == MODE_HDR || mode == MODE_HDRP
     // ---- RAW mode: RAW_SENSOR + the phone's JPEG of the same frame -> RawDevelop (linear) -> absolute Fuji LUTs in the editor
     private var rawReader: ImageReader? = null
     // Ultra-wide in the RAW modes. A logical RAW stream pins the logical camera to its main sensor (AOSP multi-camera:
@@ -255,6 +253,12 @@ class CameraActivity : Activity() {
             directs.joinToString { "${it.label} ${it.id} (${"%.2f".format(it.native)}x)" }.ifEmpty { "none" })
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
             mode = if (sp.contains("mode")) sp.getInt("mode", MODE_HDR) else if (sp.getBoolean("burst", true)) MODE_HDR else MODE_SINGLE
+            // v1.0 had HEIF at 4 and HDR+ at 5; HEIF (= HDR + a HEIC save, now only in the editor's Save menu) is gone
+            if (!sp.getBoolean("modeV2", false)) {
+                mode = when (mode) { 4 -> MODE_HDR; 5 -> MODE_HDRP; else -> mode }
+                sp.edit().putInt("mode", mode).putBoolean("modeV2", true).apply()
+            }
+            mode = mode.coerceIn(0, MODE_NAMES.size - 1)
         }
         lenses = Lens.loadAll(this)
         // the last lens picked (camera or editor), kept across app restarts
@@ -451,7 +455,7 @@ class CameraActivity : Activity() {
         val probe = pill("HDR", 13f) {
             mode = (mode + 1) % MODE_NAMES.size; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
             toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC",
+                "METER · RAW with the live light meter on",
                 "HDR+ · short frames for the highlights, long frames for the shadows, merged: the whole range, re-exposable")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
@@ -844,7 +848,7 @@ class CameraActivity : Activity() {
             val yb = listOf(OutputConfiguration(surf), OutputConfiguration(yr.surface))
             val ok = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, yb, exec, object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(s: CameraCaptureSession) {}; override fun onConfigureFailed(s: CameraCaptureSession) {} })) } catch (_: Throwable) { true }
-            if (ok) { base = yb; burstSession = true } else toast("HDR+ burst not supported here — single shot")
+            if (ok) { base = yb; burstSession = true } else toast("HDR burst not supported here — single shot")
         }
         val cb = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
@@ -2278,8 +2282,7 @@ class CameraActivity : Activity() {
     private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false) {
         if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
-            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true)
-                if (mode == MODE_HEIF) putExtra(EditorActivity.EXTRA_SAVE_FMT, EditorActivity.FMT_HEIC_SDR) }
+            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
