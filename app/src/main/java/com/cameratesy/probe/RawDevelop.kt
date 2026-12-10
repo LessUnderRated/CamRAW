@@ -575,6 +575,44 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /**
+     * Scene-linear luma of a spot of the frame, before the exposure gain (the units of [stats]): the median over the
+     * quads within [r] (share of the frame's long side) of ([u], [v]) (0..1 in the whole sensor frame). For exposing a
+     * develop so that spot lands at a chosen brightness (the editor's TAP metering re-develops at log2(0.18 / this)).
+     */
+    fun spotLuma(inp: Input, u: Float, v: Float, r: Float): Float {
+        val pat = pattern(inp.cfa); val scale = scales(inp)
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val cx = (u * qw).toInt().coerceIn(0, qw - 1); val cy = (v * qh).toInt().coerceIn(0, qh - 1)
+        val rq = max(2, (r * max(qw, qh)).toInt()); val st = max(1, rq / 12)
+        val ys = ArrayList<Float>(); val rgb = FloatArray(3); val cnt = IntArray(3); val cc = inp.ccm
+        var qy = cy - rq
+        while (qy <= cy + rq) {
+            var qx = cx - rq
+            while (qx <= cx + rq) {
+                if (qx in 0 until qw && qy in 0 until qh && (qx - cx) * (qx - cx) + (qy - cy) * (qy - cy) <= rq * rq) {
+                    rgb.fill(0f); cnt.fill(0); var clipped = false
+                    for (p in 0 until 4) {
+                        val x = qx * 2 + (p and 1); val y = qy * 2 + (p shr 1); val c = pat[p]
+                        val vv = ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                        if (vv >= CLIP_HI) clipped = true
+                        rgb[c] += min(vv, 1f) * shadingAt(inp, c, x, y) * gainOf(inp, c); cnt[c]++
+                    }
+                    for (c in 0 until 3) rgb[c] /= max(1, cnt[c])
+                    if (clipped) { val top = max(rgb[0], max(rgb[1], rgb[2])); rgb.fill(top) }
+                    val lr = max(0f, cc[0] * rgb[0] + cc[1] * rgb[1] + cc[2] * rgb[2])
+                    val lg = max(0f, cc[3] * rgb[0] + cc[4] * rgb[1] + cc[5] * rgb[2])
+                    val lb = max(0f, cc[6] * rgb[0] + cc[7] * rgb[1] + cc[8] * rgb[2])
+                    ys += 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+                }
+                qx += st
+            }
+            qy += st
+        }
+        if (ys.isEmpty()) return Float.NaN
+        ys.sort(); return ys[ys.size / 2]
+    }
+
+    /**
      * Share of the quads in the centre 1/[crop] of the frame with a saturated sample: [0] any colour, [1] two or more
      * colours (far over: the colour there cannot be rebuilt), [2..4] red / green / blue.
      */
@@ -886,17 +924,17 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
             const val GBINS_ = GBINS; const val CLIP_LO_ = CLIP_LO; const val CLIP_HI_ = CLIP_HI; const val FADE_FIRST_ = FADE_FIRST
             const val FADE_SECOND_ = FADE_SECOND; const val FILL_ = FILL; const val GLOBAL_MIN_ = GLOBAL_MIN; const val HL_ = HL
             const val SHOULDER_ = SHOULDER; const val LEVELS_ = LEVELS; const val KY_ = KY; const val KC_ = KC
-            const val LTM_N_ = LTM_N; const val LTM_SIGMA_ = LTM_SIGMA; const val LTM_MAX_UP_ = LTM_MAX_UP; const val ENC_N_ = ENC_N
+            const val LTM_RATIO_ = LTM_RATIO; const val LTM_N_ = LTM_N; const val LTM_SIGMA_ = LTM_SIGMA; const val LTM_MAX_UP_ = LTM_MAX_UP; const val ENC_N_ = ENC_N
         }
     }
 
     /** [gpuStats]: leave the per-block highlight statistics to the GPU ([GpuDevelop] fills them in; the frame-wide
      *  colour statistic then comes from every other quad in each direction, weights x4). */
-    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false): Plan {
+    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false, maxRatio: Float = LTM_RATIO): Plan {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val scale = scales(inp)
         val ltm = white > LTM_FROM
-        val ratio = min(max(1f, white), LTM_RATIO)
+        val ratio = min(max(1f, white), maxRatio)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val gg = gainGrid(inp)
         val hs = if (gpuStats) hlGlob(inp, gg) else hlStats(inp, gg)
@@ -1010,13 +1048,13 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * [white], at most LTM_RATIO) - like the phone's own HDR rendering. [crop]: the part of the frame the picture keeps.
      */
     fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f,
-                hdr: Boolean = false): Output {
+                hdr: Boolean = false, maxRatio: Float = LTM_RATIO): Output {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
         val ltm = white > LTM_FROM
-        val ratio = min(max(1f, white), LTM_RATIO)
+        val ratio = min(max(1f, white), maxRatio)
         // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val ow0 = if (half) w / 2 else w; val oh0 = if (half) h / 2 else h
@@ -1209,5 +1247,74 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         /** The develop's highlight shoulder start (final.frag applies the same curve to the half-float develop). */
         const val SHOULDER_START = SHOULDER
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
+
+        /** Tone-mapping compression allowed when a picture is developed again for a tapped spot (TAP): the shot's own
+         *  develop keeps HDR+'s x8; lifting a dark spot by several stops needs more, or the rest of the frame clips. */
+        const val TAP_RATIO = 32f
+
+        private fun halfToFloat(h: Int): Float {
+            val e = (h shr 10) and 31; val m = h and 1023
+            val v = when (e) { 0 -> m / 1024f / 16384f; 31 -> 65504f; else -> (1f + m / 1024f) * 2f.pow(e - 15) }
+            return if (h and 0x8000 != 0) -v else v
+        }
+
+        /**
+         * Linear luma of a developed picture around ([x], [y]) (0..1 in [o]'s frame), median over a disc of radius [r]
+         * (share of the long side): from the half-float picture (above white kept) when there is one, else the 8-bit.
+         */
+        fun outSpotLuma(o: Output, x: Float, y: Float, r: Float): Float {
+            val w = o.w; val h = o.h
+            val cx = (x * w).toInt().coerceIn(0, w - 1); val cy = (y * h).toInt().coerceIn(0, h - 1)
+            val rr = max(2, (r * max(w, h)).toInt()); val st = max(1, rr / 12)
+            val f = o.f16?.duplicate()?.order(java.nio.ByteOrder.nativeOrder())
+            val ys = ArrayList<Float>()
+            var yy = cy - rr
+            while (yy <= cy + rr) {
+                var xx = cx - rr
+                while (xx <= cx + rr) {
+                    if (xx in 0 until w && yy in 0 until h && (xx - cx) * (xx - cx) + (yy - cy) * (yy - cy) <= rr * rr) {
+                        val i = yy * w + xx
+                        val rgb = if (f != null) FloatArray(3) { c -> dec(halfToFloat(f.getShort((i * 4 + c) * 2).toInt() and 0xFFFF)) }
+                            else o.argb[i].let { floatArrayOf(dec(((it shr 16) and 255) / 255f), dec(((it shr 8) and 255) / 255f), dec((it and 255) / 255f)) }
+                        ys += 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2]
+                    }
+                    xx += st
+                }
+                yy += st
+            }
+            if (ys.isEmpty()) return Float.NaN
+            ys.sort(); return ys[ys.size / 2]
+        }
+
+        /**
+         * TAP: the develop whose picture has the tapped spot at middle grey (18%). The local tone map keeps the
+         * brightness of each area relative to its surroundings, so a dark spot in a bright scene does not rise stop for
+         * stop with the exposure: the exposure is found by the secant method on log2(spot level) against EV, from a
+         * first guess [ev1] (the spot's scene luma at 18%) - the first step assuming 0.6 stops of spot per EV (s10 test
+         * RAW: 0.3-0.8 between the as-shot exposure and +6) - at most [maxRuns] develops ([run]; [spotOf] reads the
+         * spot in one, [discard] frees an unused one), within [lo]..[hi].
+         * Returns the develop and its exposure.
+         */
+        fun exposeForSpot(ev1: Float, lo: Float, hi: Float, run: (Float) -> Output, spotOf: (Output) -> Float,
+                          discard: (Output) -> Unit, maxRuns: Int = 3, log: (String) -> Unit = {}): Pair<Output, Float> {
+            val target = kotlin.math.log2(0.18f)
+            var pe = ev1; var pl = Float.NaN
+            var ev = ev1.coerceIn(lo, hi)
+            var best: Output? = null; var bestEv = ev; var bestErr = Float.MAX_VALUE
+            for (k in 0 until maxRuns) {
+                val o = run(ev)
+                val s = spotOf(o); val l = if (s > 1e-6f && s.isFinite()) kotlin.math.log2(s) else Float.NaN
+                val err = if (l.isNaN()) Float.MAX_VALUE else kotlin.math.abs(l - target)
+                log(String.format(java.util.Locale.US, "TAP develop %d: %+.2f EV -> spot %.1f%% grey", k + 1, ev, s * 100))
+                if (err < bestErr) { best?.let(discard); best = o; bestEv = ev; bestErr = err } else discard(o)
+                if (err < 0.3f || l.isNaN()) break
+                // EV per stop of spot level, from the last two pictures (damped: 0.3..1.2 stops per EV)
+                val slope = if (!pl.isNaN() && kotlin.math.abs(ev - pe) > 0.05f) ((l - pl) / (ev - pe)).coerceIn(0.3f, 1.2f) else 0.6f
+                val next = (ev + (target - l) / slope).coerceIn(lo, hi)
+                if (kotlin.math.abs(next - ev) < 0.1f) break
+                pe = ev; pl = l; ev = next
+            }
+            return best!! to bestEv
+        }
     }
 }

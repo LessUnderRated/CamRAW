@@ -26,6 +26,16 @@ object Shared {
      * scaled to its reference frame, not to the frame the map was read from); [evDev]: the exposure the develop was given
      * (stops of gain on that data); [orientation] / [crop]: how the picture sits in the sensor frame.
      */
-    class MeterShot(val grid: LightMeter.Grid, val evCapture: Float, val evDev: Float, val orientation: Int, val crop: Float)
+    class MeterShot(val grid: LightMeter.Grid, val evCapture: Float, @Volatile var evDev: Float, val orientation: Int, val crop: Float)
     @Volatile var meterShot: MeterShot? = null
+
+    /**
+     * RAW-based shots: the data that was developed (the merged burst / bracket, colour-matched), kept so the editor can
+     * develop it again at another exposure (TAP metering: exposure before the tone mapping, the local tone map and
+     * shoulder then keep the rest of the range - as a camera exposing for that spot would). [ev], [white]: the develop's
+     * exposure and white point; [stats]: RawDevelop.stats of [inp]; [orientation] / [crop] as in [MeterShot].
+     * ~100 MB for a merged 12 MP frame: dropped when the next picture is taken.
+     */
+    class DevShot(val inp: RawDevelop.Input, val ev: Float, val stats: FloatArray, val orientation: Int, val crop: Float)
+    @Volatile var devShot: DevShot? = null
 }

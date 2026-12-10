@@ -199,11 +199,12 @@ class EditorActivity : Activity() {
     }
 
     /** Depth for [fo] (new photo or LOW LIGHT toggled) and renderer/crop state rebuilt from it. Work thread. */
-    private fun rebuild(fo: Bitmap) {
+    private fun rebuild(fo: Bitmap, keepDepth: Boolean = false) {
         val s = 1440f / max(fo.width, fo.height)
         val pv = if (s < 1f) Bitmap.createScaledBitmap(fo, (fo.width * s).toInt(), (fo.height * s).toInt(), true) else fo
         val shown = disp(pv)
-        val d = DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
+        // the same picture developed again (TAP): same geometry, the depth map stays
+        val d = (if (keepDepth) depthOrig else null) ?: DepthEngine.estimate(this, shown, phoneEq, params.lowLight)
         depthOrig = d; depth = d; curCrop = -1f     // force applyCrop to rebuild everything
         if (LensMath.cropFactor(lens ?: return, params, phoneEq) <= 1.001f) {
             renderer?.srcWidth = fo.width; renderer?.phoneCrop = 1f; renderer?.setImage(pv); renderer?.setDepth(d, pv); preview = pv; full = fo; curCrop = 1f
@@ -287,6 +288,7 @@ class EditorActivity : Activity() {
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
         ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); hideDetail(); applyMatrix(); setBackdrop(shown) }
+        if (tapFine) { tapFine = false; tapMeter(); ui.post { refreshMeterNote() } }
     }
 
     @Volatile private var meterRead = Float.NaN            // the scene EV the chosen metering reads (for the label)
@@ -294,18 +296,132 @@ class EditorActivity : Activity() {
     /** METERING: the exposure shift that puts what the chosen mode reads at middle grey, from the shot's light map. */
     private fun applyMetering() {
         val ms = Shared.meterShot; val m = params.metering
-        if (m == METER_TAP) { tapMeter(); return }
+        if (m == METER_TAP) { if (!tapDevelop()) tapMeter(); return }
+        // leaving TAP: back to the develop the shot was given (the other modes, and PHONE, are relative to it)
+        Shared.devShot?.let { ds -> if (!devTarget.isNaN() && kotlin.math.abs(devTarget - ds.ev) > 0.01f) startDevelop(ds, ds.ev) }
         if (ms == null || m == 0) { params.meterShift = 0f; meterRead = Float.NaN; return }
-        // the tapped point, in the uncropped picture, then in the sensor frame (the picture is rotated and centre-cropped)
-        val c = if (curCrop > 0f) curCrop else 1f
-        val nx = 0.5f + (focusUv[0] - 0.5f) / c; val ny = 0.5f + (focusUv[1] - 0.5f) / c
-        val (sx, sy) = when (ms.orientation) { 90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny }
-        val u = (0.5f + (sx - 0.5f) / ms.crop).coerceIn(0f, 1f); val v = (0.5f + (sy - 0.5f) / ms.crop).coerceIn(0f, 1f)
+        val (u, v) = sensorUv(ms.orientation, ms.crop)
         val mode = listOf(LightMeter.Mode.MATRIX, LightMeter.Mode.AVERAGE, LightMeter.Mode.CENTER, LightMeter.Mode.SPOT, LightMeter.Mode.ETTR)[(m - 1).coerceIn(0, 4)]
         val r = LightMeter.read(ms.grid, mode, LightMeter.Where(u, v, 3f))
         if (r.ev.isNaN()) { params.meterShift = 0f; meterRead = Float.NaN; return }
         meterRead = r.ev
         params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.evCapture, ms.grid.yTarget)) - ms.evDev).coerceIn(-5f, 5f)    // an HDR+ bracket holds ~5 EV more
+    }
+
+    /** Re-reads the shown option control's note (METERING's changes while a TAP develop runs). UI thread. */
+    private var noteRefresh: (() -> Unit)? = null
+    private fun refreshMeterNote() { noteRefresh?.invoke() }
+
+    /** [focusUv] (in the picture as shown: rotated upright, zoom-cropped, lens-cropped) in the whole sensor frame, 0..1. */
+    private fun sensorUv(orientation: Int, crop: Float): Pair<Float, Float> {
+        val c = if (curCrop > 0f) curCrop else 1f
+        val nx = 0.5f + (focusUv[0] - 0.5f) / c; val ny = 0.5f + (focusUv[1] - 0.5f) / c
+        val (sx, sy) = when (orientation) { 90 -> ny to (1f - nx); 270 -> (1f - ny) to nx; 180 -> (1f - nx) to (1f - ny); else -> nx to ny }
+        return (0.5f + (sx - 0.5f) / crop).coerceIn(0f, 1f) to (0.5f + (sy - 0.5f) / crop).coerceIn(0f, 1f)
+    }
+
+    // ---- TAP on a RAW-based shot: develop the shot's data again, exposed for the tapped spot ----
+    // Brightening the finished picture (EXPOSURE) lifts everything by the same factor: tapping a dark corner blew the rest
+    // out and lifted its noise by as much. A camera exposing for that spot sets the exposure BEFORE the tone mapping, which
+    // then fits the scene's whole range into the picture (Pixel 4 "dual exposure controls": brightness = exposure, shadows
+    // = tone mapping; research.google/blog/live-hdr-and-dual-exposure-controls-on-pixel-4-and-4a). Here: the develop runs
+    // again on the merged data (Shared.devShot) at the exposure that puts the spot's scene luma at 18%; its white point,
+    // local tone map and shoulder follow the new exposure, so the highlights are compressed instead of clipped. What is
+    // left (the local tone map lifts shadows a little) is set by [tapMeter] on the new picture.
+    /** exposure (EV) of the develop shown / asked for; NaN: the shot's own */
+    @Volatile private var devEv = Float.NaN
+    @Volatile private var devTarget = Float.NaN
+    @Volatile private var devGen = 0
+    @Volatile private var redeveloping = false
+    @Volatile private var tapFine = false
+    private val devExec = Executors.newSingleThreadExecutor()
+
+    /** TAP with the shot's data at hand: re-develop for the tapped spot. False: nothing started (use [tapMeter]). */
+    private fun tapDevelop(): Boolean {
+        val ds = Shared.devShot ?: return false
+        if (!tapped || merging || !linear) return false
+        val (u, v) = sensorUv(ds.orientation, ds.crop)
+        val c = if (curCrop > 0f) curCrop else 1f
+        val lum = try { RawDevelop(1).use { it.spotLuma(ds.inp, u, v, 0.0125f / (ds.crop * c)) } } catch (t: Throwable) { Float.NaN }
+        if (lum.isNaN()) return false
+        val ev = (if (lum > 1e-7f) kotlin.math.log2(0.18f / lum) else ds.ev + 6f).coerceIn(ds.ev - 6f, ds.ev + 6f)
+        val cur = if (devTarget.isNaN()) ds.ev else devTarget
+        if (kotlin.math.abs(ev - cur) < 0.25f && !devEv.isNaN()) return redeveloping    // same spot again
+        // where the spot is in the develop's output: upright and zoom-cropped (GPU), or the whole sensor frame (CPU)
+        startDevelop(ds, ev, floatArrayOf(0.5f + (focusUv[0] - 0.5f) / c, 0.5f + (focusUv[1] - 0.5f) / c, 0.0125f / c, u, v, 0.0125f / (ds.crop * c)))
+        return true
+    }
+
+    /** [spot]: the tapped spot (x, y, radius in the upright picture; x, y, radius in the sensor frame) - develop until it is
+     *  at middle grey; null: one develop at [ev] (back to the shot's own). */
+    private fun startDevelop(ds: Shared.DevShot, ev: Float, spot: FloatArray? = null) {
+        val gen = ++devGen
+        devTarget = ev; redeveloping = true
+        AppLog.log(this, String.format(Locale.US, "TAP: developing again at %+.2f EV (shot developed at %+.2f)", ev, ds.ev))
+        ui.post { refreshMeterNote() }
+        if (devExec.isShutdown) return
+        try { devExec.execute { redevelop(ds, ev, gen, spot) } } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private fun redevelop(ds: Shared.DevShot, ev0: Float, gen: Int, spot: FloatArray?) {
+        if (gen != devGen || isDestroyed) return            // a newer tap is queued
+        try {
+            val t0 = System.currentTimeMillis()
+            var ev = ev0
+            val out = RawDevelop().use { dev ->
+                var gl: GpuDevelop? = if (ds.inp.w * ds.inp.h <= 20_000_000) try { GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() } }
+                    catch (t: Throwable) { AppLog.log(this, "TAP: no GPU develop ($t) - CPU develop"); null } else null
+                try {
+                    val ratio = if (spot != null) RawDevelop.TAP_RATIO else RawDevelop.Plan.LTM_RATIO_
+                    fun run(e: Float): RawDevelop.Output {
+                        if (gen != devGen) throw java.util.concurrent.CancellationException()
+                        val wp = dev.whitePoint(ds.stats, e)
+                        gl?.let { g ->
+                            try { return g.develop(ds.inp, dev.plan(ds.inp, e, white = wp, crop = ds.crop, gpuStats = true, maxRatio = ratio), hdr = true, orient = ds.orientation, crop = ds.crop) }
+                            catch (t: Throwable) { AppLog.log(this, "TAP: GPU develop failed ($t) - CPU develop instead"); try { g.close() } catch (_: Throwable) {}; gl = null }
+                        }
+                        return dev.develop(ds.inp, e, white = wp, crop = ds.crop, hdr = true, maxRatio = ratio)
+                    }
+                    if (spot == null) run(ev0)
+                    else RawDevelop.exposeForSpot(ev0, ds.ev - 6f, ds.ev + 6f, ::run,
+                        { o -> if (o.upright) RawDevelop.outSpotLuma(o, spot[0], spot[1], spot[2]) else RawDevelop.outSpotLuma(o, spot[3], spot[4], spot[5]) },
+                        { o -> NativeMem.free(o.f16) }, log = { AppLog.log(this, it) }).let { ev = it.second; it.first }
+                } finally { try { gl?.close() } catch (_: Throwable) {} }
+            }
+            var bmp = out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b }
+                ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)
+            if (!out.upright) {
+                if (ds.crop > 1.01f) {
+                    val cw = (bmp.width / ds.crop).toInt(); val ch = (bmp.height / ds.crop).toInt()
+                    val c = Bitmap.createBitmap(bmp, (bmp.width - cw) / 2, (bmp.height - ch) / 2, cw, ch); bmp.recycle(); bmp = c
+                }
+                if (ds.orientation != 0) {
+                    val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(ds.orientation.toFloat()) }, true)
+                    bmp.recycle(); bmp = r
+                }
+            }
+            if (gen != devGen || isDestroyed) { bmp.recycle(); return }
+            devTarget = ev
+            AppLog.log(this, String.format(Locale.US, "TAP: developed at %+.2f EV in %d ms · %s", ev, System.currentTimeMillis() - t0, out.info))
+            val wT = out.whiteT
+            onWork {
+                if (gen != devGen) return@onWork
+                devEv = ev; Shared.meterShot?.evDev = ev
+                srcWhiteT = wT; renderer?.whiteT = wT
+                fullOrig = bmp; full = bmp
+                measureNoise(bmp)
+                rebuild(bmp, keepDepth = true)
+                // the fine remainder, read from the new picture (once a lens crop has been cut from it)
+                if (curCrop > 0f) { tapMeter() } else tapFine = true
+                redeveloping = false
+                ui.post { refreshMeterNote(); requestRender() }
+            }
+        } catch (_: java.util.concurrent.CancellationException) { // a newer tap took over
+        } catch (t: Throwable) {
+            AppLog.log(this, "TAP: develop failed: $t")
+            if (gen == devGen) { redeveloping = false; devTarget = devEv; setPill("Could not develop for that spot (${t.message})") }
+            if (!isDestroyed) onWork { if (gen == devGen) { tapMeter(); ui.post { refreshMeterNote(); requestRender() } } }
+        }
     }
 
     /** The tapped spot's brightness (linear, before EXPOSURE), [tapMeter]; NaN: none yet. */
@@ -342,11 +458,15 @@ class EditorActivity : Activity() {
         if (ys.isEmpty()) return
         ys.sort(); val lum = ys[ys.size / 2]
         tapLuma = lum
-        params.meterShift = if (lum > 1e-5f) kotlin.math.log2(0.18f / lum).coerceIn(-6f, 6f) else 6f
+        val lim = if (Shared.devShot != null && !devEv.isNaN()) 1f else 6f    // after a re-develop: only the remainder
+        params.meterShift = if (lum > 1e-5f) kotlin.math.log2(0.18f / lum).coerceIn(-lim, lim) else lim
     }
 
     private fun meterNote(i: Int): String = when {
+        i == METER_TAP && redeveloping -> String.format(Locale.US, "developing for the tapped spot (%+.1f EV)…", devTarget - (Shared.devShot?.ev ?: 0f))
         i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: that spot becomes middle grey"
+            else if (!devEv.isNaN() && Shared.devShot != null) String.format(Locale.US, "developed for the tapped spot: %+.1f EV (%+.1f fine) · highlights kept · tap elsewhere to re-expose",
+                devEv - Shared.devShot!!.ev, params.meterShift)
             else String.format(Locale.US, "tapped spot at %.1f%% grey -> %+.1f EV · tap elsewhere to re-expose", tapLuma * 100, params.meterShift)
         Shared.meterShot == null && merging -> "developing the RAW…"
         Shared.meterShot == null -> "RAW, HDR and HDR+ shots only (this picture has no light map)"
@@ -903,15 +1023,17 @@ class EditorActivity : Activity() {
             val cur = c.getOpt(params)
             for ((i, lbl) in c.options.withIndex()) {
                 val on = i == cur
-                row.addView(text(lbl, 11.5f, if (on) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
+                row.addView(text(lbl, if (c.options.size > 6) 10f else 11.5f, if (on) Color.WHITE else Color.argb(160, 255, 255, 255), true).apply {
                     gravity = Gravity.CENTER
                     background = roundBg(if (on) Color.argb(70, 255, 255, 255) else Color.argb(60, 0, 0, 0), 10f, if (on) 1 else 0, accent)
                     setOnClickListener { c.setOpt(params, i); updateTitle(); requestRender(); selectTab(tab) }
                 }, LinearLayout.LayoutParams(0, (36 * dp).toInt(), 1f).apply { setMargins((4 * dp).toInt(), 0, (4 * dp).toInt(), 0) })
             }
             valueLabel.text = c.note(cur)
+            noteRefresh = { valueLabel.text = c.note(c.getOpt(params)) }
             col.addView(row)
         } else {
+            noteRefresh = null
             val s = ArcDial(this).apply { title = c.label; valueText = c.fmt }
             val l = lens
             if (c.steps != null && l != null) {
@@ -1276,6 +1398,7 @@ class EditorActivity : Activity() {
     }
 
     override fun onDestroy() {
+        devGen++; devExec.shutdown()
         onWork { renderer?.release() }
         work.shutdown()
         super.onDestroy()
