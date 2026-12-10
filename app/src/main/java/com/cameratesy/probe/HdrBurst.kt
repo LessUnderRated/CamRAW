@@ -124,8 +124,9 @@ class HdrBurst(
                     refPyr = al.reference(rg, cfg)
                 }
                 val lut = BurstAlign.noiseLut(nm[0], nm[1])
-                val ub = BurstAlign.unblocker(rd, w, h, black, white, intArrayOf(pat.indexOf(1), pat.lastIndexOf(1)), nm[0], nm[1])
-                g.prepare(ref, lut, 10, prm, ub, w / 8, h / 8)
+                // the unblocker is computed on the GPU from the reference already there (empty array)
+                g.noiseA = nm[0]; g.noiseB = nm[1]
+                g.prepare(ref, lut, 10, prm, FloatArray(0), w / 8, h / 8)
                 info = String.format(Locale.US, "noise %.2e*x+%.2e (%s) · SNR %.1f · tiles %s · kernel %.2f px x%.1f",
                     nm[0], nm[1], if (noise != null) "camera profile" else "measured", snr, cfg.tiles.joinToString("/"), prm.sigmaDetail, prm.kDenoise)
                 log("HDR $info")

@@ -88,6 +88,26 @@ function gainOf(ra, aa) {   // BurstAlign.gain on half-size planes
   if (r.length < 100 || s.length < 100) return 1; r.sort((a, b) => a - b); s.sort((a, b) => a - b); return Math.min(8, Math.max(0.125, r[r.length >> 1] / s[s.length >> 1]));
 }
 function halfPlane(g) { const d = tex((g.w + 1) >> 1, (g.h + 1) >> 1, 'R32F'); draw('down2', d, [['uSrc', g]], {uN: {i: [g.w, g.h]}}); const a = read(d); del(d); const o = new Float32Array(d.w * d.h); for (let i = 0; i < o.length; i++) o[i] = a[i * 4]; return o; }
+// GpuMerge's unblocker passes (merge/ublr, merge/ubscore with merge/common.glsl) on frame 0
+async function unblock(dir) {
+  const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'merge/common.glsl'); const M = {};
+  for (const n of ['ublr', 'ubscore']) { const p = gl.createProgram();
+    for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, '#version 300 es\n' + common + '\n' + await txt(A + 'merge/' + n + '.frag')]]) {
+      const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh); if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return {err: n + gl.getShaderInfoLog(sh)}; gl.attachShader(p, sh); }
+    gl.linkProgram(p); M[n] = p; }
+  const pat = [1, 2, 0, 1];
+  const run1 = (name, out, set) => { const p = M[name]; gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, FB); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out.t, 0); gl.viewport(0, 0, out.w, out.h);
+    const L = n => gl.getUniformLocation(p, n);
+    gl.uniform4f(L('uBlack'), BLK, BLK, BLK, BLK); gl.uniform1f(L('uWhite'), WHT); gl.uniform4i(L('uCh'), ...pat); gl.uniform2i(L('uRawSize'), W, H); gl.uniform2i(L('uQuadSize'), QW, QH);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D_ARRAY, RAW); gl.uniform1i(L('uRaw'), 0); gl.uniform1i(L('uLayer'), 0); set(p, L); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+  const lr0 = tex(QW, QH, 'R32F'), lr = tex(QW, QH, 'R32F'), sc = tex(W >> 3, H >> 3, 'R32F');
+  run1('ublr', lr0, (p, L) => { gl.uniform1i(L('uPass'), 0); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, lr.t); gl.uniform1i(L('uSrc'), 3); });
+  run1('ublr', lr, (p, L) => { gl.uniform1i(L('uPass'), 1); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, lr0.t); gl.uniform1i(L('uSrc'), 3); });
+  run1('ubscore', sc, (p, L) => { gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, lr.t); gl.uniform1i(L('uLr'), 3); gl.uniform2f(L('uNoiseAB'), 4e-4, 2e-5); gl.uniform3f(L('uTSF'), 0.05, 5.33, 0.2); });
+  const a = read(sc); const cpu = new Float32Array(await (await fetch(dir + '/unblock.f32')).arrayBuffer());
+  let mx = 0, sum = 0; for (let i = 0; i < cpu.length; i++) { const d = Math.abs(a[i * 4] - cpu[i]); mx = Math.max(mx, d); sum += d; }
+  return {tiles: cpu.length, mean: sum / cpu.length, max: mx, meanScore: cpu.reduce((p, v) => p + v, 0) / cpu.length};
+}
 async function run(dir) {
   const J = await (await fetch(dir + '/align.json')).json();
   W = J.w; H = J.h; QW = W >> 1; QH = H >> 1; BLK = J.black; WHT = J.white;
@@ -109,6 +129,7 @@ async function run(dir) {
     for (let i = 0; i < r.fw * r.fh; i++) { const d = Math.hypot(r.a[i * 4] - cpu[i * 2], r.a[i * 4 + 1] - cpu[i * 2 + 1]); if (d < 1e-3) same++; mx = Math.max(mx, d); sum += d; }
     out.frames.push({k: fm.k, gainCpu: fm.gain, gainGpu: gain, tiles: r.fw * r.fh, same: same / (r.fw * r.fh), mean: sum / (r.fw * r.fh), max: mx, centreGpu: [r.a[((r.fh >> 1) * r.fw + (r.fw >> 1)) * 4] * 2, r.a[((r.fh >> 1) * r.fw + (r.fw >> 1)) * 4 + 1] * 2]});
   }
+  out.unblock = await unblock(dir);
   return out;
 }
 </script></body></html>

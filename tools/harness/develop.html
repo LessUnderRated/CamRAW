@@ -131,27 +131,36 @@ async function run(dir, name) {
     const kc0 = 1 / (3 * 3 * plan.denoise * plan.denoise);
     for (let lv = 0; lv < 5; lv++) { draw('atrous', J, [c2], {uS: {i: [1 << lv]}, uNoise: plan.noise, uCe: plan.ce, uKy: 1 / 9, uKc: kc0 * (1 << lv)}, [['uC', c, 3]]); [c, c2] = [c2, c]; }
   }
-  // output in one strip (the harness has the memory); RGBA8 read back
-  const o8 = tex(w, h, 'RGBA8'), o16 = tex(w, h, 'RGBA16F');
-  draw('final', J, [o8, o16], {uLtm: {i: [gainT ? 1 : 0]}, uLtmMul: ltmMul, uCcm: {m3: plan.ccm}, uExpG: plan.g, uNoise: plan.noise, uCe: plan.ce, uWT: plan.wT, uY0: {i: [0]}},
+  // output in one strip (the harness has the memory); RGBA8 read back; framed as GpuDevelop does (window.CROP / ORIENT)
+  const crop = window.CROP || 1, rot = window.ORIENT || 0;
+  const cw = crop > 1.01 ? Math.trunc(w / crop) : w, chh = crop > 1.01 ? Math.trunc(h / crop) : h, cx0 = (w - cw) >> 1, cy0 = (h - chh) >> 1;
+  const OW = rot === 90 || rot === 270 ? chh : cw, OH = rot === 90 || rot === 270 ? cw : chh;
+  const o8 = tex(OW, OH, 'RGBA8'), o16 = tex(OW, OH, 'RGBA16F');
+  draw('final', J, [o8, o16], {uLtm: {i: [gainT ? 1 : 0]}, uLtmMul: ltmMul, uCcm: {m3: plan.ccm}, uExpG: plan.g, uNoise: plan.noise, uCe: plan.ce, uWT: plan.wT, uY0: {i: [0]}, uOrient: {i: [rot]}, uCropOrg: {i: [cx0, cy0]}, uCropN: {i: [cw, chh]}},
     [['uG', gpl, 3], ['uC', c, 4], ['uGain', gainT || gpl, 5]]);
   gl.readBuffer(gl.COLOR_ATTACHMENT0);
-  const out = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  const out = new Uint8Array(OW * OH * 4); gl.readPixels(0, 0, OW, OH, gl.RGBA, gl.UNSIGNED_BYTE, out);
+  // the CPU develop cropped and turned like CameraActivity.framed (Bitmap crop, then postRotate)
+  const cpuF = new Uint8Array(OW * OH * 3);
+  for (let Y = 0; Y < OH; Y++) for (let X = 0; X < OW; X++) {
+    const [x, y] = rot === 90 ? [Y, chh - 1 - X] : rot === 180 ? [cw - 1 - X, chh - 1 - Y] : rot === 270 ? [cw - 1 - Y, X] : [X, Y];
+    for (let k = 0; k < 3; k++) cpuF[(Y * OW + X) * 3 + k] = cpu[((cy0 + y) * w + cx0 + x) * 3 + k];
+  }
   const ms = performance.now() - t0;
   // compare with the CPU develop
   let sum = 0, mx = 0, n1 = 0, n2 = 0, n8 = 0; const hist = new Array(9).fill(0);
   let worst = null;
-  for (let i = 0; i < w * h; i++) for (let k = 0; k < 3; k++) {
-    const d = Math.abs(out[i * 4 + k] - cpu[i * 3 + k]); sum += d; if (d > mx) { mx = d; worst = [i % w, (i / w) | 0, k, out[i * 4 + k], cpu[i * 3 + k]]; }
+  for (let i = 0; i < OW * OH; i++) for (let k = 0; k < 3; k++) {
+    const d = Math.abs(out[i * 4 + k] - cpuF[i * 3 + k]); sum += d; if (d > mx) { mx = d; worst = [i % OW, (i / OW) | 0, k, out[i * 4 + k], cpuF[i * 3 + k]]; }
     if (d > 1) n1++; if (d > 2) n2++; if (d > 8) n8++; hist[Math.min(8, d)]++;
   }
-  const N = w * h * 3;
+  const N = OW * OH * 3;
   // image of the difference (x16) for a look
-  const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const id = cv.getContext('2d').createImageData(w, h);
-  for (let i = 0; i < w * h; i++) { for (let k = 0; k < 3; k++) id.data[i * 4 + k] = Math.min(255, Math.abs(out[i * 4 + k] - cpu[i * 3 + k]) * 16); id.data[i * 4 + 3] = 255; }
+  const cv = document.createElement('canvas'); cv.width = OW; cv.height = OH; const id = cv.getContext('2d').createImageData(OW, OH);
+  for (let i = 0; i < OW * OH; i++) { for (let k = 0; k < 3; k++) id.data[i * 4 + k] = Math.min(255, Math.abs(out[i * 4 + k] - cpuF[i * 3 + k]) * 16); id.data[i * 4 + 3] = 255; }
   cv.getContext('2d').putImageData(id, 0, 0);
-  const gv = document.createElement('canvas'); gv.width = w; gv.height = h; const gd = gv.getContext('2d').createImageData(w, h);
-  for (let i = 0; i < w * h; i++) { for (let k = 0; k < 3; k++) gd.data[i * 4 + k] = out[i * 4 + k]; gd.data[i * 4 + 3] = 255; }
+  const gv = document.createElement('canvas'); gv.width = OW; gv.height = OH; const gd = gv.getContext('2d').createImageData(OW, OH);
+  for (let i = 0; i < OW * OH; i++) { for (let k = 0; k < 3; k++) gd.data[i * 4 + k] = out[i * 4 + k]; gd.data[i * 4 + 3] = 255; }
   gv.getContext('2d').putImageData(gd, 0, 0);
   return {name, ms: Math.round(ms), mean: sum / N, max: mx, worst, gt1: n1 / N, gt2: n2 / N, gt8: n8 / N, hist: hist.map(v => +(v / N).toFixed(5)), ltmK: window.LTMK,
     diff: cv.toDataURL('image/png'), gpu: gv.toDataURL('image/png')};

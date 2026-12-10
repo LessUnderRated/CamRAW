@@ -53,7 +53,9 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      *  point) for the editor and an Ultra HDR save; [whiteT] = the shoulder's white parameter, so the editor applies the
      *  identical shoulder for the SDR picture. */
     class Output(val w: Int, val h: Int, val argb: IntArray, val ev: Float, val ms: Long, val info: String = "",
-                 val f16: java.nio.ByteBuffer? = null, val whiteT: Float = 1f)
+                 val f16: java.nio.ByteBuffer? = null, val whiteT: Float = 1f,
+                 /** already cropped to the zoom and turned upright (the GPU develop does it as it writes) */
+                 val upright: Boolean = false)
 
     private val pool = Executors.newFixedThreadPool(threads)
     private val nThreads = threads
@@ -629,7 +631,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * the sensor data or from later steps.
      */
     fun colourProbe(inp: Input, crop: Float = 1f): String {
-        val st = stats(inp, crop, 2)
+        val st = stats(inp, crop, 6)          // a log line: every 6th quad is plenty (every 2nd took ~0.5 s)
         val n = st.size / 3
         val reds = (0 until n).filter { val r = st[it * 3]; r > 1e-4f && r > 1.8f * max(st[it * 3 + 1], st[it * 3 + 2]) }.sortedByDescending { st[it * 3] }
         val grey = FloatArray(n) { max(st[it * 3], max(st[it * 3 + 1], st[it * 3 + 2])) }.also { it.sort() }

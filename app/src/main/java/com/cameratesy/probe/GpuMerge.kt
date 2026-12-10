@@ -58,7 +58,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
         check(EGL14.eglMakeCurrent(dpy, surf, surf, ctx)) { "eglMakeCurrent failed" }
         renderer = glGetString(GL_RENDERER) ?: "?"
         val vs = src("fullscreen.vert"); val common = src("merge/common.glsl")
-        for (name in listOf("guide", "blurstats", "reject", "min5", "precision", "fusion", "encode", "rowsum")) progs[name] = program(vs, "#version 300 es\n" + common + "\n" + src("merge/$name.frag"), name)
+        for (name in listOf("guide", "blurstats", "reject", "min5", "precision", "fusion", "encode", "rowsum", "ublr", "ubscore")) progs[name] = program(vs, "#version 300 es\n" + common + "\n" + src("merge/$name.frag"), name)
         fbo = IntArray(1).also { glGenFramebuffers(1, it, 0) }[0]
         tRaw = tex(GL_TEXTURE_2D_ARRAY, GL_R16UI, w, h, maxFrames, GL_NEAREST)
         tStatsRef = tex(GL_TEXTURE_2D, GL_RGBA16F, qw, qh, 1, GL_LINEAR)
@@ -145,14 +145,29 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
      * The reference frame [ref] and burst-wide data: noise table ([BurstAlign.noiseLut], [points] per row), kernel
      * parameters, unblocker map ([ubCols] x [ubRows] tiles of 8x8 raw pixels).
      */
+    /** noise model (variance = a x + b) the GPU unblocker takes out of the fine texture */
+    var noiseA = 0f; var noiseB = 0f
+
     fun prepare(ref: Int, lut: FloatArray, points: Int, prm: BurstAlign.Companion.Params, unblock: FloatArray, ubCols: Int, ubRows: Int) {
         if (tNoise == 0) tNoise = tex(GL_TEXTURE_2D, GL_RGBA32F, points, 2, 1, GL_NEAREST)
         noiseN = points
         glBindTexture(GL_TEXTURE_2D, tNoise); glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, points, 2, GL_RGBA, GL_FLOAT, floatBuf(lut))
         if (tUnblock == 0) tUnblock = tex(GL_TEXTURE_2D, GL_R16F, maxOf(1, ubCols), maxOf(1, ubRows), 1, GL_LINEAR)
-        glBindTexture(GL_TEXTURE_2D, tUnblock)
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, maxOf(1, ubCols), maxOf(1, ubRows), GL_RED, GL_FLOAT, floatBuf(if (unblock.isEmpty()) FloatArray(1) else unblock))
+        if (unblock.isNotEmpty()) {
+            glBindTexture(GL_TEXTURE_2D, tUnblock)
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, maxOf(1, ubCols), maxOf(1, ubRows), GL_RED, GL_FLOAT, floatBuf(unblock))
+        } else {
+            // the unblocker of the reference on the GPU (BurstAlign.unblocker; was ~0.5 s single-threaded on the CPU)
+            val lr0 = tex(GL_TEXTURE_2D, GL_R32F, qw, qh, 1, GL_NEAREST); val lr = tex(GL_TEXTURE_2D, GL_R32F, qw, qh, 1, GL_NEAREST)
+            draw("ublr", lr0, qw, qh) { p -> glUniform1i(loc(p, "uLayer"), ref); glUniform1i(loc(p, "uPass"), 0); bind(p, 3, GL_TEXTURE_2D, tStatsRef, "uSrc") }
+            draw("ublr", lr, qw, qh) { p -> glUniform1i(loc(p, "uLayer"), ref); glUniform1i(loc(p, "uPass"), 1); bind(p, 3, GL_TEXTURE_2D, lr0, "uSrc") }
+            draw("ubscore", tUnblock, maxOf(1, ubCols), maxOf(1, ubRows)) { p ->
+                glUniform1i(loc(p, "uLayer"), ref); bind(p, 3, GL_TEXTURE_2D, lr, "uLr")
+                glUniform2f(loc(p, "uNoiseAB"), noiseA, noiseB); glUniform3f(loc(p, "uTSF"), 0.05f, 5.33f, 0.2f)
+            }
+            glDeleteTextures(2, intArrayOf(lr0, lr), 0); texs.remove(lr0); texs.remove(lr)
+        }
         ubScale = floatArrayOf(w / (8f * maxOf(1, ubCols)), h / (8f * maxOf(1, ubRows)))
         glErr("prepare uploads")
         draw("guide", tStatsRef, qw, qh) { p -> glUniform1i(loc(p, "uLayer"), ref); glUniform1f(loc(p, "uGain"), 1f); glUniform1f(loc(p, "uKGreen"), 2f) }

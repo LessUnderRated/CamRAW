@@ -1679,7 +1679,7 @@ class CameraActivity : Activity() {
                         // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
                         // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
                         val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
-                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop), hdr = true) }
+                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop), hdr = true, orient = sensorOrientation, crop = crop) }
                         } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop instead"); null } else null
                         // the half-float copy needs ~100 MB of native memory more: if memory runs out, the 8-bit develop
                         gpu ?: try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
@@ -1701,9 +1701,11 @@ class CameraActivity : Activity() {
                         }
                         return b
                     }
-                    var bmp = framed(out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
+                    // (the GPU develop writes it cropped and upright already: no bitmaps to crop and turn here)
+                    fun fr(b: Bitmap) = if (out.upright) b else framed(b)
+                    var bmp = fr(out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
                     // the 8-bit develop (through its shoulder) for the phone-look match: it compares pictures as displayed
-                    val sdr8 = if (out.f16 != null) framed(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
+                    val sdr8 = if (out.f16 != null) fr(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
                     // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab)
                     val phone = try {
                         val t1 = System.currentTimeMillis()

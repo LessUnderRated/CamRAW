@@ -33,6 +33,9 @@ class AlignGpuExport {
             sb.append((if (k > 1) "," else "") + "{\"k\":$k,\"gain\":$gain,\"fw\":${f.tx},\"fh\":${f.ty}}")
             println("frame $k: gain %.4f · flow ${f.tx}x${f.ty} · centre ${al.centreShift(f).joinToString { "%.2f".format(it) }}".format(gain))
         }
+        // the unblocker of frame 0 (noise a = 4e-4, b = 2e-5), for the GPU version in GpuMerge
+        val ub = BurstAlign.unblocker(all[0], w, h, black, white, intArrayOf(0, 3), 4e-4f, 2e-5f)
+        File(dir, "unblock.f32").outputStream().use { o -> val b = ByteBuffer.allocate(ub.size * 4).order(ByteOrder.LITTLE_ENDIAN); for (v in ub) b.putFloat(v); o.write(b.array()) }
         File(dir, "align.json").writeText(sb.append("]}").toString())
         File(dir, "frames.u16").outputStream().use { o -> val b = ByteBuffer.allocate(w * h * 2 * all.size).order(ByteOrder.LITTLE_ENDIAN); for (fr in all) for (v in fr) b.putShort(v); o.write(b.array()) }
         pool.shutdown()

@@ -124,7 +124,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
      * Develop [inp] as planned ([RawDevelop.plan], same exposure / white / crop / denoise as the CPU call would get).
      * [hdr]: also the half-float picture (Output.f16), as RawDevelop.develop(hdr = true).
      */
-    fun develop(inp: RawDevelop.Input, plan: RawDevelop.Plan, hdr: Boolean): RawDevelop.Output {
+    fun develop(inp: RawDevelop.Input, plan: RawDevelop.Plan, hdr: Boolean, orient: Int = 0, crop: Float = 1f): RawDevelop.Output {
         val t0 = System.currentTimeMillis()
         val w = inp.w; val h = inp.h; val qw = w / 2; val qh = h / 2
         // inputs: raw (R16UI), merged planes (R16UI array), gain grid (RGB32F)
@@ -215,45 +215,51 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
         del(c2)
         val tCh = System.currentTimeMillis()
 
-        // demosaic part 2 + output, in strips read back as they finish
-        val argb = IntArray(w * h)
-        val f16 = if (hdr) NativeMem.alloc(w * h * 8, "develop") else null
+        // demosaic part 2 + output, in strips read back as they finish - cropped to the zoom and turned upright as it
+        // is written (the camera then has no bitmaps to crop and rotate)
+        val cw = if (crop > 1.01f) (w / crop).toInt() else w; val chh = if (crop > 1.01f) (h / crop).toInt() else h
+        val cx0 = (w - cw) / 2; val cy0 = (h - chh) / 2
+        val rot = ((orient % 360) + 360) % 360
+        val ow = if (rot == 90 || rot == 270) chh else cw; val oh = if (rot == 90 || rot == 270) cw else chh
+        val argb = IntArray(ow * oh)
+        val f16 = if (hdr) NativeMem.alloc(ow * oh * 8, "develop") else null
         val strip = 256
-        val o8 = tex(w, strip, GL_RGBA8); val o16 = tex(w, strip, GL_RGBA16F)
-        val b8 = NativeMem.alloc(w * strip * 4, "dev8")
+        val o8 = tex(ow, strip, GL_RGBA8); val o16 = tex(ow, strip, GL_RGBA16F)
+        val b8 = NativeMem.alloc(ow * strip * 4, "dev8")
         var fBuf: ByteBuffer? = null
         try {
             var y0 = 0
-            while (y0 < h) {
-                val rows = min(strip, h - y0)
-                draw("final", j, listOf(o8, o16), w, rows) { p ->
+            while (y0 < oh) {
+                val rows = min(strip, oh - y0)
+                draw("final", j, listOf(o8, o16), ow, rows) { p ->
                     bindTex(p, 3, "uG", gpl.id); bindTex(p, 4, "uC", c.id)
                     bindTex(p, 5, "uGain", (gainT ?: gpl).id)      // a float texture even when unused (GL checks the type)
                     glUniform1i(loc(p, "uLtm"), if (gainT != null) 1 else 0); uf(p, "uLtmMul", ltmMul)
                     glUniformMatrix3fv(loc(p, "uCcm"), 1, true, plan.ccm, 0)
                     uf(p, "uExpG", plan.g); glUniform2f(loc(p, "uNoise"), plan.noise[0], plan.noise[1]); uf(p, "uCe", plan.ce)
                     uf(p, "uWT", plan.wT); glUniform1i(loc(p, "uY0"), y0)
+                    glUniform1i(loc(p, "uOrient"), rot); glUniform2i(loc(p, "uCropOrg"), cx0, cy0); glUniform2i(loc(p, "uCropN"), cw, chh)
                 }
                 glReadBuffer(GL_COLOR_ATTACHMENT0)
                 b8.position(0); glPixelStorei(GL_PACK_ALIGNMENT, 4)
-                glReadPixels(0, 0, w, rows, GL_RGBA, GL_UNSIGNED_BYTE, b8)
+                glReadPixels(0, 0, ow, rows, GL_RGBA, GL_UNSIGNED_BYTE, b8)
                 glErr("read 8-bit strip $y0")
                 // RGBA bytes as little-endian ints (0xAABBGGRR) -> ARGB
                 val ib = b8.order(ByteOrder.LITTLE_ENDIAN).asIntBuffer()
-                for (i in 0 until w * rows) { val v = ib.get(i); argb[y0 * w + i] = -0x1000000 or ((v and 0xFF) shl 16) or (v and 0xFF00) or ((v ushr 16) and 0xFF) }
+                for (i in 0 until ow * rows) { val v = ib.get(i); argb[y0 * ow + i] = -0x1000000 or ((v and 0xFF) shl 16) or (v and 0xFF00) or ((v ushr 16) and 0xFF) }
                 if (f16 != null) {
                     glReadBuffer(GL_COLOR_ATTACHMENT1)
                     val fmt = IntArray(1); val typ = IntArray(1)
                     glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, fmt, 0); glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, typ, 0)
                     if (fmt[0] == GL_RGBA && typ[0] == GL_HALF_FLOAT) {
                         // the driver hands half floats straight over: into the output buffer, no conversion
-                        val dst = f16.duplicate().order(ByteOrder.nativeOrder()); dst.position(y0 * w * 8); dst.limit((y0 + rows) * w * 8)
-                        glReadPixels(0, 0, w, rows, GL_RGBA, GL_HALF_FLOAT, dst.slice().order(ByteOrder.nativeOrder()))
+                        val dst = f16.duplicate().order(ByteOrder.nativeOrder()); dst.position(y0 * ow * 8); dst.limit((y0 + rows) * ow * 8)
+                        glReadPixels(0, 0, ow, rows, GL_RGBA, GL_HALF_FLOAT, dst.slice().order(ByteOrder.nativeOrder()))
                     } else {
-                        val fb = fBuf ?: NativeMem.alloc(w * strip * 16, "dev16").also { fBuf = it }
-                        fb.position(0); glReadPixels(0, 0, w, rows, GL_RGBA, GL_FLOAT, fb)
+                        val fb = fBuf ?: NativeMem.alloc(ow * strip * 16, "dev16").also { fBuf = it }
+                        fb.position(0); glReadPixels(0, 0, ow, rows, GL_RGBA, GL_FLOAT, fb)
                         val ff = fb.asFloatBuffer(); val sb = f16.asShortBuffer()
-                        for (i in 0 until w * rows * 4) sb.put(y0 * w * 4 + i, android.util.Half.toHalf(ff.get(i)))
+                        for (i in 0 until ow * rows * 4) sb.put(y0 * ow * 4 + i, android.util.Half.toHalf(ff.get(i)))
                     }
                     glErr("read half-float strip $y0")
                 }
@@ -266,7 +272,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
         val info = String.format(java.util.Locale.US, "GPU develop (%s) · plan %d ms · upload %d ms · highlights %s · local tone map %s · chroma %d ms · output %d ms",
             renderer, plan.ms, tUp - t0, if (plan.hl) "${tHl - tUp} ms" else "none", if (plan.ltm) String.format(java.util.Locale.US, "x%.1f %d ms", plan.ratio, tLtm - tHl) else "off",
             tCh - tLtm, tOut - tCh)
-        return RawDevelop.Output(w, h, argb, kotlin.math.ln(plan.g) / kotlin.math.ln(2f), plan.ms + tOut - t0, info, f16, plan.wT)
+        return RawDevelop.Output(ow, oh, argb, kotlin.math.ln(plan.g) / kotlin.math.ln(2f), plan.ms + tOut - t0, info, f16, plan.wT, upright = true)
     }
 
     /**

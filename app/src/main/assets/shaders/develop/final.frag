@@ -15,6 +15,9 @@ uniform vec2 uNoise;
 uniform float uCe;
 uniform float uWT;             // shoulder white parameter
 uniform int uY0;
+uniform int uOrient;           // the output turned clockwise by this (SENSOR_ORIENTATION) ...
+uniform ivec2 uCropOrg;        // ... from this part of the sensor picture (the zoom crop)
+uniform ivec2 uCropN;
 #define SHOULDER 0.5
 #define ENC_N 16384.0
 layout(location = 0) out vec4 o0;
@@ -29,7 +32,11 @@ float gainAt(ivec2 px) {
 }
 float q8(float v) { float vq = floor(clamp(v, 0.0, 1.0) * ENC_N) / ENC_N; return floor(enc(vq) * 255.0 + 0.5) / 255.0; }
 void main() {
-    ivec2 px = ivec2(int(gl_FragCoord.x), int(gl_FragCoord.y) + uY0);
+    // output pixel -> sensor pixel (Bitmap.createBitmap(crop) then postRotate(uOrient), as the CPU path frames it)
+    ivec2 op = ivec2(int(gl_FragCoord.x), int(gl_FragCoord.y) + uY0);
+    ivec2 cp = uOrient == 90 ? ivec2(op.y, uCropN.y - 1 - op.x) : uOrient == 180 ? ivec2(uCropN.x - 1 - op.x, uCropN.y - 1 - op.y)
+             : uOrient == 270 ? ivec2(uCropN.x - 1 - op.y, op.x) : op;
+    ivec2 px = uCropOrg + cp;
     int x = px.x, y = px.y;
     int qw = uQ.x, qh = uQ.y;
     ivec2 sr = siteOf(pOfColour(0)), sb = siteOf(pOfColour(2));
