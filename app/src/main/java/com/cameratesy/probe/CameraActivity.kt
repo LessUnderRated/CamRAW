@@ -70,7 +70,12 @@ class CameraActivity : Activity() {
         const val MODE_METER = 3
         /** HEIF: as HDR (RAW burst merged), and the editor saves the photo as 10-bit HEIC (standard range) */
         const val MODE_HEIF = 4
-        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HEIF")
+        /** HDR+: exposure bracketing - short frames for the highlights, long frames for the shadows, merged on the GPU
+         *  into one picture with the whole range (re-exposable in the editor) */
+        const val MODE_HDRP = 5
+        val MODE_NAMES = listOf("HDR", "1×", "RAW", "METER", "HEIF", "HDR+")
+        /** HDR+: short and long frames, and the most the long ones may collect over the short (16-bit merge: ~5 EV) */
+        const val HDRP_SHORT = 4; const val HDRP_LONG = 2; const val HDRP_MAX_RATIO = 32.0
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
         const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6
         /** HDR burst at most this many frames (the GPU merge takes up to 8) */
@@ -120,7 +125,7 @@ class CameraActivity : Activity() {
     private var yuvReader: ImageReader? = null
     private var mode = MODE_HDR                // user setting (pill): HDR+ burst / single JPEG / RAW (linear develop)
     private val burstOn get() = hdrLike
-    private val hdrLike get() = mode == MODE_HDR || mode == MODE_HEIF
+    private val hdrLike get() = mode == MODE_HDR || mode == MODE_HEIF || mode == MODE_HDRP
     // ---- RAW mode: RAW_SENSOR + the phone's JPEG of the same frame -> RawDevelop (linear) -> absolute Fuji LUTs in the editor
     private var rawReader: ImageReader? = null
     // Ultra-wide in the RAW modes. A logical RAW stream pins the logical camera to its main sensor (AOSP multi-camera:
@@ -446,7 +451,8 @@ class CameraActivity : Activity() {
         val probe = pill("HDR", 13f) {
             mode = (mode + 1) % MODE_NAMES.size; getSharedPreferences("camraw", MODE_PRIVATE).edit().putInt("mode", mode).apply(); styleHdr(); meterForMode()
             toast(listOf("HDR · RAW burst merged, then developed", "Single shot", "RAW · one frame, Fuji film curves on the linear sensor data",
-                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC")[mode])
+                "METER · RAW with the live light meter on", "HEIF · RAW burst merged, saved as 10-bit HEIC",
+                "HDR+ · short frames for the highlights, long frames for the shadows, merged: the whole range, re-exposable")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
@@ -1512,7 +1518,54 @@ class CameraActivity : Activity() {
         ui.post(steadyTick)
     }
 
-    private class BurstPlan(val e: Long, val iso: Int, val frames: Int, val u: Float, val frameDur: Long, val note: String)
+    /** The burst after the auto-exposed frame: per frame exposure, ISO and frame duration; [bracket]: HDR+ ([nShort]
+     *  short frames first, then long ones). [e] / [iso]: the (first) short frames', for the noise profile. */
+    private class BurstPlan(val e: Long, val iso: Int, val frames: Int, val u: Float, val frameDur: Long, val note: String,
+                            val es: LongArray = LongArray(frames) { e }, val isos: IntArray = IntArray(frames) { iso },
+                            val durs: LongArray = LongArray(frames) { frameDur }, val bracket: Boolean = false, val nShort: Int = frames)
+
+    /**
+     * HDR+ bracket from the preview's exposure: short frames under it so the highlights the preview clips fit (1 EV
+     * under with nothing clipped, up to 3 EV), long frames over it by as much as the preview has deep shadow (1 to 3 EV),
+     * the two at most [HDRP_MAX_RATIO] apart. Lower ISO first for the short frames; the long ones as long as the hand
+     * allows (motion metering: at most [BLUR_PX] of smear), then a higher ISO to make up the rest.
+     */
+    private fun planBracket(phys: String?, rch: CameraCharacteristics, rawW: Int, rawH: Int): BurstPlan? {
+        val pe = if (phys != null) lastPhysExp else lastExp; val pi = if (phys != null) lastPhysIso else lastIso
+        if (pe <= 0 || pi <= 0) return null
+        val isoR = rch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE); val expR = rch.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoMin = isoR?.lower ?: 50; val isoMax = isoR?.upper ?: 3200
+        val eMin = (expR?.lower ?: 100_000L).toDouble(); val eMaxSensor = (expR?.upper ?: 1_000_000_000L).toDouble()
+        val clip = live?.clipFrac ?: 0f; val dark = live?.darkFrac ?: 0f
+        val uS = if (clip > 0.12f) 8.0 else if (clip > 0.03f) 4.0 else 2.0
+        var uL = if (dark > 0.3f) 8.0 else if (dark > 0.1f) 4.0 else 2.0
+        if (uS * uL > HDRP_MAX_RATIO) uL = HDRP_MAX_RATIO / uS
+        val product = pe.toDouble() * pi
+        val geom = geomOf(rch, rawW)
+        val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
+        val rate = w * (geom?.fPx ?: 0f) * (if (geom?.ois == true) OIS_LEFT else 1f)          // px/s
+        val eMotion = if (rate > 1f) maxOf(4e6, BLUR_PX / rate * 1e9) else 1e9
+        // short: same light / uS, ISO down first
+        var isoS = maxOf(isoMin.toDouble(), pi / uS); var eS = product / uS / isoS
+        if (eS > eMotion) { eS = eMotion; isoS = minOf(isoMax.toDouble(), product / uS / eS) }
+        eS = eS.coerceIn(eMin, eMaxSensor)
+        // long: same light x uL, the time as long as the motion allows (and 1/4 s at most), then the ISO
+        val pL = product * uL
+        var isoL = isoMin.toDouble(); var eL = pL / isoL
+        val eCap = minOf(eMotion, 250e6, eMaxSensor)
+        if (eL > eCap) { eL = eCap; isoL = minOf(isoMax.toDouble(), pL / eL) }
+        eL = eL.coerceIn(eMin, eMaxSensor)
+        val minDur = try { rch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, Size(rawW, rawH)) } catch (_: Throwable) { null } ?: 33_333_333L
+        val nS = HDRP_SHORT; val nL = HDRP_LONG; val n = nS + nL
+        val es = LongArray(n) { if (it < nS) eS.toLong() else eL.toLong() }
+        val isos = IntArray(n) { if (it < nS) isoS.roundToInt() else isoL.roundToInt() }
+        val durs = LongArray(n) { maxOf(es[it], minDur) }
+        val ratio = (eL * isoL) / (eS * isoS)
+        val note = String.format(Locale.US, "HDR+ plan · preview %.2f ms ISO %d · live clip %.1f%% dark %.1f%% · turning %.1f deg/s = %.0f px/s -> %d short %.2f ms ISO %d (%.0f EV under) + %d long %.2f ms ISO %d (%.1f EV over) · bracket %.1f EV",
+            pe / 1e6, pi, clip * 100, dark * 100, Math.toDegrees(w.toDouble()), rate, nS, eS / 1e6, isoS.roundToInt(), kotlin.math.log2(uS), nL, eL / 1e6, isoL.roundToInt(),
+            kotlin.math.log2(eL * isoL / product), kotlin.math.log2(ratio))
+        return BurstPlan(eS.toLong(), isoS.roundToInt(), n, uS.toFloat(), durs[0], note, es, isos, durs, bracket = true, nShort = nS)
+    }
 
     /**
      * The HDR burst from the preview's exposure (which the still frame matches): [u] under it for the highlights when
@@ -1587,7 +1640,7 @@ class CameraActivity : Activity() {
         var earlyPend: java.util.concurrent.CompletableFuture<Shared.Pending?>? = null
         // HDR, fast path: the whole burst goes in one request with the auto-exposed frame (no gap while that frame is
         // read and checked), at the preview's exposure split by motion metering; merged on the GPU (HdrBurst)
-        val plan = if (hdr && manualSensor) planBurst(phys, rch, rr.width, rr.height) else null
+        val plan = if (hdr && manualSensor) (if (mode == MODE_HDRP) planBracket(phys, rch, rr.width, rr.height) else planBurst(phys, rch, rr.width, rr.height)) else null
         var hb: HdrBurst? = null; var hbGot = 0; var hbMeta: RawDevelop.Input? = null; var hbRes: TotalCaptureResult? = null
         var imgIdx = 0; var aeTs = 0L
         val hbDone = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1769,7 +1822,7 @@ class CameraActivity : Activity() {
             b.finish(meta).whenComplete { inp, _ ->
                 b.close()
                 if (inp == null) AppLog.log(this, "HDR merge failed - developing the auto-exposed frame alone")
-                finish(inp ?: meta, if (inp != null) p.u else 1f, hbRes, if (inp != null) "HDR ${nFr}× RAW" else "RAW")
+                finish(inp ?: meta, if (inp != null) p.u else 1f, hbRes, if (inp != null) (if (p.bracket) "HDR+ ${nFr}× RAW bracket" else "HDR ${nFr}× RAW") else "RAW")
             }
         }
         /** The exposure is settled on [inp]: RAW develops it; HDR first shoots more frames like it and merges them. */
@@ -1852,7 +1905,7 @@ class CameraActivity : Activity() {
                 b.noiseProfile = meta(res).get(CaptureResult.SENSOR_NOISE_PROFILE)?.takeIf { it.isNotEmpty() }?.let { np ->
                     floatArrayOf(np.map { it.first }.average().toFloat(), np.map { it.second }.average().toFloat()) }
                 AppLog.log(this, "HDR noise profile " + (b.noiseProfile?.let { String.format(Locale.US, "%.2e*x + %.2e (camera)", it[0], it[1]) } ?: "not reported - measuring"))
-                b.frame(0, inp.data, aeTs, expR)
+                b.frame(0, inp.data, aeTs, expR, isoR)
                 hbFinish(); return
             }
             val prev = best
@@ -1910,7 +1963,7 @@ class CameraActivity : Activity() {
                 val tsI = img.timestamp
                 val data = try { rawData(img) } catch (t: Throwable) { null } finally { img.close() }
                 hbGot++
-                if (data != null) fb.frame(idx, data, tsI, p.e)
+                if (data != null) fb.frame(idx, data, tsI, p.es[idx - 1], p.isos[idx - 1])
                 hbFinish()
                 return@setOnImageAvailableListener
             }
@@ -1935,9 +1988,9 @@ class CameraActivity : Activity() {
             val white = (rch.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
             val sync = gyroSync(rch)
             hb = HdrBurst(this, p.frames + 1, rr.width, rr.height, rch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0, black, white,
-                if (sync) gyro else null, if (sync) geomOf(rch, rr.width) else null, p.u) { AppLog.log(this, it) }
+                if (sync) gyro else null, if (sync) geomOf(rch, rr.width) else null, p.u, { AppLog.log(this, it) }, p.bracket, p.nShort)
             AppLog.log(this, p.note + if (sync) "" else " · gyroscope not synchronised with the camera clock")
-            toast("HDR · ${p.frames + 1} RAW frames")
+            toast(if (p.bracket) "HDR+ · ${p.nShort} short + ${p.frames - p.nShort} long RAW frames" else "HDR · ${p.frames + 1} RAW frames")
             shot = 1
             camH.removeCallbacks(watchdog); camH.postDelayed(watchdog, 5000L + p.frames * 1500L)
             try {
@@ -1947,13 +2000,13 @@ class CameraActivity : Activity() {
                     addTarget(jr.surface)
                     set(CaptureRequest.JPEG_QUALITY, 97.toByte()); set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
                 }.build()
-                val reqs = listOf(ae) + List(p.frames) {
+                val reqs = listOf(ae) + List(p.frames) { k ->
                     d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                         addTarget(rr.surface); common()
                         set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE_ON)
                         set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, p.e); set(CaptureRequest.SENSOR_SENSITIVITY, p.iso)
-                        set(CaptureRequest.SENSOR_FRAME_DURATION, p.frameDur)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, p.es[k]); set(CaptureRequest.SENSOR_SENSITIVITY, p.isos[k])
+                        set(CaptureRequest.SENSOR_FRAME_DURATION, p.durs[k])
                         set(CaptureRequest.CONTROL_AWB_LOCK, true)
                         lastFocusDist?.let { fd -> set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); set(CaptureRequest.LENS_FOCUS_DISTANCE, fd) }
                     }.build()

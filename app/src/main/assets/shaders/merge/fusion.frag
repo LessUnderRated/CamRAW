@@ -7,6 +7,8 @@ uniform int uN;
 uniform int uRef;
 uniform float uGain[8];        // 0: frame missing (never arrived)
 uniform float uClipSkip[8];     // 1: drop this frame's saturated samples (it is brighter than the reference)
+uniform float uWeight[8];       // HDR+ bracket: how much more a frame counts (its exposure over the reference's: a long
+                                // frame's shadows have that much less noise); unset / 0 = 1
 uniform highp sampler2DArray uRobust;
 uniform sampler2D uPrec;
 uniform float uFrameT;
@@ -40,7 +42,7 @@ void main() {
             vec3 cm = vec3(equal(ivec3(uCh[q]), ivec3(0, 1, 2)));
             vec2 d = vec2(j) - jm;
             float e = max(0.0, d.x * d.x * Pk.x + 2.0 * d.x * d.y * Pk.z + d.y * d.y * Pk.y);
-            float w = r * exp(-0.5 * e);
+            float w = r * (uWeight[k] > 0.0 ? uWeight[k] : 1.0) * exp(-0.5 * e);
             num += cm * (w * v); den += cm * w;
             if (isRef) { float wf = exp(-0.5 * dot(d, d)); numF += cm * (wf * v); denF += cm * wf; }
         }

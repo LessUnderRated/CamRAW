@@ -2,7 +2,7 @@
 // Runs the burst-merge passes of GpuMerge.kt with the same shader files (app/src/main/assets/shaders/merge) in WebGL2,
 // on data written by BurstMergeExport (app/build/mergeharness). Mirrors GpuMerge call for call.
 let gl, M, progs = {}, T = {}, fbo;
-const S = '/app/src/main/assets/shaders/', D = '/app/build/mergeharness/';
+const S = '/app/src/main/assets/shaders/'; let D = new URLSearchParams(location.search).get('d') || '/app/build/mergeharness/';   // ?d=/@abs/<dir>/ : other data
 const txt = async p => (await fetch(p)).text(), bin = async p => (await fetch(p)).arrayBuffer();
 function shader(type, s, name) { const sh = gl.createShader(type); gl.shaderSource(sh, s); gl.compileShader(sh);
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw name + ': ' + gl.getShaderInfoLog(sh); return sh; }
@@ -73,14 +73,16 @@ async function run() {
     draw('guide', T.statsMov, qw, qh, -1, p => { gl.uniform1i(loc(p, 'uLayer'), k); gl.uniform1f(loc(p, 'uGain'), M.gains[k]); gl.uniform1f(loc(p, 'uKGreen'), 2); });
     draw('reject', T.reject, qw, qh, -1, p => { bind(p, 3, gl.TEXTURE_2D, T.statsBlur, 'uRefStats'); bind(p, 4, gl.TEXTURE_2D, T.statsMov, 'uMovStats');
       bind(p, 5, gl.TEXTURE_2D, T.unblock, 'uUnblock'); gl.uniform2f(loc(p, 'uUnblockScale'), ...ubScale); gl.uniform1i(loc(p, 'uLayer'), k);
-      gl.uniform4f(loc(p, 'uRej'), 1, 0, 1e-4, 5); gl.uniform1f(loc(p, 'uRBoost'), 6); gl.uniform1f(loc(p, 'uUbMotion'), 1e-4); });
+      gl.uniform4f(loc(p, 'uRej'), 1, 0, 1e-4, 5); gl.uniform1f(loc(p, 'uRBoost'), 6); gl.uniform1f(loc(p, 'uUbMotion'), 1e-4);
+      gl.uniform1f(loc(p, 'uSnrGate'), M.gains[k] < 0.95 ? 1 : 0); });
     draw('min5', T.robust, qw, qh, k, p => bind(p, 3, gl.TEXTURE_2D, T.reject, 'uSrc'));
   }
   // fusion in strips
   const strip = 256, out = new Float32Array(w * h * 4), tOut = tex(gl.TEXTURE_2D, gl.RGBA32F, w, strip, 1, gl.NEAREST);
   for (let y0 = 0; y0 < h; y0 += strip) { const rows = Math.min(strip, h - y0);
     draw('fusion', tOut, w, rows, -1, p => { gl.uniform1i(loc(p, 'uN'), n); gl.uniform1i(loc(p, 'uRef'), ref);
-      gl.uniform1fv(loc(p, 'uGain'), new Float32Array(M.gains)); gl.uniform1fv(loc(p, 'uClipSkip'), new Float32Array(n));
+      gl.uniform1fv(loc(p, 'uGain'), new Float32Array(M.gains)); gl.uniform1fv(loc(p, 'uClipSkip'), new Float32Array(M.clipSkip || n));
+      gl.uniform1fv(loc(p, 'uWeight'), new Float32Array(M.weights || new Array(n).fill(1)));     // HDR+ bracket
       bind(p, 3, gl.TEXTURE_2D_ARRAY, T.robust, 'uRobust'); bind(p, 4, gl.TEXTURE_2D, T.prec, 'uPrec');
       gl.uniform1f(loc(p, 'uFrameT'), M.frameT); gl.uniform1f(loc(p, 'uFallbackBoost'), 2); gl.uniform1i(loc(p, 'uY0'), y0); });
     gl.readPixels(0, 0, w, rows, gl.RGBA, gl.FLOAT, out.subarray(y0 * w * 4, (y0 + rows) * w * 4));

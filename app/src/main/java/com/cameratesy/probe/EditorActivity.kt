@@ -300,7 +300,7 @@ class EditorActivity : Activity() {
         val r = LightMeter.read(ms.grid, mode, LightMeter.Where(u, v, 3f))
         if (r.ev.isNaN()) { params.meterShift = 0f; meterRead = Float.NaN; return }
         meterRead = r.ev
-        params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.evCapture, ms.grid.yTarget)) - ms.evDev).coerceIn(-3f, 3f)
+        params.meterShift = (kotlin.math.log2(LightMeter.renderGain(r.ev, ms.evCapture, ms.grid.yTarget)) - ms.evDev).coerceIn(-5f, 5f)    // an HDR+ bracket holds ~5 EV more
     }
 
     private fun meterNote(i: Int): String = when {
@@ -639,7 +639,7 @@ class EditorActivity : Activity() {
         "LIGHT" -> listOf(
             Ctl("METERING", options = listOf("PHONE", "MATRIX", "AVG", "CTR", "SPOT", "HIGH"), getOpt = { it.metering }, setOpt = { p, i -> p.metering = i; applyMetering() },
                 note = { meterNote(it) }),
-            Ctl("EXPOSURE", -2f, 2f, 0f, listOf("-2", "-1", "0", "+1", "+2"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
+            Ctl("EXPOSURE", -4f, 4f, 0f, listOf("-4", "-2", "0", "+2", "+4"), { it.exposure }, { p, v -> p.exposure = v }, fmt = { String.format(Locale.US, "%+.1f EV", it) }),
             Ctl("HIGHLIGHTS", get = { it.highlights }, set = { p, v -> p.highlights = v }),
         )
         // how strongly the background blurs (FOCUS RANGE is in DEPTH, where the depth view stays on while it's set)

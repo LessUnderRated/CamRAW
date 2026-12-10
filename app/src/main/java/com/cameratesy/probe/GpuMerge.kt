@@ -191,6 +191,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
             glUniform2f(loc(p, "uUnblockScale"), ubScale[0], ubScale[1])
             glUniform1i(loc(p, "uLayer"), layer)
             glUniform4f(loc(p, "uRej"), 1f, 0f, 1e-4f, 5f); glUniform1f(loc(p, "uRBoost"), 6f); glUniform1f(loc(p, "uUbMotion"), 1e-4f)
+            glUniform1f(loc(p, "uSnrGate"), if (gain < 0.95f) 1f else 0f)
         }
         draw("min5", tRobust, qw, qh, layer) { p -> bind(p, 3, GL_TEXTURE_2D, tReject, "uSrc") }
     }
@@ -200,7 +201,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
      * rgba floats (linear R, G, B of the sensor range; 1 + robustness sum).
      */
     fun fuse(n: Int, ref: Int, gains: FloatArray, clipSkip: BooleanArray, frameT: Float, boost: Float = 2f, strip: Int = 256,
-             sink: (y0: Int, rows: Int, data: FloatBuffer) -> Unit) {
+             weights: FloatArray = FloatArray(n) { 1f }, sink: (y0: Int, rows: Int, data: FloatBuffer) -> Unit) {
         val tOut = tex(GL_TEXTURE_2D, GL_RGBA32F, w, strip, 1, GL_NEAREST)
         val buf = ByteBuffer.allocateDirect(w * strip * 16).order(ByteOrder.nativeOrder()).asFloatBuffer()
         try {
@@ -211,6 +212,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
                     glUniform1i(loc(p, "uN"), n); glUniform1i(loc(p, "uRef"), ref)
                     glUniform1fv(loc(p, "uGain"), n, gains, 0)
                     glUniform1fv(loc(p, "uClipSkip"), n, FloatArray(n) { if (clipSkip[it]) 1f else 0f }, 0)
+                    glUniform1fv(loc(p, "uWeight"), n, weights, 0)
                     bind(p, 3, GL_TEXTURE_2D_ARRAY, tRobust, "uRobust"); bind(p, 4, GL_TEXTURE_2D, tPrec, "uPrec")
                     glUniform1f(loc(p, "uFrameT"), frameT); glUniform1f(loc(p, "uFallbackBoost"), boost)
                     glUniform1i(loc(p, "uY0"), y0)
@@ -234,7 +236,8 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
      * CPU (that loop took ~2.7 s at 12 MP). Returns the sum of the frames used per pixel (for the log).
      */
     fun fuseEncoded(n: Int, ref: Int, gains: FloatArray, clipSkip: BooleanArray, frameT: Float, b0: Float, range: Float,
-                    planes: Array<ShortArray>, mosaic: ShortArray, boost: Float = 2f, strip: Int = 256): Double {
+                    planes: Array<ShortArray>, mosaic: ShortArray, boost: Float = 2f, strip: Int = 256,
+                    weights: FloatArray = FloatArray(n) { 1f }): Double {
         val tOut = tex(GL_TEXTURE_2D, GL_RGBA32F, w, strip, 1, GL_NEAREST)
         val tEnc = IntArray(4) { tex(GL_TEXTURE_2D, GL_R16UI, w, strip, 1, GL_NEAREST) }
         val tRow = tex(GL_TEXTURE_2D, GL_R32F, 1, strip, 1, GL_NEAREST)
@@ -249,6 +252,7 @@ class GpuMerge(private val src: (String) -> String, val w: Int, val h: Int, val 
                     glUniform1i(loc(p, "uN"), n); glUniform1i(loc(p, "uRef"), ref)
                     glUniform1fv(loc(p, "uGain"), n, gains, 0)
                     glUniform1fv(loc(p, "uClipSkip"), n, FloatArray(n) { if (clipSkip[it]) 1f else 0f }, 0)
+                    glUniform1fv(loc(p, "uWeight"), n, weights, 0)
                     bind(p, 3, GL_TEXTURE_2D_ARRAY, tRobust, "uRobust"); bind(p, 4, GL_TEXTURE_2D, tPrec, "uPrec")
                     glUniform1f(loc(p, "uFrameT"), frameT); glUniform1f(loc(p, "uFallbackBoost"), boost)
                     glUniform1i(loc(p, "uY0"), y0)

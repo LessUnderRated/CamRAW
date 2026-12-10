@@ -46,6 +46,8 @@ class LiveRenderer(
     @Volatile var zoom = 1f
     /** Share of the live frame at the clip point (any channel >= 250/255), for HDR+ exposure metering. */
     @Volatile var clipFrac = 0f
+    /** Share of the live frame in deep shadow (every channel < 20/255): how much an HDR+ long frame has to lift. */
+    @Volatile var darkFrac = 0f
     @Volatile var aeSettled = true
     /** Extra centre crop of the camera frame (a physical stream that does not apply the app's zoom itself). */
     @Volatile var previewCrop = 1f
@@ -320,11 +322,15 @@ class LiveRenderer(
             "uShift" to floatArrayOf(0f, 0f), "uOldMix" to 0f, "uOldScale" to 1f), oesTex)
         thumbBuf.rewind(); glReadPixels(0, 0, thumb.w, thumb.h, GL_RGBA, GL_UNSIGNED_BYTE, thumbBuf)
         thumbBuf.rewind(); thumbBuf.get(thumbBytes)
-        var clipped = 0
+        var clipped = 0; var dark = 0
         for (i in 0 until thumbBytes.size / 4) {
             val o = i * 4
-            if ((thumbBytes[o].toInt() and 255) >= 250 || (thumbBytes[o + 1].toInt() and 255) >= 250 || (thumbBytes[o + 2].toInt() and 255) >= 250) clipped++
+            val r = thumbBytes[o].toInt() and 255; val g = thumbBytes[o + 1].toInt() and 255; val b = thumbBytes[o + 2].toInt() and 255
+            if (r >= 250 || g >= 250 || b >= 250) clipped++
+            if (r < 20 && g < 20 && b < 20) dark++
         }
+        // (the clip share was counted but never stored: the HDR plan always saw 0% and never under-exposed)
+        clipFrac = clipped.toFloat() / (thumbBytes.size / 4); darkFrac = dark.toFloat() / (thumbBytes.size / 4)
         var lsum = 0L
         for (i in 0 until thumbBytes.size / 4) { val o = i * 4; lsum += (thumbBytes[o].toInt() and 255) * 54 + (thumbBytes[o + 1].toInt() and 255) * 183 + (thumbBytes[o + 2].toInt() and 255) * 19 }
         val luma = lsum / (thumbBytes.size / 4 * 256f * 255f)

@@ -9,6 +9,7 @@ uniform int uLayer;
 uniform vec4 uRej;               // R_mult, R_threshold, M_th, k_std
 uniform float uRBoost;
 uniform float uUbMotion;
+uniform float uSnrGate;          // HDR+: this frame is brighter than the reference (a long bracket frame)
 out vec4 o;
 void main() {
     ivec2 q = ivec2(gl_FragCoord.xy);
@@ -24,6 +25,10 @@ void main() {
     cd *= cd / max(cd + 2.0 * nz.xyz, vec3(1e-30));
     float boost = (fl.z >= uRej.z && sd >= uRej.w * nz.w) ? uRBoost : 1.0;
     float r = (cd.x + cd.y + cd.z) / max(sd * sd, 1e-30);
+    // a long bracket frame in the reference's deep shadow: the reference is noise there (signal under ~2x its noise),
+    // so a difference says nothing - the comparison fades out instead of rejecting the cleaner frame now and then
+    // (scattered colour specks in the shadows of the bracket test)
+    if (uSnrGate > 0.5) r *= smoothstep(1.5, 4.0, max(max(rs.x, rs.y), rs.z) / max(nz.w, 1e-12));
     float wgt = exp2(min(-r * uRej.x * boost + uRej.y, 0.0));
     float ub = fl.z > uUbMotion ? texture(uUnblock, uv * uUnblockScale).r : 0.0;
     o = vec4(min(1.0 - ub, wgt));

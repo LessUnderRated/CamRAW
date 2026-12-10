@@ -24,6 +24,14 @@ class HdrBurst(
     /** frame 0 (auto-exposed, with the JPEG) is this much brighter than the rest; its clipped samples are not merged */
     private val aeBright: Float,
     private val log: (String) -> Unit,
+    /**
+     * HDR+ (exposure bracketing): frames 1..[nShort] are short (the highlights unclipped; the reference is one of them),
+     * the rest long (the shadows). Brightness ratios come from each frame's exposure x ISO instead of the pictures
+     * (the frames' mid-tones are different parts of the scene), and a long frame counts as much more as it collected
+     * light: its shadows have that much less noise. Google's "HDR+ with Bracketing" (2021) shoots this way.
+     */
+    private val bracket: Boolean = false,
+    private val nShort: Int = 0,
 ) : AutoCloseable {
     /** Camera geometry for the gyroscope: focal length in raw pixels, SENSOR_ORIENTATION, optical stabilisation on. */
     class Geom(val fPx: Float, val orient: Int, val ois: Boolean)
@@ -37,7 +45,9 @@ class HdrBurst(
     private var cpu: RawMerge? = null
     private val datas = arrayOfNulls<ShortArray>(n)
     private val greys = arrayOfNulls<BurstAlign.Plane>(n)
-    private val ts = LongArray(n); private val exps = LongArray(n)
+    private val ts = LongArray(n); private val exps = LongArray(n); private val isos = IntArray(n)
+    /** fusion weight per frame (HDR+: exposure over the reference's) */
+    private val weights = FloatArray(n) { 1f }
     private val have = BooleanArray(n); private val done = BooleanArray(n)
     private val gains = FloatArray(n); private val clipSkip = BooleanArray(n)
     /** each aligned frame's overall shift at the frame centre (grey px, from [BurstAlign.rigidify]) for the frame check */
@@ -69,16 +79,16 @@ class HdrBurst(
     }
 
     /** Reference candidates: the first manual frames (frame 0 comes with the JPEG, often hundreds of ms later). */
-    private fun candidates() = (if (n > 1) (1 until n) else (0 until n)).take(3)
+    private fun candidates() = if (bracket && nShort > 0) (1..minOf(nShort, n - 1)).take(3) else (if (n > 1) (1 until n) else (0 until n)).take(3)
 
     /** Frame [k] of the burst: raw samples, SENSOR_TIMESTAMP and exposure time (ns). */
     /** Queue on the burst's thread; a camera frame arriving after [close] is dropped, not a RejectedExecutionException. */
     private fun onExec(job: () -> Unit) { if (exec.isShutdown) return; try { exec.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) {} }
 
-    fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long) = onExec {
+    fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long, iso: Int = 0) = onExec {
         try {
             if (k !in 0 until n || have[k]) return@onExec
-            have[k] = true; ts[k] = tsNs; exps[k] = expNs
+            have[k] = true; ts[k] = tsNs; exps[k] = expNs; isos[k] = iso
             gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
             if (gpu != null && ga == null) greys[k] = al.grey(data, w, h, black, white)
             if (ref < 0) {
@@ -155,12 +165,12 @@ class HdrBurst(
         var mg: BurstAlign.Plane? = null; var mgT: GpuAlign.T? = null
         if (a != null) {
             var t = ggreys[k] ?: a.grey(k); ggreys[k] = null
-            gain = BurstAlign.gain(refHalf!!, a.half(t))
+            gain = metaGain(k) ?: BurstAlign.gain(refHalf!!, a.half(t))
             if (kotlin.math.abs(gain - 1f) > 0.02f) { a.del(t); t = a.grey(k, gain, true) }
             mgT = t
         } else {
             var p = greys[k]!!
-            gain = BurstAlign.gain(rg, p)
+            gain = metaGain(k) ?: BurstAlign.gain(rg, p)
             if (kotlin.math.abs(gain - 1f) > 0.02f) p = BurstAlign.Plane(p.w, p.h, FloatArray(p.p.size) { (p.p[it] * gain).coerceAtMost(1f) })
             mg = p
         }
@@ -173,6 +183,7 @@ class HdrBurst(
         val fl = al.flowTexture(f, rg.w, rg.h)
         try { g.robustness(k, fl, f.tx, f.ty, gain) } catch (t: Throwable) { log("HDR robustness $k failed: ${t.message}"); gpuFailed(); return }
         gains[k] = gain; clipSkip[k] = gain < 0.95f
+        if (bracket) weights[k] = (1f / gain).coerceIn(1f, 64f)
         greys[k] = null
         val cs = al.centreShift(f)
         val pr = prior?.invoke(rg.w / 2f, rg.h / 2f)
@@ -212,12 +223,14 @@ class HdrBurst(
         val nOther = (0 until n).count { it != ref && gl[it] > 0f }
         // fused and encoded on the GPU, read straight into the planes and the mosaic
         val frameT = min(4f, max(0.5f, 0.6f * nOther))
-        val usedSum = try { g.fuseEncoded(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, planes = planes, mosaic = data) }
+        val wts = FloatArray(n) { if (gl[it] > 0f) weights[it] else 1f }
+        if (bracket) log("HDR+ frames " + (0 until n).filter { gl[it] > 0f }.joinToString(", ") { String.format(Locale.US, "%d: %.2f ms ISO %d x%.2f weight %.1f", it, exps[it] / 1e6, isos[it], gl[it], wts[it]) })
+        val usedSum = try { g.fuseEncoded(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, planes = planes, mosaic = data, weights = wts) }
         catch (t: Throwable) {
             // the read-back of the encoded strips failed on this driver: the float strips and the CPU encoding (slower)
             log("HDR GPU encoding failed ($t) - CPU encoding")
             var used = 0.0
-            g.fuse(n, ref, gl, clipSkip, frameT = frameT) { y0, rows, buf ->
+            g.fuse(n, ref, gl, clipSkip, frameT = frameT, weights = wts) { y0, rows, buf ->
                 for (r in 0 until rows) {
                     val y = y0 + r
                     for (x in 0 until w) {
@@ -244,6 +257,13 @@ class HdrBurst(
      * (frame 0, the auto-exposed frame shot at other settings, was aligned 236 px off on a checked blanket) is a failed
      * alignment: left out of the merge rather than ghosting into it.
      */
+    /** HDR+: frame [k]'s brightness relative to the reference from the exposures (exposure time x ISO); null: not bracketing. */
+    private fun metaGain(k: Int): Float? {
+        if (!bracket) return null
+        val pr = exps[ref].toDouble() * isos[ref]; val pk = exps[k].toDouble() * isos[k]
+        return if (pr > 0 && pk > 0) (pr / pk).toFloat().coerceIn(1f / 256f, 8f) else null
+    }
+
     private fun outliers(gl: FloatArray): List<Int> {
         val pts = (0 until n).filter { it == ref || (gl[it] > 0f && rigidShift[it] != null) }
         if (pts.size < 4) return emptyList()
