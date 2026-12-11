@@ -76,13 +76,18 @@ class CameraActivity : Activity() {
         const val MODE_METER = 4
         val MODE_NAMES = listOf("1×", "RAW", "HDR", "HDR+", "METER")
         /** HDR+: short and long frames, and the most the long ones may collect over the short (16-bit merge: ~5 EV) */
-        const val HDRP_SHORT = 4; const val HDRP_LONG = 2; const val HDRP_MAX_RATIO = 32.0
+        const val HDRP_SHORT = 4; const val HDRP_LONG = 3; const val HDRP_MAX_RATIO = 32.0
+        /** HDR+ long frames: this many times the short frames' smear allowed (they are for the shadows, and the merge
+         *  drops them where their blur shows), and at most this long (stabilisation holds to ~1/8 s: Night Sight blog) */
+        const val LONG_BLUR = 3f; const val LONG_MAX_NS = 125e6
+        /** Stabilisation not reported and not yet measured: assume this share of the turning reaches the picture */
+        const val STAB_UNKNOWN = 0.5f
         /** HDR: RAW frames merged (RawMerge), total incl. the reference; more in low light / when shot far under. */
         const val RAW_HDR_N = 4; const val RAW_HDR_MAX = 6
         /** HDR burst at most this many frames (the GPU merge takes up to 8) */
         const val RAW_HDR_LIMIT = 8
         /** motion metering: smear allowed per frame (px), and in the steadiness wait at the preview exposure */
-        const val BLUR_PX = 1.2f
+        const val BLUR_PX = 2f
         const val STEADY_PX = 2.5f
         /** share of hand shake that optical stabilisation leaves in the picture (rough) */
         const val OIS_LEFT = 0.3f }
@@ -1488,6 +1493,26 @@ class CameraActivity : Activity() {
         return HdrBurst.Geom(f / pw * rawW, c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90, ois)
     }
 
+    /**
+     * Share of the gyroscope's turning that reaches the picture on the camera shooting RAW now: measured on this phone's
+     * own bursts when there are any (HdrBurst.stabMeasured, kept per camera; x1.5 as margin), else [OIS_LEFT] when the
+     * camera reports optical stabilisation, else [STAB_UNKNOWN].
+     */
+    private fun stabLeft(g: HdrBurst.Geom?): Float {
+        val m = getSharedPreferences("camraw", MODE_PRIVATE).getFloat("stab_" + stabKey(), Float.NaN)
+        if (!m.isNaN()) return (m * 1.5f).coerceIn(0.2f, 1f)
+        return if (g?.ois == true) OIS_LEFT else STAB_UNKNOWN
+    }
+    private fun stabKey() = rawPhys ?: camId
+    /** A burst's measurement into the running value for its camera. */
+    private fun stabLearn(key: String, v: Float) {
+        if (v.isNaN() || v <= 0f) return
+        val sp = getSharedPreferences("camraw", MODE_PRIVATE); val old = sp.getFloat("stab_$key", Float.NaN)
+        val nv = (if (old.isNaN()) v else 0.6f * old + 0.4f * v).coerceIn(0.05f, 1.5f)
+        sp.edit().putFloat("stab_$key", nv).apply()
+        AppLog.log(this, String.format(Locale.US, "Stabilisation of camera %s: x%.2f of the turning reaches the picture (this burst x%.2f) - motion metering uses x%.2f", key, nv, v, (nv * 1.5f).coerceIn(0.2f, 1f)))
+    }
+
     /** Gyroscope and camera timestamps on the same clock (needed to relate turning to frames). */
     private fun gyroSync(c: CameraCharacteristics) = gyro.available &&
         c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
@@ -1496,7 +1521,7 @@ class CameraActivity : Activity() {
     private fun steadyLimit(): Float {
         val c = rawChars(); val g = geomOf(c, rawReader?.width ?: 4000) ?: return 0.1f
         val e = (if (rawPhys != null && lastPhysExp > 0) lastPhysExp else lastExp).coerceAtLeast(4_000_000L) * 1e-9f
-        return (STEADY_PX / (g.fPx * e * (if (g.ois) OIS_LEFT else 1f))).coerceIn(0.03f, 0.35f)
+        return (STEADY_PX / (g.fPx * e * stabLeft(g))).coerceIn(0.03f, 0.35f)
     }
 
     private fun buzz() {
@@ -1566,32 +1591,31 @@ class CameraActivity : Activity() {
         val product = pe.toDouble() * pi
         val geom = geomOf(rch, rawW)
         val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
-        val rate = w * (geom?.fPx ?: 0f) * (if (geom?.ois == true) OIS_LEFT else 1f)          // px/s
+        val rate = w * (geom?.fPx ?: 0f) * stabLeft(geom)          // px/s
         val eMotion = if (rate > 1f) maxOf(4e6, BLUR_PX / rate * 1e9) else 1e9
-        // short: same light / uS, ISO down first
+        // Light is gathered by exposure TIME only; ISO sets where the frame clips (and, above the sensor's analogue
+        // range, is plain multiplication). So:
+        // short frames - the highlights: the same light as the preview with the ISO lowered (the time kept, up to
+        // HDR+'s 66 ms per frame and what the hand allows), only then a shorter time
         var isoS = maxOf(isoMin.toDouble(), pi / uS); var eS = product / uS / isoS
-        if (eS > eMotion) { eS = eMotion; isoS = minOf(isoMax.toDouble(), product / uS / eS) }
+        val eCapS = minOf(eMotion, 66e6)
+        if (eS > eCapS) { eS = eCapS; isoS = minOf(isoMax.toDouble(), product / uS / eS) }
         eS = eS.coerceIn(eMin, eMaxSensor)
-        // long: same light x uL, the time as long as the motion allows (and 1/4 s at most), then the ISO
+        // long frames - the shadows: as long a time as the hand allows (LONG_BLUR x the short frames' smear, 1/8 s at
+        // most, never shorter than the short frames), then the ISO for the brightness asked
         val pL = product * uL
-        var isoL = isoMin.toDouble(); var eL = pL / isoL
-        val eCap = minOf(eMotion, 250e6, eMaxSensor)
-        if (eL > eCap) { eL = eCap; isoL = minOf(isoMax.toDouble(), pL / eL) }
-        // the ISO at its top and still short of the light asked for: a longer time instead (as the HDR burst does) -
-        // a long frame at the short frames' time only raised the gain and gathered no more light, so the shadows (what
-        // the long frames are for) came out of 3 EV under-exposed frames: grainier than a plain HDR shot. Motion blur
-        // in a long frame is rejected by the merge where it matters (edges); the flat shadows still take its light.
-        if (eL * isoL < pL * 0.99) eL = minOf(pL / isoL, 250e6, eMaxSensor)
-        eL = eL.coerceIn(eMin, eMaxSensor)
+        val eCapL = minOf(maxOf(eMotion * LONG_BLUR, eS), LONG_MAX_NS, eMaxSensor)
+        var eL = minOf(eCapL, pL / isoMin).coerceIn(eMin, eMaxSensor)
+        val isoL = (pL / eL).coerceIn(isoMin.toDouble(), isoMax.toDouble())
         val minDur = try { rch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, Size(rawW, rawH)) } catch (_: Throwable) { null } ?: 33_333_333L
         val nS = HDRP_SHORT; val nL = HDRP_LONG; val n = nS + nL
         val es = LongArray(n) { if (it < nS) eS.toLong() else eL.toLong() }
         val isos = IntArray(n) { if (it < nS) isoS.roundToInt() else isoL.roundToInt() }
         val durs = LongArray(n) { maxOf(es[it], minDur) }
         val ratio = (eL * isoL) / (eS * isoS)
-        val note = String.format(Locale.US, "HDR+ plan · preview %.2f ms ISO %d · live clip %.1f%% dark %.1f%% · turning %.1f deg/s = %.0f px/s -> %d short %.2f ms ISO %d (%.0f EV under) + %d long %.2f ms ISO %d (%.1f EV over) · bracket %.1f EV",
+        val note = String.format(Locale.US, "HDR+ plan · preview %.2f ms ISO %d · live clip %.1f%% dark %.1f%% · turning %.1f deg/s = %.0f px/s -> %d short %.2f ms ISO %d (%.0f EV under) + %d long %.2f ms ISO %d (%.1f EV over) · bracket %.1f EV · light gathered %.0f ms (preview frame %.0f ms) · picture moves x%.2f of the turning",
             pe / 1e6, pi, clip * 100, dark * 100, Math.toDegrees(w.toDouble()), rate, nS, eS / 1e6, isoS.roundToInt(), kotlin.math.log2(uS), nL, eL / 1e6, isoL.roundToInt(),
-            kotlin.math.log2(eL * isoL / product), kotlin.math.log2(ratio))
+            kotlin.math.log2(eL * isoL / product), kotlin.math.log2(ratio), (nS * eS + nL * eL) / 1e6, pe / 1e6, stabLeft(geom))
         return BurstPlan(eS.toLong(), isoS.roundToInt(), n, uS.toFloat(), durs[0], note, es, isos, durs, bracket = true, nShort = nS)
     }
 
@@ -1613,7 +1637,7 @@ class CameraActivity : Activity() {
         val eBase = e
         val geom = geomOf(rch, rawW)
         val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
-        val rate = w * (geom?.fPx ?: 0f) * (if (geom?.ois == true) OIS_LEFT else 1f)          // px/s
+        val rate = w * (geom?.fPx ?: 0f) * stabLeft(geom)          // px/s
         if (rate > 1f) {
             val eMax = maxOf(4e6, BLUR_PX / rate * 1e9)
             if (e > eMax) { e = eMax; iso = product / e; if (iso > isoMax) { iso = isoMax.toDouble(); e = product / iso } }
@@ -1848,7 +1872,9 @@ class CameraActivity : Activity() {
             camH.removeCallbacks(watchdog)
             openEarly()
             val nFr = hbGot + 1
+            val sk = stabKey()
             b.finish(meta).whenComplete { inp, _ ->
+                stabLearn(sk, b.stabMeasured)
                 b.close()
                 if (inp == null) AppLog.log(this, "HDR merge failed - developing the auto-exposed frame alone")
                 finish(inp ?: meta, if (inp != null) p.u else 1f, hbRes, if (inp != null) (if (p.bracket) "HDR+ ${nFr}× RAW bracket" else "HDR ${nFr}× RAW") else "RAW")
@@ -2018,7 +2044,8 @@ class CameraActivity : Activity() {
             val sync = gyroSync(rch)
             hb = HdrBurst(this, p.frames + 1, rr.width, rr.height, rch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0, black, white,
                 if (sync) gyro else null, if (sync) geomOf(rch, rr.width) else null, p.u, { AppLog.log(this, it) }, p.bracket, p.nShort)
-            AppLog.log(this, p.note + if (sync) "" else " · gyroscope not synchronised with the camera clock")
+            AppLog.log(this, p.note + (if (sync) "" else " · gyroscope not synchronised with the camera clock") +
+                " · settings applied " + when (val l = rch.get(CameraCharacteristics.SYNC_MAX_LATENCY)) { 0 -> "per frame"; null, -1 -> "after an unknown number of frames"; else -> "within $l frames" })
             toast(if (p.bracket) "HDR+ · ${p.nShort} short + ${p.frames - p.nShort} long RAW frames" else "HDR · ${p.frames + 1} RAW frames")
             shot = 1
             camH.removeCallbacks(watchdog); camH.postDelayed(watchdog, 5000L + p.frames * 1500L)
@@ -2041,7 +2068,12 @@ class CameraActivity : Activity() {
                     }.build()
                 }
                 s.captureBurst(reqs, object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) { if (rq === ae) { rawRes = res; onRaw() } }
+                    override fun onCaptureCompleted(cs: CameraCaptureSession, rq: CaptureRequest, res: TotalCaptureResult) {
+                        if (rq === ae) { rawRes = res; onRaw(); return }
+                        // what the sensor says it used for this frame (not always what was asked for)
+                        val m = meta(res); val t = m.get(CaptureResult.SENSOR_TIMESTAMP); val e = m.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                        if (t != null && e != null) hb?.actual(t, e, m.get(CaptureResult.SENSOR_SENSITIVITY) ?: 0)
+                    }
                     override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
                         if (rq === ae && !done.get()) { AppLog.log(this@CameraActivity, "HDR: auto-exposed frame failed (reason ${failure.reason})"); openJpeg() }
                     }

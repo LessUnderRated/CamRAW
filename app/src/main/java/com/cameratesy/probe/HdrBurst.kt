@@ -61,6 +61,9 @@ class HdrBurst(
     private var refHalf: BurstAlign.Plane? = null
     private val ga get() = gpu?.align
     var info = ""; private set
+    /** Picture motion / gyroscope-predicted motion over this burst (median; NaN: too little turning to tell). After [finish]. */
+    @Volatile var stabMeasured = Float.NaN; private set
+    private val stabA = FloatArray(n); private val stabG = FloatArray(n)
     /** camera noise profile (variance = a * x + b, x normalised; SENSOR_NOISE_PROFILE); null: measured from the reference */
     @Volatile var noiseProfile: FloatArray? = null
     /** ISO the noise profile was reported at (frame 0, auto-exposed) and the burst frames' ISO: the merge works in the
@@ -85,10 +88,24 @@ class HdrBurst(
     /** Queue on the burst's thread; a camera frame arriving after [close] is dropped, not a RejectedExecutionException. */
     private fun onExec(job: () -> Unit) { if (exec.isShutdown) return; try { exec.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) {} }
 
+    /** What the sensor reports it used for the frame with SENSOR_TIMESTAMP [tsNs] (its capture result; the frame itself
+     *  may arrive before or after): replaces the settings asked for. */
+    fun actual(tsNs: Long, expNs: Long, iso: Int) = onExec {
+        val k = (0 until n).firstOrNull { have[it] && ts[it] == tsNs }
+        if (k == null) pendingActual[tsNs] = expNs to iso else applyActual(k, expNs, iso)
+    }
+    private val pendingActual = HashMap<Long, Pair<Long, Int>>()
+    private fun applyActual(k: Int, e: Long, i: Int) {
+        if (e > 0 && (kotlin.math.abs(e - exps[k]) > exps[k] / 50 || (i > 0 && kotlin.math.abs(i - isos[k]) > max(1, isos[k] / 50))))
+            log(String.format(Locale.US, "HDR frame %d: the sensor reports %.2f ms ISO %d (asked for %.2f ms ISO %d)", k, e / 1e6, i, exps[k] / 1e6, isos[k]))
+        if (e > 0) exps[k] = e; if (i > 0) isos[k] = i
+    }
+
     fun frame(k: Int, data: ShortArray, tsNs: Long, expNs: Long, iso: Int = 0) = onExec {
         try {
             if (k !in 0 until n || have[k]) return@onExec
             have[k] = true; ts[k] = tsNs; exps[k] = expNs; isos[k] = iso
+            pendingActual.remove(tsNs)?.let { applyActual(k, it.first, it.second) }
             gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
             if (gpu != null && ga == null) greys[k] = al.grey(data, w, h, black, white)
             if (ref < 0) {
@@ -163,16 +180,35 @@ class HdrBurst(
         // brightness match + alignment: on the GPU (greys from the uploaded raw frame), else on the CPU
         val gain: Float
         var mg: BurstAlign.Plane? = null; var mgT: GpuAlign.T? = null
+        // The frame's brightness against the reference is MEASURED from the two pictures (BurstAlign.pairGain); the
+        // settings (exposure x ISO) only say what was asked for - a sensor can take frames to apply a new exposure, and
+        // a frame scaled by the wrong factor is rejected by the merge or bends the result. Settings are the fallback.
+        val meta = metaGain(k)
+        val pg: BurstAlign.Companion.PairGain?
         if (a != null) {
             var t = ggreys[k] ?: a.grey(k); ggreys[k] = null
-            gain = metaGain(k) ?: BurstAlign.gain(refHalf!!, a.half(t))
-            if (kotlin.math.abs(gain - 1f) > 0.02f) { a.del(t); t = a.grey(k, gain, true) }
-            mgT = t
+            val mh = a.half(t)
+            pg = BurstAlign.pairGain(refHalf!!, mh)
+            gain = (pg?.gain ?: meta ?: BurstAlign.gain(refHalf!!, mh)).coerceIn(1f / 256f, 16f)
+            if (pg?.split == true) a.del(t)
+            else { if (kotlin.math.abs(gain - 1f) > 0.02f) { a.del(t); t = a.grey(k, gain, true) }; mgT = t }
         } else {
             var p = greys[k]!!
-            gain = metaGain(k) ?: BurstAlign.gain(rg, p)
+            pg = BurstAlign.pairGain(rg, p)
+            gain = (pg?.gain ?: meta ?: BurstAlign.gain(rg, p)).coerceIn(1f / 256f, 16f)
             if (kotlin.math.abs(gain - 1f) > 0.02f) p = BurstAlign.Plane(p.w, p.h, FloatArray(p.p.size) { (p.p[it] * gain).coerceAtMost(1f) })
             mg = p
+        }
+        val gNote = String.format(Locale.US, "brightness x%.3f", gain) + when {
+            pg == null -> if (meta != null) " (from the settings: too little of the pictures to measure)" else " (mid-tones)"
+            meta != null -> String.format(Locale.US, " measured on %d blocks (settings say x%.3f%s)", pg.blocks, meta,
+                if (kotlin.math.abs(pg.gain / meta - 1f) > 0.15f) " - THE SENSOR DID NOT DO WHAT WAS ASKED" else "")
+            else -> String.format(Locale.US, " measured on %d blocks", pg.blocks)
+        }
+        if (pg?.split == true) {
+            // top and bottom of the frame at different brightness: the exposure changed while the frame was read out
+            log(String.format(Locale.US, "HDR frame %d left out: %s, but x%.3f in its upper half and x%.3f in its lower - the exposure changed during the frame", k, gNote, pg.top, pg.bottom))
+            greys[k] = null; return
         }
         // gyroscope: how the picture moved between the reference and this frame, as a candidate start for the search
         val rot = if (geom != null && gyro != null) gyro.rotation(mid(ref), mid(k)) else null
@@ -180,7 +216,7 @@ class HdrBurst(
         // HDR+: a brighter frame (gain < 1) is clipped at [gain] in the reference's units - where it clipped (a lamp, a
         // screen) it is flat while the reference still has detail, and the block matching locked onto that mismatch
         // (400-800 px off on the phone). Aligned against the reference clipped at the same level instead.
-        val clampRef = bracket && gain < 0.95f
+        val clampRef = gain < 0.95f
         val f = if (a != null) {
             val r = if (clampRef) a.reference(a.clamped(gRef!!.img[0], gain), gRef!!.cfg) else gRef!!
             try { a.align(r, mgT!!, prior) } finally { if (r !== gRef) a.del(r) }
@@ -193,15 +229,15 @@ class HdrBurst(
         val fl = al.flowTexture(f, rg.w, rg.h)
         try { g.robustness(k, fl, f.tx, f.ty, gain) } catch (t: Throwable) { log("HDR robustness $k failed: ${t.message}"); gpuFailed(); return }
         gains[k] = gain; clipSkip[k] = gain < 0.95f
-        if (bracket) weights[k] = (1f / gain).coerceIn(1f, 64f)
         greys[k] = null
         val cs = al.centreShift(f)
         val pr = prior?.invoke(rg.w / 2f, rg.h / 2f)
-        log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px (frame %+.2f/%+.2f%s) · gyro %s · brightness x%.3f · %d ms",
+        if (pr != null) { stabA[k] = 2f * kotlin.math.hypot(rig.cx, rig.cy); stabG[k] = 2f * kotlin.math.hypot(pr[0], pr[1]) }
+        log(String.format(Locale.US, "HDR frame %d · %+.1f ms after ref · shift %+.2f/%+.2f px (frame %+.2f/%+.2f%s) · gyro %s · %s · %d ms",
             k, (ts[k] - ts[ref]) / 1e6, cs[0] * 2, cs[1] * 2, rig.cx * 2, rig.cy * 2,
             if (rig.snapped > 0) String.format(Locale.US, ", %d of %d tiles off it snapped", rig.snapped, rig.tiles) else "",
             if (pr != null) String.format(Locale.US, "%+.1f/%+.1f px (start used on %d tiles)", pr[0] * 2, pr[1] * 2, a?.priorUsed ?: al.priorUsed) else "n/a",
-            gain, System.currentTimeMillis() - tA))
+            gNote, System.currentTimeMillis() - tA))
     }
 
     /** Merge what arrived; [meta] supplies WB gains, colour matrix and shading (frame 0's capture). */
@@ -229,12 +265,26 @@ class HdrBurst(
         val tF = System.currentTimeMillis()
         val gl = FloatArray(n) { if (it == ref) 1f else if (done[it] && gains[it] > 0f) gains[it] else 0f }
         for (k in outliers(gl)) gl[k] = 0f
+        // STABILISATION, measured: how far the picture really moved between frames (the alignment) against what the
+        // gyroscope's turning alone would move it. Well under 1 = the lens / sensor is stabilised (also when the camera
+        // does not say so: the S26 reports no OIS mode, its frames moved 0.17x the gyro's prediction). From frames at the
+        // reference's exposure that passed the frame check and turned at least 1.5 px.
+        (0 until n).filter { it != ref && gl[it] > 0f && kotlin.math.abs(gl[it] - 1f) < 0.05f && stabG[it] >= 1.5f }.map { stabA[it] / stabG[it] }.sorted().let { r ->
+            if (r.size >= 2) { stabMeasured = r[r.size / 2]; log(String.format(Locale.US, "HDR stabilisation: the picture moved x%.2f of the gyroscope's turning (%d frames)", stabMeasured, r.size)) }
+        }
         val planes = Array(3) { ShortArray(w * h) }; val data = ShortArray(w * h)
         val nOther = (0 until n).count { it != ref && gl[it] > 0f }
         // fused and encoded on the GPU, read straight into the planes and the mosaic
         val frameT = min(4f, max(0.5f, 0.6f * nOther))
-        val wts = FloatArray(n) { if (gl[it] > 0f) weights[it] else 1f }
-        if (bracket) log("HDR+ frames " + (0 until n).filter { gl[it] > 0f }.joinToString(", ") { String.format(Locale.US, "%d: %.2f ms ISO %d x%.2f weight %.1f", it, exps[it] / 1e6, isos[it], gl[it], wts[it]) })
+        // Each frame weighted by the inverse of its noise variance in the reference's units. Shot noise depends only on
+        // the light gathered (Google, "HDR+ with Bracketing": N frames of E seconds have the shot noise of one frame of
+        // N x E), so that is the frame's exposure TIME over the reference's - not time x ISO: a frame at the same time
+        // and a higher ISO has no more light, and weighting two such frames 4.6x cut the merge to the noise of ~3.8
+        // frames out of 6 (v1.0-1.0.8: HDR+ grainier than HDR).
+        // (never more than the frame measured brighter: a frame that reports a long exposure but came out like a short
+        // one - a sensor still on the old settings - counts as a short one)
+        val wts = FloatArray(n) { if (gl[it] > 0f && exps[ref] > 0 && exps[it] > 0) minOf(exps[it].toFloat() / exps[ref], 1f / gl[it]).coerceIn(0.125f, 64f) else 1f }
+        log((if (bracket) "HDR+" else "HDR") + " frames " + (0 until n).filter { gl[it] > 0f }.joinToString(", ") { String.format(Locale.US, "%d: %.2f ms ISO %d x%.2f weight %.1f", it, exps[it] / 1e6, isos[it], gl[it], wts[it]) })
         val usedSum = try { g.fuseEncoded(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, planes = planes, mosaic = data, weights = wts) }
         catch (t: Throwable) {
             // the read-back of the encoded strips failed on this driver: the float strips and the CPU encoding (slower)
@@ -269,7 +319,6 @@ class HdrBurst(
      */
     /** HDR+: frame [k]'s brightness relative to the reference from the exposures (exposure time x ISO); null: not bracketing. */
     private fun metaGain(k: Int): Float? {
-        if (!bracket) return null
         val pr = exps[ref].toDouble() * isos[ref]; val pk = exps[k].toDouble() * isos[k]
         return if (pr > 0 && pk > 0) (pr / pk).toFloat().coerceIn(1f / 256f, 8f) else null
     }

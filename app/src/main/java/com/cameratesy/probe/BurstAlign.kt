@@ -367,6 +367,46 @@ class BurstAlign(private val pool: ExecutorService, private val nThreads: Int) {
         const val RIGID_TOL = 16f
 
         /** Brightness of [mov] relative to [ref] (multiply mov by this): median ratio of mid-tone greys. */
+        /** [gain]: what [pairGain]'s second frame is multiplied by to match the first; [blocks] used; [top] / [bottom]:
+         *  the same from the upper and lower half of the frame alone (NaN: too few blocks there). */
+        class PairGain(val gain: Float, val blocks: Int, val top: Float, val bottom: Float) {
+            /** The frame's brightness differs between its top and bottom: its exposure changed while it was read out. */
+            val split get() = !top.isNaN() && !bottom.isNaN() && (max(top, bottom) / min(top, bottom)) > 1.25f
+        }
+
+        /**
+         * Brightness of [mov] against [ref] MEASURED from the pictures, for frames of any two exposures: the same places
+         * compared (means over coarse blocks, so a shift of a few pixels between the frames does not matter), only
+         * blocks neither frame clipped in and with enough signal; the median ratio, then the ratio of sums over the
+         * blocks within 30% of it (moving things drop out). Null: fewer than 30 usable blocks.
+         * ([gain] below compares each frame's own mid-tones - different parts of the scene when the exposures differ:
+         * it read x4.8 for a frame 1.9x brighter.) The settings asked for are not proof of what a sensor did: a new
+         * exposure can take frames to apply.
+         */
+        fun pairGain(ref: Plane, mov: Plane): PairGain? {
+            if (ref.w != mov.w || ref.h != mov.h) return null
+            val w = ref.w; val h = ref.h; val bs = max(4, w / 64)
+            val bw = w / bs; val bh = h / bs
+            val rs = ArrayList<FloatArray>()            // ref mean, mov mean, row
+            for (by in 0 until bh) for (bx in 0 until bw) {
+                var sr = 0f; var sm = 0f; var mxr = 0f; var mxm = 0f
+                for (y in by * bs until by * bs + bs) { val o = y * w
+                    for (x in bx * bs until bx * bs + bs) { val r = ref.p[o + x]; val m = mov.p[o + x]; sr += r; sm += m; if (r > mxr) mxr = r; if (m > mxm) mxm = m } }
+                val n = (bs * bs).toFloat(); sr /= n; sm /= n
+                if (mxr < 0.8f && mxm < 0.8f && max(sr, sm) >= 0.02f && min(sr, sm) >= 0.001f) rs += floatArrayOf(sr, sm, by.toFloat())
+            }
+            fun est(l: List<FloatArray>): Float {
+                if (l.size < 15) return Float.NaN
+                val q = l.map { it[0] / it[1] }.sorted(); val g = q[q.size / 2]
+                var a = 0.0; var b = 0.0
+                for (e in l) { val r = e[0] / e[1]; if (r > g * 0.7f && r < g * 1.3f) { a += e[0]; b += e[1] } }
+                return if (b > 0) (a / b).toFloat() else g
+            }
+            if (rs.size < 30) return null
+            val g = est(rs)
+            return PairGain(g, rs.size, est(rs.filter { it[2] < bh / 2f }), est(rs.filter { it[2] >= bh / 2f }))
+        }
+
         fun gain(ref: Plane, mov: Plane): Float {
             val ra = ArrayList<Float>(); val aa = ArrayList<Float>()
             for (i in ref.p.indices step 7) { val r = ref.p[i]; if (r in 0.01f..0.8f) ra.add(r) }
