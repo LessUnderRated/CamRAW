@@ -1513,6 +1513,18 @@ class CameraActivity : Activity() {
         AppLog.log(this, String.format(Locale.US, "Stabilisation of camera %s: x%.2f of the turning reaches the picture (this burst x%.2f) - motion metering uses x%.2f", key, nv, v, (nv * 1.5f).coerceIn(0.2f, 1f)))
     }
 
+    /**
+     * The highest ISO that still brightens the RAW: SENSOR_MAX_ANALOG_SENSITIVITY. Above it the camera multiplies after
+     * the RAW is read (digital gain, for the JPEG and the preview), so in RAW_SENSOR data a frame at ISO 1866 is as
+     * bright as one at ISO 473 when the analogue limit is 403 - measured on this phone's bursts: 16.9x for 124 vs 33 ms
+     * at ISO 768 vs 89 (16.8x with ISO capped at 403, 32x without); the same brightness for ISO 1866 and 473.
+     */
+    private fun rawGainMax(rch: CameraCharacteristics): Double {
+        val r = rch.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        return (rch.get(CameraCharacteristics.SENSOR_MAX_ANALOG_SENSITIVITY) ?: r?.upper ?: 3200).toDouble()
+            .coerceIn((r?.lower ?: 50).toDouble(), (r?.upper ?: 3200).toDouble())
+    }
+
     /** Gyroscope and camera timestamps on the same clock (needed to relate turning to frames). */
     private fun gyroSync(c: CameraCharacteristics) = gyro.available &&
         c.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
@@ -1588,7 +1600,10 @@ class CameraActivity : Activity() {
         val uS = if (clip > 0.12f) 8.0 else if (clip > 0.03f) 4.0 else 2.0
         var uL = if (dark > 0.3f) 8.0 else if (dark > 0.1f) 4.0 else 2.0
         if (uS * uL > HDRP_MAX_RATIO) uL = HDRP_MAX_RATIO / uS
-        val product = pe.toDouble() * pi
+        // brightness in the RAW: time x ISO only up to the sensor's analogue limit (rawGain) - above it the phone
+        // multiplies after the RAW, so a frame 'at ISO 473' was as bright in the RAW as one at ISO 1866
+        val aMax = rawGainMax(rch)
+        val product = pe.toDouble() * minOf(pi.toDouble(), aMax)
         val geom = geomOf(rch, rawW)
         val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
         val rate = w * (geom?.fPx ?: 0f) * stabLeft(geom)          // px/s
@@ -1597,16 +1612,16 @@ class CameraActivity : Activity() {
         // range, is plain multiplication). So:
         // short frames - the highlights: the same light as the preview with the ISO lowered (the time kept, up to
         // HDR+'s 66 ms per frame and what the hand allows), only then a shorter time
-        var isoS = maxOf(isoMin.toDouble(), pi / uS); var eS = product / uS / isoS
+        var isoS = maxOf(isoMin.toDouble(), minOf(pi.toDouble(), aMax) / uS); var eS = product / uS / isoS
         val eCapS = minOf(eMotion, 66e6)
-        if (eS > eCapS) { eS = eCapS; isoS = minOf(isoMax.toDouble(), product / uS / eS) }
+        if (eS > eCapS) { eS = eCapS; isoS = minOf(aMax, product / uS / eS) }
         eS = eS.coerceIn(eMin, eMaxSensor)
         // long frames - the shadows: as long a time as the hand allows (LONG_BLUR x the short frames' smear, 1/8 s at
         // most, never shorter than the short frames), then the ISO for the brightness asked
         val pL = product * uL
         val eCapL = minOf(maxOf(eMotion * LONG_BLUR, eS), LONG_MAX_NS, eMaxSensor)
         var eL = minOf(eCapL, pL / isoMin).coerceIn(eMin, eMaxSensor)
-        val isoL = (pL / eL).coerceIn(isoMin.toDouble(), isoMax.toDouble())
+        val isoL = (pL / eL).coerceIn(isoMin.toDouble(), maxOf(isoMin.toDouble(), aMax))
         val minDur = try { rch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, Size(rawW, rawH)) } catch (_: Throwable) { null } ?: 33_333_333L
         val nS = HDRP_SHORT; val nL = HDRP_LONG; val n = nS + nL
         val es = LongArray(n) { if (it < nS) eS.toLong() else eL.toLong() }
@@ -1615,7 +1630,8 @@ class CameraActivity : Activity() {
         val ratio = (eL * isoL) / (eS * isoS)
         val note = String.format(Locale.US, "HDR+ plan · preview %.2f ms ISO %d · live clip %.1f%% dark %.1f%% · turning %.1f deg/s = %.0f px/s -> %d short %.2f ms ISO %d (%.0f EV under) + %d long %.2f ms ISO %d (%.1f EV over) · bracket %.1f EV · light gathered %.0f ms (preview frame %.0f ms) · picture moves x%.2f of the turning",
             pe / 1e6, pi, clip * 100, dark * 100, Math.toDegrees(w.toDouble()), rate, nS, eS / 1e6, isoS.roundToInt(), kotlin.math.log2(uS), nL, eL / 1e6, isoL.roundToInt(),
-            kotlin.math.log2(eL * isoL / product), kotlin.math.log2(ratio), (nS * eS + nL * eL) / 1e6, pe / 1e6, stabLeft(geom))
+            kotlin.math.log2(eL * isoL / product), kotlin.math.log2(ratio), (nS * eS + nL * eL) / 1e6, pe / 1e6, stabLeft(geom)) +
+            String.format(Locale.US, " · RAW gain up to ISO %.0f", aMax)
         return BurstPlan(eS.toLong(), isoS.roundToInt(), n, uS.toFloat(), durs[0], note, es, isos, durs, bracket = true, nShort = nS)
     }
 
@@ -1631,16 +1647,18 @@ class CameraActivity : Activity() {
         val isoMin = isoR?.lower ?: 50; val isoMax = isoR?.upper ?: 3200
         val clip = live?.clipFrac ?: 0f
         val u = if (clip > 0.12f) 4f else if (clip > 0.015f) 2f else 1f
-        val product = pe.toDouble() * pi / u
+        // brightness in the RAW: time x ISO only up to the sensor's analogue limit (rawGain)
+        val aMax = rawGainMax(rch)
+        val product = pe.toDouble() * minOf(pi.toDouble(), aMax) / u
         // under-exposing: lower ISO first (same light, more headroom), then a shorter time
-        var iso = maxOf(isoMin.toDouble(), pi / u.toDouble()); var e = product / iso
+        var iso = maxOf(isoMin.toDouble(), minOf(pi.toDouble(), aMax) / u); var e = product / iso
         val eBase = e
         val geom = geomOf(rch, rawW)
         val w = gyro.recent(150_000_000L)?.get(3) ?: 0f
         val rate = w * (geom?.fPx ?: 0f) * stabLeft(geom)          // px/s
         if (rate > 1f) {
             val eMax = maxOf(4e6, BLUR_PX / rate * 1e9)
-            if (e > eMax) { e = eMax; iso = product / e; if (iso > isoMax) { iso = isoMax.toDouble(); e = product / iso } }
+            if (e > eMax) { e = eMax; iso = product / e; if (iso > aMax) { iso = aMax; e = product / iso } }
         }
         e = e.coerceIn((expR?.lower ?: 100_000L).toDouble(), (expR?.upper ?: 1_000_000_000L).toDouble())
         val nBase = if (pe >= 33_000_000L || u >= 3.9f) RAW_HDR_MAX else RAW_HDR_N

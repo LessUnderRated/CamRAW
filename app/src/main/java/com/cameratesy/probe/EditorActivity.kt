@@ -108,8 +108,10 @@ class EditorActivity : Activity() {
     companion object {
         /** save formats; the intent extra (the camera's HEIF mode) overrides the saved choice for one photo */
         const val EXTRA_SAVE_FMT = "saveFmt"
-        /** TAP metering: the touched area's weight against the whole frame's, and the most it moves the exposure (EV) */
-        const val TAP_W = 0.75f; const val TAP_MAX_EV = 4f
+        /** TAP metering: the touched area's weight against the whole frame's, and how far it moves the exposure from the
+         *  shot's (EV): the shot is developed to the phone's own brightness - what the viewfinder showed - and tapping a
+         *  dark spot there brightens the viewfinder a little, not by the 4-5 EV it takes to make black grey */
+        const val TAP_W = 0.75f; const val TAP_UP_EV = 1.5f; const val TAP_DOWN_EV = 3f
         /** METERING option: expose for the tapped spot of the picture itself ([tapMeter]); the default for HDR+ shots */
         const val METER_TAP = 6
         const val FMT_UHDR = "uhdr"; const val FMT_JPEG = "jpeg"; const val FMT_HEIC_HLG = "heic_hlg"; const val FMT_HEIC_SDR = "heic_sdr"
@@ -477,13 +479,14 @@ class EditorActivity : Activity() {
             // the tapped AREA (about a tenth of the frame across, as a phone's touch-to-meter box) - a 2.5% spot read
             // one shadow, and a spot meter makes whatever it reads middle grey: a black desk mat came out grey with the
             // room 4-5 EV over. Weighted like a camera's metering with a touched region: the area 3/4, the whole frame
-            // (its log-average, as average metering) 1/4; and at most 4 EV from the shot.
+            // (its log-average, as average metering) 1/4; then at most 1.5 EV brighter / 3 EV darker than the shot
+            // (darker recovers highlights; for more, EXPOSURE goes +-4 EV).
             val l = try { RawDevelop(1).use { it.spotLuma(ds.inp, u, v, 0.05f / (ds.crop * c)) } } catch (_: Throwable) { Float.NaN }
             if (!l.isNaN()) {
                 tapLuma = l * 2f.pow(ds.ev)
                 val evSpot = kotlin.math.log2(0.18f / kotlin.math.max(l, 1e-6f))
                 val evFrame = kotlin.math.log2(0.18f / frameLogMean(ds))
-                params.meterShift = (TAP_W * evSpot + (1f - TAP_W) * evFrame - ds.ev).coerceIn(-TAP_MAX_EV, TAP_MAX_EV)
+                params.meterShift = (TAP_W * evSpot + (1f - TAP_W) * evFrame - ds.ev).coerceIn(-TAP_DOWN_EV, TAP_UP_EV)
                 return
             }
         }
