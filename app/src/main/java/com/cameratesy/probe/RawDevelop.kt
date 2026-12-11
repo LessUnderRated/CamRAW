@@ -636,11 +636,11 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * brightest channel over [stats] - the brightest part of the picture that is more than a few specular points.
      * 1 when the picture fits the output range anyway.
      */
-    fun whitePoint(stats: FloatArray, ev: Float, pct: Float = 0.995f): Float {
+    fun whitePoint(stats: FloatArray, ev: Float, pct: Float = 0.995f, maxWhite: Float = WHITE_MAX): Float {
         val n = stats.size / 3; if (n == 0) return 1f
         val mx = FloatArray(n) { max(stats[it * 3], max(stats[it * 3 + 1], stats[it * 3 + 2])) }
         mx.sort()
-        return (mx[((n - 1) * pct).toInt()] * 2f.pow(ev)).coerceIn(1f, WHITE_MAX)
+        return (mx[((n - 1) * pct).toInt()] * 2f.pow(ev)).coerceIn(1f, maxWhite)
     }
 
     /**
@@ -930,11 +930,11 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
 
     /** [gpuStats]: leave the per-block highlight statistics to the GPU ([GpuDevelop] fills them in; the frame-wide
      *  colour statistic then comes from every other quad in each direction, weights x4). */
-    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false): Plan {
+    fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false, maxRatio: Float = LTM_RATIO): Plan {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val scale = scales(inp)
         val ltm = white > LTM_FROM
-        val ratio = min(max(1f, white), LTM_RATIO)
+        val ratio = min(max(1f, white), maxRatio)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val gg = gainGrid(inp)
         val hs = if (gpuStats) hlGlob(inp, gg) else hlStats(inp, gg)
@@ -945,13 +945,36 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /**
+     * [inp] at half the size, for a quick look (the editor's preview while re-exposing): each sample the mean of the four
+     * samples of its colour in the 4x4 raw block its 2x2 quad maps to, so the result is a mosaic of the same pattern with
+     * the same black / white levels (noise halved, which the plan's noise model measures); merged R, G, B planes as 2x2
+     * means. The shading map is over the whole frame either way.
+     */
+    fun binned(inp: Input): Input {
+        val w = inp.w / 4 * 2; val h = inp.h / 4 * 2; val W = inp.w
+        val d = ShortArray(w * h)
+        parallel(h) { a, b ->
+            for (y in a until b) { val by = (y shr 1) * 4 + (y and 1)
+                for (x in 0 until w) { val bx = (x shr 1) * 4 + (x and 1)
+                    val o = by * W + bx
+                    val s = (inp.data[o].toInt() and 0xFFFF) + (inp.data[o + 2].toInt() and 0xFFFF) + (inp.data[o + 2 * W].toInt() and 0xFFFF) + (inp.data[o + 2 * W + 2].toInt() and 0xFFFF)
+                    d[y * w + x] = ((s + 2) shr 2).toShort() } }
+        }
+        val rgb = inp.rgb?.let { pl -> Array(3) { c -> val src = pl[c]; ShortArray(w * h).also { out ->
+            parallel(h) { a, b -> for (y in a until b) for (x in 0 until w) { val o = 2 * y * W + 2 * x
+                val s = (src[o].toInt() and 0xFFFF) + (src[o + 1].toInt() and 0xFFFF) + (src[o + W].toInt() and 0xFFFF) + (src[o + W + 1].toInt() and 0xFFFF)
+                out[y * w + x] = ((s + 2) shr 2).toShort() } } } } }
+        return Input(w, h, d, inp.cfa, inp.black, inp.white, inp.gains, inp.ccm, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, rgb)
+    }
+
+    /**
      * [p] at another exposure: only the gain and what follows from the white point (local tone map on/off, its ratio, the
      * shoulder) change with it - the gain grid, highlight statistics and noise model are the data's own. For developing
      * the same shot again at another exposure (the editor) without the ~0.1-0.4 s of planning each time.
      */
-    fun replan(p: Plan, ev: Float, white: Float): Plan {
+    fun replan(p: Plan, ev: Float, white: Float, maxRatio: Float = LTM_RATIO): Plan {
         val ltm = white > LTM_FROM
-        val ratio = min(max(1f, white), LTM_RATIO)
+        val ratio = min(max(1f, white), maxRatio)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         return Plan(p.pat, p.scale, p.gbw, p.gbh, p.gains, p.hl, p.bq, p.gw, p.gh, p.fw, p.fs, p.glob, p.clipped, p.noise, p.ce, 2f.pow(ev),
             ltm, ratio, wT, p.ccm, p.denoise, p.crop, 0L)
@@ -1061,13 +1084,13 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * [white], at most LTM_RATIO) - like the phone's own HDR rendering. [crop]: the part of the frame the picture keeps.
      */
     fun develop(inp: Input, ev: Float, half: Boolean = inp.w * inp.h > 20_000_000, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f,
-                hdr: Boolean = false): Output {
+                hdr: Boolean = false, maxRatio: Float = LTM_RATIO): Output {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val g = 2f.pow(ev); val cc = inp.ccm
         val w = inp.w; val h = inp.h
         val encT = IntArray(ENC_N + 1) { (enc(it.toFloat() / ENC_N) * 255f + 0.5f).toInt() }
         val ltm = white > LTM_FROM
-        val ratio = min(max(1f, white), LTM_RATIO)
+        val ratio = min(max(1f, white), maxRatio)
         // after local tone mapping the white point is 1 (the shoulder then only keeps the hue of what is still over)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         val ow0 = if (half) w / 2 else w; val oh0 = if (half) h / 2 else h

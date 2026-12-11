@@ -100,6 +100,7 @@ class EditorActivity : Activity() {
     private lateinit var title: TextView
     private lateinit var subtitle: TextView
     private lateinit var image: ImageView
+    private lateinit var fadeImg: ImageView      // the picture before a new exposure, fading out
     /** Zoomed in, the editor's 1440 px preview would be enlarged: the visible area is rendered again from the
      *  full-resolution photo at screen density and laid over it (placed by [detailRect], in preview-bitmap pixels). */
     private lateinit var detail: ImageView
@@ -327,6 +328,8 @@ class EditorActivity : Activity() {
     @Volatile private var devDone = Float.NaN        // exposure of the last develop made
     @Volatile private var devShown = Float.NaN       // exposure of the picture shown
     @Volatile private var devBusy = false
+    @Volatile private var devDoneFull = true          // the last develop made was full size
+    private var devSmall: RawDevelop.Input? = null; private var devPlanSmall: RawDevelop.Plan? = null
     private var devDev: RawDevelop? = null; private var devGpu: GpuDevelop? = null; private var devPlan: RawDevelop.Plan? = null
     private var devBmp: Bitmap? = null                // the last re-developed picture (recycled when the next one is shown)
 
@@ -342,7 +345,7 @@ class EditorActivity : Activity() {
         synchronized(devLock) {
             if (!devWant.isNaN() && kotlin.math.abs(want - devWant) < 0.01f) return
             devWant = want
-            if (devBusy || kotlin.math.abs(want - devDone) < 0.01f) return
+            if (devBusy || (kotlin.math.abs(want - devDone) < 0.01f && devDoneFull)) return
             devBusy = true
         }
         ui.post { noteRefresh?.invoke() }
@@ -354,17 +357,26 @@ class EditorActivity : Activity() {
         while (true) {
             val ev = synchronized(devLock) {
                 val w = devWant
-                if (isDestroyed || kotlin.math.abs(w - devDone) < 0.01f) { devBusy = false; null } else w
+                if (isDestroyed || (kotlin.math.abs(w - devDone) < 0.01f && devDoneFull)) { devBusy = false; null } else w
             } ?: break
+            // a new exposure: the half-size develop first (~1/4 of the work), cross-faded in; the full-size one when the
+            // exposure has rested for a moment (another tap meanwhile starts over with a half-size one)
+            val full = kotlin.math.abs(ev - devDone) < 0.01f
+            if (full) {
+                var waited = 0
+                while (waited < 450 && kotlin.math.abs(devWant - ev) < 0.01f && !isDestroyed) { Thread.sleep(50); waited += 50 }
+                if (kotlin.math.abs(devWant - ev) >= 0.01f) continue
+            }
             try {
                 val t0 = System.currentTimeMillis()
-                val (bmp, wT) = developAt(ds, ev)
-                devDone = ev
-                AppLog.log(this, String.format(Locale.US, "Exposure %+.2f EV from the shot: RAW developed again at %+.2f EV in %d ms", ev - ds.ev, ev, System.currentTimeMillis() - t0))
-                onWork { showDevelop(bmp, wT, ev) }
+                val (bmp, wT) = developAt(ds, ev, small = !full)
+                devDone = ev; devDoneFull = full
+                AppLog.log(this, String.format(Locale.US, "Exposure %+.2f EV from the shot: RAW developed again at %+.2f EV (%s, %dx%d) in %d ms",
+                    ev - ds.ev, ev, if (full) "full size" else "half size first", bmp.width, bmp.height, System.currentTimeMillis() - t0))
+                onWork { showDevelop(bmp, wT, ev, fade = !full) }
             } catch (t: Throwable) {
                 AppLog.log(this, "Developing again failed: $t")
-                synchronized(devLock) { devDone = ev; devBusy = false }
+                synchronized(devLock) { devDone = ev; devDoneFull = true; devBusy = false }
                 setPill("Could not develop at that exposure (${t.message})")
                 break
             }
@@ -373,19 +385,27 @@ class EditorActivity : Activity() {
     }
 
     /** The shot's data developed at [ev] (dev thread: the GPU develop's context lives on it). */
-    private fun developAt(ds: Shared.DevShot, ev: Float): Pair<Bitmap, Float> {
+    private fun developAt(ds: Shared.DevShot, ev: Float, small: Boolean = false): Pair<Bitmap, Float> {
         val dev = devDev ?: RawDevelop().also { devDev = it }
-        val white = dev.whitePoint(ds.stats, ev)
+        val inp = if (small) devSmall ?: dev.binned(ds.inp).also { devSmall = it } else ds.inp
+        // brighter than the shot: the scene's highlights are that much further over white. The develop's limits (white
+        // point it can bring into range 16, local tone map x8) were set for a normal shot - lifting a dark spot by ~6 EV
+        // pushed most of the room over them and blew it out. They grow with the push: up to 1024 and x32 (s10 test RAW
+        // at +6 EV: 13.8% of the picture at white -> 5.2%, as the shot itself).
+        val push = kotlin.math.max(0f, ev - ds.ev)
+        val maxWhite = (16f * 2f.pow(push)).coerceAtMost(1024f); val maxRatio = (8f * 2f.pow(push / 2f)).coerceIn(8f, 32f)
+        val white = dev.whitePoint(ds.stats, ev, maxWhite = maxWhite)
         var out: RawDevelop.Output? = null
-        if (ds.inp.w * ds.inp.h <= 20_000_000) {
+        if (inp.w * inp.h <= 20_000_000) {
             val g = devGpu ?: try { GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.also { devGpu = it } }
                 catch (t: Throwable) { AppLog.log(this, "No GPU develop here ($t) - CPU develop"); null }
             if (g != null) try {
-                val p0 = devPlan ?: dev.plan(ds.inp, ds.ev, white = dev.whitePoint(ds.stats, ds.ev), crop = ds.crop, gpuStats = true).also { devPlan = it }
-                out = g.develop(ds.inp, dev.replan(p0, ev, white), hdr = true, orient = ds.orientation, crop = ds.crop)
+                val p0 = (if (small) devPlanSmall else devPlan) ?: dev.plan(inp, ds.ev, white = dev.whitePoint(ds.stats, ds.ev), crop = ds.crop, gpuStats = true)
+                    .also { if (small) devPlanSmall = it else devPlan = it }
+                out = g.develop(inp, dev.replan(p0, ev, white, maxRatio), hdr = true, orient = ds.orientation, crop = ds.crop)
             } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop"); try { g.close() } catch (_: Throwable) {}; devGpu = null }
         }
-        val o = out ?: dev.develop(ds.inp, ev, white = white, crop = ds.crop, hdr = true)
+        val o = out ?: dev.develop(inp, ev, white = white, crop = ds.crop, hdr = true, maxRatio = maxRatio)
         var bmp = o.f16?.let { val b = LosslessImage.f16Bitmap(o.w, o.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(o.argb, o.w, o.h, Bitmap.Config.ARGB_8888)
         if (!o.upright) {
             if (ds.crop > 1.01f) {
@@ -401,11 +421,12 @@ class EditorActivity : Activity() {
     }
 
     /** The picture developed at [ev] replaces the one shown; lens, settings, focus and depth stay. Work thread. */
-    private fun showDevelop(bmp: Bitmap, wT: Float, ev: Float) {
+    private fun showDevelop(bmp: Bitmap, wT: Float, ev: Float, fade: Boolean = false) {
         if (isDestroyed) { bmp.recycle(); return }
         val old = devBmp
         srcWhiteT = wT; renderer?.whiteT = wT
         fullOrig = bmp; full = bmp; devBmp = bmp
+        if (fade) fadeNext = true
         rebuild(bmp, keepDepth = true)
         devShown = ev
         if (old != null && old !== bmp) old.recycle()
@@ -689,6 +710,8 @@ class EditorActivity : Activity() {
         image = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX }
         image.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> applyMatrix() }
         box.addView(image, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        fadeImg = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX; visibility = View.GONE }
+        box.addView(fadeImg, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         detail = ImageView(this).apply { scaleType = ImageView.ScaleType.MATRIX; visibility = View.GONE }
         box.addView(detail, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         overlay = Overlay(this)
@@ -1117,7 +1140,20 @@ class EditorActivity : Activity() {
     private fun shownFrame(): Bitmap? = if (hiShown) hiRes else lastFrame
 
     /** Show [b] (preview, full resolution or the original): the fit matrix follows its size, the zoom stays. */
-    private fun show(b: Bitmap) { image.setImageBitmap(b); applyMatrix() }
+    private fun show(b: Bitmap) {
+        // a new exposure arriving: the picture before it fades out over the new one (a camera's exposure settles; a
+        // one-frame swap read as a snap)
+        if (fadeNext && image.drawable != null && !comparing) {
+            fadeNext = false
+            fadeImg.animate().cancel()
+            fadeImg.setImageDrawable(image.drawable); fadeImg.imageMatrix = Matrix(image.imageMatrix)
+            fadeImg.alpha = 1f; fadeImg.visibility = View.VISIBLE
+            fadeImg.animate().alpha(0f).setDuration(320).setInterpolator(android.view.animation.DecelerateInterpolator())
+                .withEndAction { fadeImg.visibility = View.GONE; fadeImg.setImageDrawable(null) }.start()
+        }
+        image.setImageBitmap(b); applyMatrix()
+    }
+    @Volatile private var fadeNext = false
 
     private fun startHiRes() {
         val frame = lastFrame ?: return; val fo = full ?: return
