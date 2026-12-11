@@ -147,6 +147,8 @@ class CameraActivity : Activity() {
     // can switch to a lens without RAW of its own), 2 RAW from the tele's physical stream (AOSP: RAW from a sub-camera
     // the logical camera switches to needs a physical stream, not a logical RAW stream).
     @Volatile private var confKind = 0
+    /** Whether the running session was set up for a RAW mode (RAW, HDR, HDR+, METER) or for 1x (JPEG only). */
+    @Volatile private var sessionRaw: Boolean? = null
     private var physTeleId: String? = null               // the tele as a physical sub-camera advertising RAW
     private var physTeleChars: CameraCharacteristics? = null
     private var physTeleNative = 3f
@@ -252,6 +254,7 @@ class CameraActivity : Activity() {
             if (r > 1.5f && raw && !sizes.isNullOrEmpty() && (physTeleId == null || r < physTeleNative)) { physTeleId = pid; physTeleChars = c; physTeleNative = r }
         } catch (_: Throwable) {}
         AppLog.log(this, "Tele RAW: " + (if (directs.any { it.native > 1.5f }) "own camera" else physTeleId?.let { "physical stream from $it (${"%.2f".format(physTeleNative)}x)" } ?: "none advertised (optical tele without RAW)"))
+        try { AppLog.log(this, "CamRaw " + packageManager.getPackageInfo(packageName, 0).versionName) } catch (_: Throwable) {}
         AppLog.log(this, "Cameras listed ${listedIds.joinToString()} · logical $logicalId physical ${chars.physicalCameraIds.joinToString()} · lenses as own cameras (RAW modes): " +
             directs.joinToString { "${it.label} ${it.id} (${"%.2f".format(it.native)}x)" }.ifEmpty { "none" })
         getSharedPreferences("camraw", MODE_PRIVATE).let { sp ->
@@ -463,6 +466,10 @@ class CameraActivity : Activity() {
                 "HDR+ · short frames for the highlights, long frames for the shadows, merged: the whole range, re-exposable",
                 "METER · RAW with the live light meter on")[mode])
             configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
+            // 1x <-> a RAW mode on the same camera: the session must change too (RAW output or not). configureFor only
+            // restarts it when the camera or lens changes, so at 1.00 the shutter still took a 1x JPEG in HDR+
+            if (sessionRaw != null && sessionRaw != rawModeOn() && targetFor(zoom).id == camId && !switching)
+                holdFrame(1) { camH.post { if (device != null) startSession() } }
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
         row.addView(meterBtnV, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
@@ -823,6 +830,7 @@ class CameraActivity : Activity() {
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
         val rawMode = (mode == MODE_RAW || hdrLike || mode == MODE_METER) && camId !in rawRefused
+        sessionRaw = rawModeOn()
         rawPhys = null; previewPhys = null; previewCropLogged = false; live?.previewCrop = 1f
         confKind = if (camId == logicalId) sessionKind(zoom) else 0
         fun supported(outs: List<OutputConfiguration>) = try { d.isSessionConfigurationSupported(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outs, exec, object : CameraCaptureSession.StateCallback() {
@@ -1315,6 +1323,12 @@ class CameraActivity : Activity() {
     }
 
     private fun takePicture() {
+        // the session isn't the one this mode needs yet (just switched): never shoot a 1x JPEG in a RAW mode instead
+        if (sessionRaw != null && sessionRaw != rawModeOn()) {
+            toast("Switching to ${MODE_NAMES[mode]} — one moment")
+            if (!switching) camH.post { if (device != null) startSession() }
+            return
+        }
         Shared.meterShot = null; Shared.devShot = null
         if (burstSession) { takeBurst(); return }
         if (rawSession) { if (hdrLike) waitSteady { takeRaw(true) } else takeRaw(false); return }

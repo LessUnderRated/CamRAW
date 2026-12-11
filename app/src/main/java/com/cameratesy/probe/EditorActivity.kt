@@ -427,6 +427,7 @@ class EditorActivity : Activity() {
      * compensation. Needs no light map, so it works on any photo.
      */
     @Volatile private var tapped = false
+    private var noRawSaid = false
     private fun tapMeter() {
         // nothing until a tap: the picture stays as developed (also when the finished develop swaps in)
         if (!tapped) { params.meterShift = 0f; tapLuma = Float.NaN; return }
@@ -442,34 +443,16 @@ class EditorActivity : Activity() {
                 return
             }
         }
-        val pv = preview ?: run { params.meterShift = 0f; return }
-        val cx = (focusUv[0] * pv.width).toInt().coerceIn(0, pv.width - 1); val cy = (focusUv[1] * pv.height).toInt().coerceIn(0, pv.height - 1)
-        val r = maxOf(3, (0.0125f * maxOf(pv.width, pv.height)).toInt())
-        val ys = ArrayList<Float>((2 * r + 1) * (2 * r + 1))
-        val step = maxOf(1, r / 8)
-        var y = cy - r
-        while (y <= cy + r) {
-            var x = cx - r
-            while (x <= cx + r) {
-                if (x in 0 until pv.width && y in 0 until pv.height && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) {
-                    // getColor keeps values above 1 of the half-float develop (getPixel would clip them at white)
-                    val c = pv.getColor(x, y)
-                    ys += 0.2126f * RawDevelop.dec(c.red()) + 0.7152f * RawDevelop.dec(c.green()) + 0.0722f * RawDevelop.dec(c.blue())
-                }
-                x += step
-            }
-            y += step
-        }
-        if (ys.isEmpty()) return
-        ys.sort(); val lum = ys[ys.size / 2]
-        tapLuma = lum
-        // brightening widens the RAW shoulder by as much (GlRenderer.whiteFor): what was above the middle still fits under
-        // white, so lifting a dark spot no longer blows out the rest
-        params.meterShift = if (lum > 1e-5f) kotlin.math.log2(0.18f / lum).coerceIn(-8f, 8f) else 8f
+        // no RAW data to develop again (a 1x JPEG, or a shot whose data is gone): no exposure change. Brightening the
+        // finished picture is not re-exposing it - it blew the rest out (v1.0.3-1.0.5)
+        params.meterShift = 0f; tapLuma = Float.NaN
     }
 
     private fun meterNote(i: Int): String = when {
-        i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: that spot becomes middle grey"
+        i == METER_TAP && merging -> "developing the RAW… a tap now applies when it is ready"
+        i == METER_TAP && devShotHere() == null -> if (linear) "this shot's RAW data is gone (a newer picture was taken): it can't be re-exposed"
+            else "a 1x JPEG has no RAW data to re-expose: shoot in RAW, HDR, HDR+ or METER"
+        i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: the shot is exposed for that spot"
             else if (devShotHere() != null) String.format(Locale.US, "exposed for the tapped spot: %+.1f EV from the shot%s · tap elsewhere to re-expose",
                 params.meterShift, if (devBusy) " · developing…" else "")
             else String.format(Locale.US, "tapped spot at %.1f%% grey -> %+.1f EV · tap elsewhere to re-expose", tapLuma * 100, params.meterShift)
@@ -1399,7 +1382,10 @@ class EditorActivity : Activity() {
             if (now - lastMoveFocus < 60) return
             lastMoveFocus = now
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
-            if (params.metering == METER_TAP) tapped = true
+            if (params.metering == METER_TAP) {
+                tapped = true
+                if (!merging && devShotHere() == null && !noRawSaid) { noRawSaid = true; setPill(meterNote(METER_TAP)) }
+            }
             if (params.metering == 4 || params.metering == METER_TAP) { applyMetering(); noteRefresh?.invoke() }    // spot / tap metering follow the tapped point
             requestRender()
         }
