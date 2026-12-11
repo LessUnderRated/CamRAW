@@ -1315,7 +1315,7 @@ class CameraActivity : Activity() {
     }
 
     private fun takePicture() {
-        Shared.meterShot = null
+        Shared.meterShot = null; Shared.devShot = null
         if (burstSession) { takeBurst(); return }
         if (rawSession) { if (hdrLike) waitSteady { takeRaw(true) } else takeRaw(false); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
@@ -1743,6 +1743,7 @@ class CameraActivity : Activity() {
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
                         val wp = dev.whitePoint(st, ev)
+                        Shared.devShot = Shared.DevShot(inpC, ev, st, sensorOrientation, crop)
                         // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
                         // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
                         val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
@@ -2284,7 +2285,7 @@ class CameraActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let {
-            Shared.meterShot = null
+            Shared.meterShot = null; Shared.devShot = null
             Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0); openEditor(it, 0f, null, true)
         }
     }

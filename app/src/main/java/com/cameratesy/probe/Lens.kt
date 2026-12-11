@@ -84,8 +84,6 @@ data class LensParams(
     var filter: Int = 0,           // filter on the lens: 0 none, 1 multi-coated UV, 2 single-coated UV, 3 uncoated UV
     var metering: Int = 0,         // 0 as developed (phone match), 1 matrix, 2 average, 3 centre, 4 spot, 5 highlights (light map), 6 tap (the picture)
     var meterShift: Float = 0f,    // the exposure change that metering asks for (EV), on top of EXPOSURE
-    // TAP metering (TapTone): EV at the tapped spot's base level [tapBase] (log2), fading to 0 at [tapFar] (log2 base)
-    var tapGain: Float = 0f, var tapBase: Float = 0f, var tapFar: Float = 0f,
 ) {
     fun applyLens(l: Lens) {
         fNumber = if (l.isNative) 2f else l.maxF

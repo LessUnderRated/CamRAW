@@ -84,26 +84,6 @@ class TapExposeExport {
                 }
             }
             report("as_shot", picture(a, 1f)); report("old_gain", pa); report("instant", picture(a, 0.18f / lum, true))
-            // v1.0.6: local exposure (TapTone base layer, as prep.frag applies it), the develop's own shoulder
-            val f = a.f16!!.order(ByteOrder.nativeOrder())
-            val lin = FloatArray(w * h * 3) { dec(half(f.getShort((it / 3 * 4 + it % 3) * 2).toInt() and 0xFFFF)) }
-            val S = 4; val cw = w / S; val ch = h / S
-            val cells = FloatArray(cw * ch) { c -> val cx = c % cw; val cy = c / cw; var s2 = 0f
-                for (yy in 0 until S step 2) for (xx in 0 until S step 2) { val i = (cy * S + yy) * w + cx * S + xx; s2 += 0.2126f * lin[i * 3] + 0.7152f * lin[i * 3 + 1] + 0.0722f * lin[i * 3 + 2] }
-                s2 / 4 }
-            val m = TapTone.build(cw, ch, cells, null)
-            val t = TapTone.setting(m, u, v, lum)
-            println(String.format("TapTone: gain %+.2f EV at base %.2f, fading to 0 at %.2f (base range %.2f..%.2f)", t[0], t[1], t[2], m.lo, m.hi))
-            val pt = FloatArray(w * h * 3); val c = FloatArray(3)
-            for (i in 0 until w * h) {
-                val l = 0.2126f * lin[i * 3] + 0.7152f * lin[i * 3 + 1] + 0.0722f * lin[i * 3 + 2]
-                val bse = m.baseAt((i % w + 0.5f) / w, (i / w + 0.5f) / h, kotlin.math.ln(max(l, 1e-5f)) / kotlin.math.ln(2f))
-                val g = 2f.pow(t[0] * (1f - ((bse - t[1]) / (t[2] - t[1])).coerceIn(0f, 1f)))
-                for (k in 0..2) c[k] = lin[i * 3 + k] * g
-                rawShoulder(c, a.whiteT)
-                for (k in 0..2) pt[i * 3 + k] = enc(c[k])
-            }
-            report("local", pt)
         }
     }
 }

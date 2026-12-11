@@ -91,18 +91,9 @@ class GlRenderer(private val ctx: Context) {
     @Volatile var linearSrc = false
     /** RAW develop's shoulder white (RawDevelop.Output.whiteT); 1 for 8-bit sources. */
     @Volatile var whiteT = 1f
-
-    /**
-     * The RAW shoulder's white for this render: brightening (EXPOSURE + metering) raises the brightest value the
-     * picture holds by the same factor, and the shoulder (final.frag rawShoulder: linear to 0.5, extended Reinhard
-     * reaching white at 0.5 + 0.5 [whiteT]) is widened to match - what the picture held above the middle still fits
-     * under white instead of clipping (tapping a dark spot blew the rest out). Darkening keeps the develop's shoulder.
-     */
-    fun whiteFor(p: LensParams): Float {
-        val g = Math.pow(2.0, (p.exposure + p.meterShift).toDouble()).toFloat()
-        if (!linearSrc || g <= 1f) return whiteT
-        return maxOf(whiteT, (g * (0.5f + 0.5f * whiteT) - 0.5f) / 0.5f)
-    }
+    /** The picture was developed at the exposure asked for (EXPOSURE + metering): the editor re-develops the RAW for
+     *  it, so no gain on top. */
+    @Volatile var exposureBaked = false
     /** RAW develop: inverse of its colour-match matrix (row-major), null when there is none */
     @Volatile var matchInv: FloatArray? = null
     /** RAW develop: the phone JPEG's look as a low-res difference map + its guide (PhoneLook), null when there is none */
@@ -111,15 +102,6 @@ class GlRenderer(private val ctx: Context) {
     /** Centre crop of the current image relative to the develop the phone map was made for (LENS FOV mapping). */
     @Volatile var phoneCrop = 1f
     val hasPhone get() = phoneDiff != null
-    /** TAP: the guided-filter coefficients of the picture's log2 luma (TapTone.Map), frame coordinates. */
-    private var tapTex: Tex? = null
-    fun setTap(m: TapTone.Map?) = onGl {
-        del(tapTex); tapTex = null
-        if (m != null) tapTex = rgbTex(m.w, m.h, FloatArray(m.w * m.h * 3) { i -> if (i % 3 == 2) 0f else m.ab[i / 3 * 2 + i % 3] }).also {
-            glBindTexture(GL_TEXTURE_2D, it.id); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-        }
-    }
 
     fun setPhone(m: PhoneLook.Map?) = onGl {
         del(phoneDiff); del(phoneGuide); phoneDiff = null; phoneGuide = null
@@ -326,11 +308,11 @@ class GlRenderer(private val ctx: Context) {
         val fu = mapOf("uFrame" to (frame ?: floatArrayOf(0f, 0f, 1f, 1f)), "uFrameRes" to frameRes)
         val prep = target(key + "prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         val pd = phoneDiff; val pg = phoneGuide
-        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img), "uTapAB" to (tapTex ?: img)), mapOf("uTap" to floatArrayOf(p.tapGain, p.tapBase, p.tapFar, if (tapTex != null && p.tapGain != 0f) 1f else 0f),
+        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img)), mapOf(
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,
-            "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to p.exposure + p.meterShift,
+            "uFocusD" to p.focusD, "uCocK" to L.cocK, "uMaxCoc" to L.maxCoc, "uHighlights" to p.highlights, "uExposure" to (if (exposureBaked) 0f else p.exposure + p.meterShift),
             "uStepM" to L.stepM, "uMinFocus" to L.minFocus,
             "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
             "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop) + fu)
@@ -384,7 +366,7 @@ class GlRenderer(private val ctx: Context) {
             "uAbs" to (if (linearSrc) 1f else 0f), "uSimAmt" to (if (p.sim > 0) p.simAmt else 0f), "uChrome" to p.chrome, "uChromeBlue" to p.chromeBlue,
             "uFlareAmt" to (if (lens.isNative) 0f else 1f), "uHaze" to p.haze, "uWarm" to p.warm, "uDistort" to L.distortK,
             "uRes" to res, "uLateral" to p.lateral, "uBloomAmt" to L.bloom, "uVignette" to L.vignette, "uVigNat" to L.vigNat,
-            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteFor(p), "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
+            "uGrain" to p.filmGrain, "uSeed" to 3.1f) + accessoryUniforms(p, L) + noiseUniforms(frameRes[0].toInt(), p.photoGrain) + fu + lightUniforms(p, L, sources) + ghostUniforms(lens, p, L) + mapOf("uWhiteT" to whiteT, "uGainOut" to 0f, "uHdrMax" to HDR_MAX)
         pass("final", fin, finTex, finU, rows)
         pipeFinal = Triple(finTex, finU, rows)
         return fin

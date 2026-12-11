@@ -28,4 +28,13 @@ object Shared {
      */
     class MeterShot(val grid: LightMeter.Grid, val evCapture: Float, val evDev: Float, val orientation: Int, val crop: Float)
     @Volatile var meterShot: MeterShot? = null
+
+    /**
+     * RAW-based shots: the data that was developed (the merged burst / bracket, colour-matched), kept so the editor can
+     * develop it again at another exposure - as if the shot had been taken at that exposure (EXPOSURE, metering, TAP).
+     * [ev]: the exposure it was developed at; [stats]: RawDevelop.stats of [inp]; [orientation] / [crop] as in
+     * [MeterShot]. ~100 MB for a merged 12 MP frame: dropped when the next picture is taken.
+     */
+    class DevShot(val inp: RawDevelop.Input, val ev: Float, val stats: FloatArray, val orientation: Int, val crop: Float)
+    @Volatile var devShot: DevShot? = null
 }

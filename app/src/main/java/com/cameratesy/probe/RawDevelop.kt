@@ -575,6 +575,44 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /**
+     * Scene-linear luma of a spot of the frame, before the exposure gain (the units of [stats]): the median over the
+     * quads within [r] (share of the frame's long side) of ([u], [v]) (0..1 in the whole sensor frame). For exposing a
+     * develop so that spot lands at a chosen brightness (the editor's TAP metering exposes for 0.18 / this).
+     */
+    fun spotLuma(inp: Input, u: Float, v: Float, r: Float): Float {
+        val pat = pattern(inp.cfa); val scale = scales(inp)
+        val qw = inp.w / 2; val qh = inp.h / 2
+        val cx = (u * qw).toInt().coerceIn(0, qw - 1); val cy = (v * qh).toInt().coerceIn(0, qh - 1)
+        val rq = max(2, (r * max(qw, qh)).toInt()); val st = max(1, rq / 12)
+        val ys = ArrayList<Float>(); val rgb = FloatArray(3); val cnt = IntArray(3); val cc = inp.ccm
+        var qy = cy - rq
+        while (qy <= cy + rq) {
+            var qx = cx - rq
+            while (qx <= cx + rq) {
+                if (qx in 0 until qw && qy in 0 until qh && (qx - cx) * (qx - cx) + (qy - cy) * (qy - cy) <= rq * rq) {
+                    rgb.fill(0f); cnt.fill(0); var clipped = false
+                    for (p in 0 until 4) {
+                        val x = qx * 2 + (p and 1); val y = qy * 2 + (p shr 1); val c = pat[p]
+                        val vv = ((inp.data[y * inp.w + x].toInt() and 0xFFFF) - inp.black[p]) * scale[p]
+                        if (vv >= CLIP_HI) clipped = true
+                        rgb[c] += min(vv, 1f) * shadingAt(inp, c, x, y) * gainOf(inp, c); cnt[c]++
+                    }
+                    for (c in 0 until 3) rgb[c] /= max(1, cnt[c])
+                    if (clipped) { val top = max(rgb[0], max(rgb[1], rgb[2])); rgb.fill(top) }
+                    val lr = max(0f, cc[0] * rgb[0] + cc[1] * rgb[1] + cc[2] * rgb[2])
+                    val lg = max(0f, cc[3] * rgb[0] + cc[4] * rgb[1] + cc[5] * rgb[2])
+                    val lb = max(0f, cc[6] * rgb[0] + cc[7] * rgb[1] + cc[8] * rgb[2])
+                    ys += 0.2126f * lr + 0.7152f * lg + 0.0722f * lb
+                }
+                qx += st
+            }
+            qy += st
+        }
+        if (ys.isEmpty()) return Float.NaN
+        ys.sort(); return ys[ys.size / 2]
+    }
+
+    /**
      * Share of the quads in the centre 1/[crop] of the frame with a saturated sample: [0] any colour, [1] two or more
      * colours (far over: the colour there cannot be rebuilt), [2..4] red / green / blue.
      */
@@ -904,6 +942,19 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val ce = 4f * kotlin.math.sqrt(max(noise[1], 1e-12f)) * gg.g.let { g -> var sg = 0f; var k = 1; while (k < g.size) { sg += g[k]; k += 3 }; sg / (g.size / 3) } + 1e-4f
         return Plan(pat, scale, gg.bw, gg.bh, gg.g, hs.any, hs.bq, hs.gw, hs.gh, hs.fw, hs.fs, hs.glob, hs.clipped, noise, ce, 2f.pow(ev),
             ltm, ratio, wT, inp.ccm.copyOf(), denoise, crop, System.currentTimeMillis() - t0)
+    }
+
+    /**
+     * [p] at another exposure: only the gain and what follows from the white point (local tone map on/off, its ratio, the
+     * shoulder) change with it - the gain grid, highlight statistics and noise model are the data's own. For developing
+     * the same shot again at another exposure (the editor) without the ~0.1-0.4 s of planning each time.
+     */
+    fun replan(p: Plan, ev: Float, white: Float): Plan {
+        val ltm = white > LTM_FROM
+        val ratio = min(max(1f, white), LTM_RATIO)
+        val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
+        return Plan(p.pat, p.scale, p.gbw, p.gbh, p.gains, p.hl, p.bq, p.gw, p.gh, p.fw, p.fs, p.glob, p.clipped, p.noise, p.ce, 2f.pow(ev),
+            ltm, ratio, wT, p.ccm, p.denoise, p.crop, 0L)
     }
 
     /** [hlStats]' frame-wide statistic alone, from every other quad in each direction (weights x4). */

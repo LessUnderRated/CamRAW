@@ -18,12 +18,6 @@ uniform float uCocK;        // CoC radius in px = uCocK * (1 - S/D)
 uniform float uMaxCoc;
 uniform float uHighlights;  // 0..1  how much clipped highlights are re-expanded (bokeh balls)
 uniform float uExposure;    // stops
-// TAP (TapTone): local exposure - the tapped spot's base brightness gets uTap.x EV, fading to none at base uTap.z, so
-// lifting a dark spot leaves the highlights (or darkening a bright one leaves the shadows) as they were. The base is the
-// guided filter of log2 luma (He et al., fast version: coefficients at 1/4 size, applied here at full size):
-// B = a * log2(luma) + b - smooth inside areas, following edges. uTap: x gain EV, y spot base, z far base, w on.
-uniform sampler2D uTapAB;
-uniform vec4 uTap;
 uniform float uMatchInv[9]; // RAW develop: inverse of its colour-match matrix (row-major)
 uniform float uMatchAmt;    // 1 - COLOR MATCH: 0 keeps the develop's colour, 1 = back to before the match (where it mattered)
 // PHONE LOOK: the phone JPEG's large-scale colour/brightness minus the develop (sRGB-encoded), low-res, and the develop
@@ -114,11 +108,6 @@ void main() {
         c = clamp(c + uPhoneAmt * d, 0.0, 1.0);
     }
     vec3 lin = toLin(c) * exp2(uExposure);
-    if (uTap.w > 0.5) {
-        vec2 ab = texture(uTapAB, fu).rg;
-        float B = ab.x * log2(max(dot(toLin(c), vec3(0.2126, 0.7152, 0.0722)), 1e-5)) + ab.y;
-        lin *= exp2(uTap.x * (1.0 - clamp((B - uTap.y) / (uTap.z - uTap.y), 0.0, 1.0)));
-    }
     // COLOR MATCH: back toward the develop before the per-shot colour match (its inverse matrix), only where the match
     // changed the colour notably (strong reds, blues...); neutrals, skin and small shifts stay matched.
     if (uMatchAmt != 0.0) {
