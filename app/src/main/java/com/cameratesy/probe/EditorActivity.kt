@@ -108,6 +108,8 @@ class EditorActivity : Activity() {
     companion object {
         /** save formats; the intent extra (the camera's HEIF mode) overrides the saved choice for one photo */
         const val EXTRA_SAVE_FMT = "saveFmt"
+        /** TAP metering: the touched area's weight against the whole frame's, and the most it moves the exposure (EV) */
+        const val TAP_W = 0.75f; const val TAP_MAX_EV = 4f
         /** METERING option: expose for the tapped spot of the picture itself ([tapMeter]); the default for HDR+ shots */
         const val METER_TAP = 6
         const val FMT_UHDR = "uhdr"; const val FMT_JPEG = "jpeg"; const val FMT_HEIC_HLG = "heic_hlg"; const val FMT_HEIC_SDR = "heic_sdr"
@@ -333,6 +335,17 @@ class EditorActivity : Activity() {
     private var devDev: RawDevelop? = null; private var devGpu: GpuDevelop? = null; private var devPlan: RawDevelop.Plan? = null
     private var devBmp: Bitmap? = null                // the last re-developed picture (recycled when the next one is shown)
 
+    /** Geometric mean of the frame's scene luma (RawDevelop.stats of the shot), for the frame's share in TAP metering. */
+    private var frameLog: Pair<Shared.DevShot, Float>? = null
+    private fun frameLogMean(ds: Shared.DevShot): Float {
+        frameLog?.takeIf { it.first === ds }?.let { return it.second }
+        val st = ds.stats; val n = st.size / 3; var acc = 0.0; var k = 0
+        for (i in 0 until n) { val y = 0.2126f * st[i * 3] + 0.7152f * st[i * 3 + 1] + 0.0722f * st[i * 3 + 2]; if (y > 0f) { acc += kotlin.math.ln(kotlin.math.max(y, 1e-5f).toDouble()); k++ } }
+        val m = if (k > 0) kotlin.math.exp(acc / k).toFloat() else 0.18f
+        frameLog = ds to m
+        return m
+    }
+
     /** The shot's data, when this picture is that shot's develop. */
     private fun devShotHere(): Shared.DevShot? = Shared.devShot?.takeIf { fromShot && linear && !merging }
 
@@ -395,6 +408,10 @@ class EditorActivity : Activity() {
         val push = kotlin.math.max(0f, ev - ds.ev)
         val maxWhite = (16f * 2f.pow(push)).coerceAtMost(1024f); val maxRatio = (8f * 2f.pow(push / 2f)).coerceIn(8f, 32f)
         val white = dev.whitePoint(ds.stats, ev, maxWhite = maxWhite)
+        // brightening after the shot is gain, like a higher ISO: the noise is shown that much larger, and a camera's
+        // noise reduction rises with its gain. The develop's colour-noise reduction tolerance grows with the push
+        // (x1 at the shot's exposure, x2 from +3.3 EV)
+        val denoise = (1f + 0.3f * push).coerceAtMost(2f)
         var out: RawDevelop.Output? = null
         if (inp.w * inp.h <= 20_000_000) {
             val g = devGpu ?: try { GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.also { devGpu = it } }
@@ -402,10 +419,10 @@ class EditorActivity : Activity() {
             if (g != null) try {
                 val p0 = (if (small) devPlanSmall else devPlan) ?: dev.plan(inp, ds.ev, white = dev.whitePoint(ds.stats, ds.ev), crop = ds.crop, gpuStats = true)
                     .also { if (small) devPlanSmall = it else devPlan = it }
-                out = g.develop(inp, dev.replan(p0, ev, white, maxRatio), hdr = true, orient = ds.orientation, crop = ds.crop)
+                out = g.develop(inp, dev.replan(p0, ev, white, maxRatio, denoise), hdr = true, orient = ds.orientation, crop = ds.crop)
             } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop"); try { g.close() } catch (_: Throwable) {}; devGpu = null }
         }
-        val o = out ?: dev.develop(inp, ev, white = white, crop = ds.crop, hdr = true, maxRatio = maxRatio)
+        val o = out ?: dev.develop(inp, ev, white = white, crop = ds.crop, hdr = true, maxRatio = maxRatio, denoise = denoise)
         var bmp = o.f16?.let { val b = LosslessImage.f16Bitmap(o.w, o.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(o.argb, o.w, o.h, Bitmap.Config.ARGB_8888)
         if (!o.upright) {
             if (ds.crop > 1.01f) {
@@ -457,10 +474,16 @@ class EditorActivity : Activity() {
         devShotHere()?.let { ds ->
             val c = if (curCrop > 0f) curCrop else 1f
             val (u, v) = sensorUv(ds.orientation, ds.crop)
-            val l = try { RawDevelop(1).use { it.spotLuma(ds.inp, u, v, 0.0125f / (ds.crop * c)) } } catch (_: Throwable) { Float.NaN }
+            // the tapped AREA (about a tenth of the frame across, as a phone's touch-to-meter box) - a 2.5% spot read
+            // one shadow, and a spot meter makes whatever it reads middle grey: a black desk mat came out grey with the
+            // room 4-5 EV over. Weighted like a camera's metering with a touched region: the area 3/4, the whole frame
+            // (its log-average, as average metering) 1/4; and at most 4 EV from the shot.
+            val l = try { RawDevelop(1).use { it.spotLuma(ds.inp, u, v, 0.05f / (ds.crop * c)) } } catch (_: Throwable) { Float.NaN }
             if (!l.isNaN()) {
                 tapLuma = l * 2f.pow(ds.ev)
-                params.meterShift = ((if (l > 1e-7f) kotlin.math.log2(0.18f / l) else ds.ev + 8f) - ds.ev).coerceIn(-8f, 8f)
+                val evSpot = kotlin.math.log2(0.18f / kotlin.math.max(l, 1e-6f))
+                val evFrame = kotlin.math.log2(0.18f / frameLogMean(ds))
+                params.meterShift = (TAP_W * evSpot + (1f - TAP_W) * evFrame - ds.ev).coerceIn(-TAP_MAX_EV, TAP_MAX_EV)
                 return
             }
         }

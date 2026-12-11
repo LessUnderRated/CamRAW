@@ -972,12 +972,12 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * shoulder) change with it - the gain grid, highlight statistics and noise model are the data's own. For developing
      * the same shot again at another exposure (the editor) without the ~0.1-0.4 s of planning each time.
      */
-    fun replan(p: Plan, ev: Float, white: Float, maxRatio: Float = LTM_RATIO): Plan {
+    fun replan(p: Plan, ev: Float, white: Float, maxRatio: Float = LTM_RATIO, denoise: Float = p.denoise): Plan {
         val ltm = white > LTM_FROM
         val ratio = min(max(1f, white), maxRatio)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         return Plan(p.pat, p.scale, p.gbw, p.gbh, p.gains, p.hl, p.bq, p.gw, p.gh, p.fw, p.fs, p.glob, p.clipped, p.noise, p.ce, 2f.pow(ev),
-            ltm, ratio, wT, p.ccm, p.denoise, p.crop, 0L)
+            ltm, ratio, wT, p.ccm, denoise, p.crop, 0L)
     }
 
     /** [hlStats]' frame-wide statistic alone, from every other quad in each direction (weights x4). */
