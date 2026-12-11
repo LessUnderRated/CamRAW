@@ -99,6 +99,13 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
         return g
     }
 
+    /** A copy of [src] limited to [c] (align/clamp.frag). */
+    fun clamped(src: T, c: Float): T {
+        val o = tex(src.w, src.h, GL_R32F)
+        draw("clamp", o, listOf("uSrc" to src)) { p -> glUniform1f(loc(p, "uC"), c) }
+        return o
+    }
+
     /** Half-size grey for the brightness match (BurstAlign.gain on it: a median of mid-tones, size hardly matters). */
     fun half(g: T): BurstAlign.Plane {
         val d = tex((g.w + 1) / 2, (g.h + 1) / 2, GL_R32F)
@@ -254,7 +261,7 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
     }
 
     companion object {
-        val PASSES = listOf("grey", "blur121", "down2", "grad", "hess", "bm", "ica", "transfer", "median3", "sharp")
+        val PASSES = listOf("grey", "blur121", "down2", "grad", "hess", "bm", "ica", "transfer", "median3", "sharp", "clamp")
         /** Brightness ratio as the CPU computes it, on any two planes of the same size. */
         fun gainOf(ref: BurstAlign.Plane, mov: BurstAlign.Plane) = BurstAlign.gain(ref, mov)
         @Suppress("unused") private fun same(a: Float, b: Float) = abs(a - b) < 1e-6f

@@ -193,6 +193,7 @@ class EditorActivity : Activity() {
             rebuild(bmp)
             setPill(p.note)
             applyMetering()
+            if (params.metering == METER_TAP) preview?.let { tapMapFor(it) }     // ready before the first tap
             AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
         } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
         finally { merging = false; ui.post { requestRender(); overlay.invalidate() } }
@@ -287,6 +288,7 @@ class EditorActivity : Activity() {
         params.focusD = dc.metersAt(focusUv[0], focusUv[1]) * params.depthScale
         val shown = disp(pv); previewShown = shown
         ui.post { image.setImageBitmap(shown); zoomScale = 1f; zoomM.reset(); hideDetail(); applyMatrix(); setBackdrop(shown) }
+        if (params.metering == METER_TAP && tapped) tapMeter()      // the TAP base layer of the new picture
     }
 
     @Volatile private var meterRead = Float.NaN            // the scene EV the chosen metering reads (for the label)
@@ -294,6 +296,7 @@ class EditorActivity : Activity() {
     /** METERING: the exposure shift that puts what the chosen mode reads at middle grey, from the shot's light map. */
     private fun applyMetering() {
         val ms = Shared.meterShot; val m = params.metering
+        if (m != METER_TAP) params.tapGain = 0f
         if (m == METER_TAP) { tapMeter(); return }
         if (ms == null || m == 0) { params.meterShift = 0f; meterRead = Float.NaN; return }
         // the tapped point, in the uncropped picture, then in the sensor frame (the picture is rotated and centre-cropped)
@@ -323,8 +326,9 @@ class EditorActivity : Activity() {
     @Volatile private var tapped = false
     private fun tapMeter() {
         // nothing until a tap: the picture stays as developed (also when the finished develop swaps in)
-        if (!tapped) { params.meterShift = 0f; tapLuma = Float.NaN; return }
-        val pv = preview ?: run { params.meterShift = 0f; return }
+        params.meterShift = 0f
+        if (!tapped) { params.tapGain = 0f; tapLuma = Float.NaN; return }
+        val pv = preview ?: run { params.tapGain = 0f; return }
         val cx = (focusUv[0] * pv.width).toInt().coerceIn(0, pv.width - 1); val cy = (focusUv[1] * pv.height).toInt().coerceIn(0, pv.height - 1)
         val r = maxOf(3, (0.0125f * maxOf(pv.width, pv.height)).toInt())
         val ys = ArrayList<Float>((2 * r + 1) * (2 * r + 1))
@@ -345,16 +349,28 @@ class EditorActivity : Activity() {
         if (ys.isEmpty()) return
         ys.sort(); val lum = ys[ys.size / 2]
         tapLuma = lum
-        // brightening widens the RAW shoulder by as much (GlRenderer.whiteFor): what was above the middle still fits under
-        // white, so lifting a dark spot no longer blows out the rest
-        params.meterShift = if (lum > 1e-5f) kotlin.math.log2(0.18f / lum).coerceIn(-8f, 8f) else 8f
+        // LOCAL exposure (TapTone): the spot's base brightness to 18%, fading out towards the far end of the range
+        val m = tapMapFor(pv)
+        val t = TapTone.setting(m, focusUv[0], focusUv[1], lum)
+        params.tapGain = t[0]; params.tapBase = t[1]; params.tapFar = t[2]
+    }
+
+    /** TapTone map of the picture shown (made again when the picture changes: develop swapped in, lens crop). */
+    @Volatile private var tapMap: TapTone.Map? = null
+    private fun tapMapFor(pv: Bitmap): TapTone.Map {
+        tapMap?.takeIf { it.src === pv }?.let { return it }
+        val t0 = System.currentTimeMillis()
+        val m = TapTone.build(pv); tapMap = m; renderer?.setTap(m)
+        AppLog.log(this, String.format(Locale.US, "TAP base layer %dx%d (guided filter) · base range %.1f..%.1f EV · %d ms", m.w, m.h, m.lo, m.hi, System.currentTimeMillis() - t0))
+        return m
     }
 
     private fun meterNote(i: Int): String = when {
         i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: that spot becomes middle grey"
-            else String.format(Locale.US, "tapped spot at %.1f%% grey -> %+.1f EV · tap elsewhere to re-expose", tapLuma * 100, params.meterShift)
+            else String.format(Locale.US, "tapped spot at %.1f%% grey -> %+.1f EV there, %s kept · tap elsewhere to re-expose", tapLuma * 100, params.tapGain,
+                if (params.tapGain >= 0f) "highlights" else "shadows")
         Shared.meterShot == null && merging -> "developing the RAW…"
-        Shared.meterShot == null -> "RAW, HDR and HDR+ shots only (this picture has no light map)"
+        Shared.meterShot == null -> "RAW, HDR, HDR+ and METER shots only (this picture has no light map)"
         i == 0 -> "as developed · matched to the phone's exposure"
         meterRead.isNaN() -> "no reading there (clipped or too dark)"
         else -> String.format(Locale.US, "%s · scene EV %.1f · %+.1f EV%s", listOf("", "matrix", "average", "centre-weighted", "spot", "highlights kept")[i], meterRead, params.meterShift,

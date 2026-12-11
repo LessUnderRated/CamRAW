@@ -111,6 +111,15 @@ class GlRenderer(private val ctx: Context) {
     /** Centre crop of the current image relative to the develop the phone map was made for (LENS FOV mapping). */
     @Volatile var phoneCrop = 1f
     val hasPhone get() = phoneDiff != null
+    /** TAP: the guided-filter coefficients of the picture's log2 luma (TapTone.Map), frame coordinates. */
+    private var tapTex: Tex? = null
+    fun setTap(m: TapTone.Map?) = onGl {
+        del(tapTex); tapTex = null
+        if (m != null) tapTex = rgbTex(m.w, m.h, FloatArray(m.w * m.h * 3) { i -> if (i % 3 == 2) 0f else m.ab[i / 3 * 2 + i % 3] }).also {
+            glBindTexture(GL_TEXTURE_2D, it.id); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        }
+    }
 
     fun setPhone(m: PhoneLook.Map?) = onGl {
         del(phoneDiff); del(phoneGuide); phoneDiff = null; phoneGuide = null
@@ -317,7 +326,7 @@ class GlRenderer(private val ctx: Context) {
         val fu = mapOf("uFrame" to (frame ?: floatArrayOf(0f, 0f, 1f, 1f)), "uFrameRes" to frameRes)
         val prep = target(key + "prep", w, hh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
         val pd = phoneDiff; val pg = phoneGuide
-        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img)), mapOf(
+        pass("prep", prep, listOf("uImage" to img, "uDepth" to dep, "uDepth2" to dep, "uGuide" to gd, "uPhoneDiff" to (pd ?: img), "uPhoneGuide" to (pg ?: img), "uTapAB" to (tapTex ?: img)), mapOf("uTap" to floatArrayOf(p.tapGain, p.tapBase, p.tapFar, if (tapTex != null && p.tapGain != 0f) 1f else 0f),
             "uRes" to res, "uDepthRes" to floatArrayOf(dm.w.toFloat(), dm.h.toFloat()), "uDK" to dm.uDK * p.depthScale, "uEdge" to 80f * p.edges,
             "uSpatial" to 0.7f / (p.smooth * p.smooth), "uStride" to maxOf(1f, p.smooth * 1.5f), "uFarClip" to p.farClip, "uRange" to p.range,
             "uFieldSoft" to L.fieldPx, "uDiffPx" to L.diffPx,

@@ -177,7 +177,17 @@ class HdrBurst(
         // gyroscope: how the picture moved between the reference and this frame, as a candidate start for the search
         val rot = if (geom != null && gyro != null) gyro.rotation(mid(ref), mid(k)) else null
         val prior: ((Float, Float) -> FloatArray)? = rot?.let { r -> { gx, gy -> Gyro.imageShift(r, 2 * gx, 2 * gy, w, h, geom!!.fPx, geom.orient).let { s -> floatArrayOf(s[0] / 2, s[1] / 2) } } }
-        val f = if (a != null) a.align(gRef!!, mgT!!, prior) else al.align(refPyr!!, mg!!, prior)
+        // HDR+: a brighter frame (gain < 1) is clipped at [gain] in the reference's units - where it clipped (a lamp, a
+        // screen) it is flat while the reference still has detail, and the block matching locked onto that mismatch
+        // (400-800 px off on the phone). Aligned against the reference clipped at the same level instead.
+        val clampRef = bracket && gain < 0.95f
+        val f = if (a != null) {
+            val r = if (clampRef) a.reference(a.clamped(gRef!!.img[0], gain), gRef!!.cfg) else gRef!!
+            try { a.align(r, mgT!!, prior) } finally { if (r !== gRef) a.del(r) }
+        } else {
+            val r = if (clampRef) al.reference(BurstAlign.Plane(rg.w, rg.h, FloatArray(rg.p.size) { min(rg.p[it], gain) }), refPyr!!.cfg) else refPyr!!
+            al.align(r, mg!!, prior)
+        }
         val rig = al.rigidify(f)
         rigidShift[k] = floatArrayOf(rig.cx, rig.cy)
         val fl = al.flowTexture(f, rg.w, rg.h)
@@ -267,10 +277,13 @@ class HdrBurst(
     private fun outliers(gl: FloatArray): List<Int> {
         val pts = (0 until n).filter { it == ref || (gl[it] > 0f && rigidShift[it] != null) }
         if (pts.size < 4) return emptyList()
+        // HDR+: the line from the frames at the reference's exposure only - two brighter frames aligned off by the same
+        // amount (both clipped alike) made the line's scatter, and so the tolerance, hundreds of pixels wide
+        val same = if (bracket) pts.filter { it == ref || kotlin.math.abs(gl[it] - 1f) < 0.05f } else pts
         val out = ArrayList<Int>()
         for (k in pts) {
             if (k == ref) continue
-            val others = pts.filter { it != k }
+            val others = (if (same.count { it != k } >= 3) same else pts).filter { it != k }
             val t = others.map { (ts[it] - ts[ref]) / 1e9 }
             val sx = others.map { if (it == ref) 0.0 else rigidShift[it]!![0].toDouble() }; val sy = others.map { if (it == ref) 0.0 else rigidShift[it]!![1].toDouble() }
             val tm = t.average(); val vt = t.sumOf { (it - tm) * (it - tm) }
