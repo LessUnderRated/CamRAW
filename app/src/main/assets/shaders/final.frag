@@ -147,27 +147,14 @@ vec3 shoulder(vec3 x) {
 // The RAW develop's own highlight shoulder (RawDevelop.develop pack(): extended Reinhard on the brightest channel from
 // 0.5, reaching white at the picture's white point; hue kept) - the half-float develop arrives before it, so the SDR
 // picture is the develop's as before and the HDR save has the highlights it compressed.
-// PATH TO WHITE: the shoulder scales all three channels by the brightest one's compression, which keeps a colour's
-// saturation - so every red brighter than white came out as the same flat, fully saturated red (lamp-lit fabric lost
-// its texture: "neon"). Film, sensors and display transforms let colours over white run towards white instead:
-// darktable's sigmoid desaturates bright colourful pixels "along spectral lines" and degrades "even the brightest and
-// most pure inputs ... smoothly to achromatic at the high end" to avoid "flat-looking patches". Here: none in the
-// lower half (log) of the range over white, then mixing towards the achromatic colour of the same brightest channel,
-// 3/4 of the way at the picture's white point (all the way doubled the share at white on the s10 test RAW at +6 EV).
 vec3 rawShoulder(vec3 c) {
     const float S = 0.5;
     float wT = max(uWhiteT, 1.0);
     float mx = max(max(c.r, c.g), c.b);
     if (mx <= S) return c;
     float t = (mx - S) / (1.0 - S);
-    float y = t >= wT ? 1.0 : S + (1.0 - S) * t * (1.0 + t / (wT * wT)) / (1.0 + t);
-    vec3 o = c * (y / mx);
-    float wMax = S + (1.0 - S) * wT;                        // the brightest value the picture holds
-    if (mx > 1.0 && wMax > 1.0) {
-        float L = log2(wMax);
-        o = mix(o, vec3(y), 0.6 * smoothstep(0.6 * L, L, log2(mx)));
-    }
-    return o;
+    float k = (t >= wT ? 1.0 : S + (1.0 - S) * t * (1.0 + t / (wT * wT)) / (1.0 + t)) / mx;
+    return c * k;
 }
 float lumaL(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 toSrgb(vec3 l) { l = clamp(l, 0.0, 1.0); return mix(l * 12.92, 1.055 * pow(l, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, l)); }
