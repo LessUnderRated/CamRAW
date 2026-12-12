@@ -349,7 +349,9 @@ class EditorActivity : Activity() {
     }
 
     /** The shot's data, when this picture is that shot's develop. */
-    private fun devShotHere(): Shared.DevShot? = Shared.devShot?.takeIf { fromShot && linear && !merging }
+    private fun devShotHere(): Shared.DevShot? = Shared.devShot?.takeIf { fromShot && hdrPlusShot && linear && !merging }
+    /** Re-developing the RAW for exposure changes is HDR+'s; the other modes change exposure on the picture, at once. */
+    private val hdrPlusShot by lazy { intent.getBooleanExtra("hdrPlus", false) }
 
     /** The exposure the controls ask for, developed when it differs from the picture's (cheap: on every render). */
     private fun requestDevelop() {
@@ -490,15 +492,51 @@ class EditorActivity : Activity() {
                 return
             }
         }
-        // no RAW data to develop again (a 1x JPEG, or a shot whose data is gone): no exposure change. Brightening the
-        // finished picture is not re-exposing it - it blew the rest out (v1.0.3-1.0.5)
-        params.meterShift = 0f; tapLuma = Float.NaN
+        // not an HDR+ shot (or its RAW data is gone): the exposure of the picture itself, at once - the touched area
+        // (median, a tenth of the frame across) weighed with the whole picture's log-average as above, within the
+        // same +1.5 / -3 EV
+        val pv = preview ?: run { params.meterShift = 0f; return }
+        val spot = picLuma(pv, focusUv[0], focusUv[1], 0.05f)
+        val frame = picLogMean(pv)
+        if (spot.isNaN() || frame.isNaN()) { params.meterShift = 0f; return }
+        tapLuma = spot
+        val evSpot = kotlin.math.log2(0.18f / kotlin.math.max(spot, 1e-5f)); val evFrame = kotlin.math.log2(0.18f / kotlin.math.max(frame, 1e-5f))
+        params.meterShift = (TAP_W * evSpot + (1f - TAP_W) * evFrame).coerceIn(-TAP_DOWN_EV, TAP_UP_EV)
+    }
+
+    /** Linear luma of picture [pv] (sRGB-encoded; half floats keep values over white): median over a disc of radius [r]
+     *  (share of the long side) at ([u], [v]). */
+    private fun picLuma(pv: Bitmap, u: Float, v: Float, r: Float): Float {
+        val cx = (u * pv.width).toInt().coerceIn(0, pv.width - 1); val cy = (v * pv.height).toInt().coerceIn(0, pv.height - 1)
+        val rr = maxOf(3, (r * maxOf(pv.width, pv.height)).toInt()); val st = maxOf(1, rr / 10)
+        val ys = ArrayList<Float>()
+        var y = cy - rr
+        while (y <= cy + rr) { var x = cx - rr
+            while (x <= cx + rr) {
+                if (x in 0 until pv.width && y in 0 until pv.height && (x - cx) * (x - cx) + (y - cy) * (y - cy) <= rr * rr) ys += lumaAt(pv, x, y)
+                x += st }
+            y += st }
+        if (ys.isEmpty()) return Float.NaN
+        ys.sort(); return ys[ys.size / 2]
+    }
+    private fun lumaAt(pv: Bitmap, x: Int, y: Int): Float {
+        val c = pv.getColor(x, y)
+        return 0.2126f * RawDevelop.dec(c.red()) + 0.7152f * RawDevelop.dec(c.green()) + 0.0722f * RawDevelop.dec(c.blue())
+    }
+    /** Log-average linear luma of [pv] on a 48 x 48 grid (cached per picture). */
+    private var picLog: Pair<Bitmap, Float>? = null
+    private fun picLogMean(pv: Bitmap): Float {
+        picLog?.takeIf { it.first === pv }?.let { return it.second }
+        var acc = 0.0; var n = 0
+        for (j in 0 until 48) for (i in 0 until 48) { val l = lumaAt(pv, ((i + 0.5f) / 48 * pv.width).toInt(), ((j + 0.5f) / 48 * pv.height).toInt()); acc += kotlin.math.ln(kotlin.math.max(l, 1e-5f).toDouble()); n++ }
+        val m = kotlin.math.exp(acc / n).toFloat(); picLog = pv to m
+        return m
     }
 
     private fun meterNote(i: Int): String = when {
         i == METER_TAP && merging -> "developing the RAW… a tap now applies when it is ready"
-        i == METER_TAP && devShotHere() == null -> if (linear) "this shot's RAW data is gone (a newer picture was taken): it can't be re-exposed"
-            else "a 1x JPEG has no RAW data to re-expose: shoot in RAW, HDR, HDR+ or METER"
+        i == METER_TAP && devShotHere() == null -> if (tapLuma.isNaN()) "tap the picture: it is exposed for that spot"
+            else String.format(Locale.US, "exposed for the tapped spot: %+.1f EV · tap elsewhere to re-expose", params.meterShift)
         i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: the shot is exposed for that spot"
             else if (devShotHere() != null) String.format(Locale.US, "exposed for the tapped spot: %+.1f EV from the shot%s · tap elsewhere to re-expose",
                 params.meterShift, if (devBusy) " · developing…" else "")
@@ -1446,7 +1484,6 @@ class EditorActivity : Activity() {
             params.focusD = d.metersAt(focusUv[0], focusUv[1]) * params.depthScale
             if (params.metering == METER_TAP) {
                 tapped = true
-                if (!merging && devShotHere() == null && !noRawSaid) { noRawSaid = true; setPill(meterNote(METER_TAP)) }
             }
             if (params.metering == 4 || params.metering == METER_TAP) { applyMetering(); noteRefresh?.invoke() }    // spot / tap metering follow the tapped point
             requestRender()

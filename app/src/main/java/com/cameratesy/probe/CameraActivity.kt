@@ -576,13 +576,18 @@ class CameraActivity : Activity() {
      *  saved spots, or driving the exposure (only once opened this session - the saved AUTO-METER setting alone doesn't
      *  start it). False colour / zebra are settings of its display, not a reason to run. Otherwise nothing is measured
      *  or shown. Single JPEG: none. */
-    private fun meterInUse() = meterMode || meterOpening || meter.locked || meter.saved.isNotEmpty() || (meter.enabled && meter.drive)
+    private fun meterInUse() = meterMode || meterOpening || meter.locked || meter.saved.isNotEmpty() || (meter.enabled && meter.drive && meterUserOn)
     private var meterOpening = false
+    /** The meter was switched on with its pill this session. Only then does a saved DRIVE setting keep it running (and
+     *  setting the camera's exposure, auto-exposure off) in RAW / HDR / HDR+: on from METER mode or from the last
+     *  session it took over the exposure there - taps no longer moved it. */
+    private var meterUserOn = false
 
     private fun meterForMode() {
         val offered = mode != MODE_SINGLE
         val on = !Shared.safeMode && (mode == MODE_METER || (offered && meterInUse()))
         if (!on && meterMode) toggleMeter(false)
+        if (!on) meterUserOn = false
         if (meter.enabled != on) { meter.enabled = on; if (!on) { meter.locked = false; meter.lockedEv = Float.NaN }; camH.post { repeat() } }
         meterDock.visibility = if (offered) View.VISIBLE else View.GONE
         styleMeter(); meterView.refresh()
@@ -591,7 +596,7 @@ class CameraActivity : Activity() {
     /** The meter pill: off -> switches the live meter on (RAW / HDR); on -> opens / closes its card. */
     private fun meterTap() {
         if (mode == MODE_SINGLE) { toast("The light meter works in RAW, HDR, HDR+ and METER"); return }
-        if (!meter.enabled) { meterOpening = true; meterForMode(); meterOpening = false; toggleMeter(true) }
+        if (!meter.enabled) { meterOpening = true; meterUserOn = true; meterForMode(); meterOpening = false; toggleMeter(true) }
         else toggleMeter()
     }
 
@@ -1799,7 +1804,9 @@ class CameraActivity : Activity() {
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
                         val wp = dev.whitePoint(st, ev)
-                        Shared.devShot = Shared.DevShot(inpC, ev, st, sensorOrientation, crop)
+                        // HDR+ only: its exposure is set after the shot by developing the RAW again (the editor); the other modes
+                        // change exposure on the finished picture, at once
+                        if (tag.startsWith("HDR+")) Shared.devShot = Shared.DevShot(inpC, ev, st, sensorOrientation, crop)
                         // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
                         // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
                         val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
