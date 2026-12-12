@@ -170,6 +170,8 @@ class EditorActivity : Activity() {
                     ?: lenses.firstOrNull { it.id == "planar50" } ?: lenses[0]
                 selectLens(start)
                 if (fromCamera) Shared.params?.let { params.copyFrom(it); params.view = 0; updateTitle(); requestRender() }
+                // PHONE LOOK: the last setting, on every picture (100% until changed)
+                params.phoneLook = getSharedPreferences("camraw", MODE_PRIVATE).getFloat("phoneLook", 1f); requestRender()
                 // HDR+: tapping the picture exposes for that spot (and focuses there), as the bracket was shot for
                 if (intent.getBooleanExtra("hdrPlus", false)) { params.metering = METER_TAP; params.meterShift = 0f; if (currentTab == "LIGHT") selectTab("LIGHT") }
             }
@@ -347,6 +349,9 @@ class EditorActivity : Activity() {
         frameLog = ds to m
         return m
     }
+
+    /** PHONE LOOK is kept for the next pictures (written when the dial is let go of / moved; cheap). */
+    private fun savePhoneLook(v: Float) { getSharedPreferences("camraw", MODE_PRIVATE).edit().putFloat("phoneLook", v).apply() }
 
     /** The shot's data, when this picture is that shot's develop. */
     private fun devShotHere(): Shared.DevShot? = Shared.devShot?.takeIf { fromShot && hdrPlusShot && linear && !merging }
@@ -935,7 +940,7 @@ class EditorActivity : Activity() {
             Ctl("COLOR MATCH", 0f, 1f, 1f, listOf("pre", "", "50", "", "post"), { it.colorMatch.coerceIn(0f, 1f) }, { p, v -> p.colorMatch = v },
                 fmt = { if (!matchAvail) "RAW shots only" else if (it > 0.995f) "matched"
                         else String.format(Locale.US, "%.0f%% back to pre-match · strongly changed colours only", (1f - it) * 100) }),
-            Ctl("PHONE LOOK", get = { it.phoneLook }, set = { p, v -> p.phoneLook = v }, labels = listOf("RAW", "25", "50", "75", "phone"),
+            Ctl("PHONE LOOK", get = { it.phoneLook }, set = { p, v -> p.phoneLook = v; savePhoneLook(v) }, labels = listOf("RAW", "25", "50", "75", "phone"),
                 fmt = { if (!phoneAvail) "RAW shots only" else if (it < 0.005f) "off · RAW develop" else String.format(Locale.US, "%.0f%% of the phone's look", it * 100) }),
             grainCtl,
         )
