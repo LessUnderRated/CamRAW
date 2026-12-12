@@ -499,7 +499,9 @@ class LiveRenderer(
         depthPending = useDepth && l != null && depths.isEmpty()
         if (!useDepth || depths.isEmpty() || l == null) {
             val v = viewTarget()
-            pass("copy", v.fbo, v.w, v.h, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uFlipY" to 0f))
+            // no lens processing (Native, or effects off): a plain copy - with the EV dial's exposure, which otherwise
+            // only the lens pipeline (prep.frag) applied, so with Native it did nothing on the viewfinder
+            pass("copy", v.fbo, v.w, v.h, listOf("uSrc" to frame.id), mapOf("uRes" to floatArrayOf(v.w.toFloat(), v.h.toFloat()), "uFlipY" to 0f, "uExposure" to p.exposure))
             present(v); return
         }
         // depth maps bracketing the frame time -> blend weight
