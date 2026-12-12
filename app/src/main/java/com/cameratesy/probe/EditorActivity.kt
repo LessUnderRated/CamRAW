@@ -492,16 +492,9 @@ class EditorActivity : Activity() {
                 return
             }
         }
-        // not an HDR+ shot (or its RAW data is gone): the exposure of the picture itself, at once - the touched area
-        // (median, a tenth of the frame across) weighed with the whole picture's log-average as above, within the
-        // same +1.5 / -3 EV
-        val pv = preview ?: run { params.meterShift = 0f; return }
-        val spot = picLuma(pv, focusUv[0], focusUv[1], 0.05f)
-        val frame = picLogMean(pv)
-        if (spot.isNaN() || frame.isNaN()) { params.meterShift = 0f; return }
-        tapLuma = spot
-        val evSpot = kotlin.math.log2(0.18f / kotlin.math.max(spot, 1e-5f)); val evFrame = kotlin.math.log2(0.18f / kotlin.math.max(frame, 1e-5f))
-        params.meterShift = (TAP_W * evSpot + (1f - TAP_W) * evFrame).coerceIn(-TAP_DOWN_EV, TAP_UP_EV)
+        // not an HDR+ shot (or its RAW data is gone): a tap doesn't change the exposure - in RAW, HDR and METER only
+        // EXPOSURE does
+        params.meterShift = 0f; tapLuma = Float.NaN
     }
 
     /** Linear luma of picture [pv] (sRGB-encoded; half floats keep values over white): median over a disc of radius [r]
@@ -535,8 +528,7 @@ class EditorActivity : Activity() {
 
     private fun meterNote(i: Int): String = when {
         i == METER_TAP && merging -> "developing the RAW… a tap now applies when it is ready"
-        i == METER_TAP && devShotHere() == null -> if (tapLuma.isNaN()) "tap the picture: it is exposed for that spot"
-            else String.format(Locale.US, "exposed for the tapped spot: %+.1f EV · tap elsewhere to re-expose", params.meterShift)
+        i == METER_TAP && devShotHere() == null -> "HDR+ shots only: here exposure changes with EXPOSURE (LIGHT tab)"
         i == METER_TAP -> if (tapLuma.isNaN()) "tap the picture: the shot is exposed for that spot"
             else if (devShotHere() != null) String.format(Locale.US, "exposed for the tapped spot: %+.1f EV from the shot%s · tap elsewhere to re-expose",
                 params.meterShift, if (devBusy) " · developing…" else "")
