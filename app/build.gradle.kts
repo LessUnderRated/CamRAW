@@ -16,21 +16,6 @@ android {
         ndk { abiFilters += listOf("arm64-v8a") }
     }
 
-    // The key every CamRaw APK is signed with (certificate SHA-256 FD:FB:48:E5:...:35:9C:BA) is not kept in git.
-    // Put it at keystore/camraw-debug.keystore (git-ignored); without it the build signs with Android's own
-    // ~/.android/debug.keystore, so an APK from a machine that has neither will not install over the app.
-    signingConfigs {
-        getByName("debug") {
-            val key = rootProject.file("keystore/camraw-debug.keystore")
-            if (key.exists()) {
-                storeFile = key
-                storePassword = "android"
-                keyAlias = "androiddebugkey"
-                keyPassword = "android"
-            }
-        }
-    }
-
     buildTypes {
         release {
             isMinifyEnabled = false
