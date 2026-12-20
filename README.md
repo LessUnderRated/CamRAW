@@ -23,13 +23,21 @@ is skipped (long-press RUN to clear).
 
 ## Building
 
-Model files are not in git (size + Apple research license). Regenerate them:
-
 ```bash
-git clone https://github.com/apple-aiml-research/ml-depth-pro-2
-python -m venv venv && venv/bin/pip install torch torchvision "timm>=1.0.27,<1.1" onnx onnxsim onnxruntime huggingface-hub click pillow numpy
-tools/make_assets.sh venv/bin/python ml-depth-pro-2
 ./gradlew assembleRelease   # -> app/build/outputs/apk/release/app-release.apk
 ```
 
-Depth Pro 2 weights: Apple Machine Learning Research Model license (research / non-commercial).
+Needs git, bash and Python 3 (with `venv`) besides the Android SDK. Two sets of assets are not in this repo
+because of their licences; the build fetches and makes them itself, before compiling, into `.cache/`
+(git-ignored, kept across `clean`):
+
+| Asset | Made from | Licence | Script |
+|---|---|---|---|
+| Film-simulation LUTs (`filmsim/`) | [abpy/FujifilmCameraProfiles](https://github.com/abpy/FujifilmCameraProfiles), via `tools/filmsim/build_luts.py` | CC BY-NC-SA 4.0 | `tools/assets/film_luts.sh` |
+| Depth Pro 2 S model (`models/`) | [apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2) and the weights its code downloads from Apple, via `tools/export_dp2.py` | Apple Machine Learning Research Model licence (research use only) | `tools/assets/depth_model.sh` |
+
+Each script pins the upstream commit and does nothing when its output is up to date. The first depth
+export installs PyTorch into `.cache/venv` and downloads the weights (a few GB, tens of minutes); the LUTs
+take seconds. `CAMRAW_PYTHON` picks the Python used for the virtualenv, `CAMRAW_CACHE` moves `.cache`.
+
+Built APKs contain both, so they are for your own use and are not published.

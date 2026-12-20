@@ -1,6 +1,6 @@
 import numpy as np, glob, sys
 from PIL import Image
-A='/home/user/CameraTesy/app/src/main/assets/filmsim/'
+A=__import__('os').path.join(__import__('os').path.dirname(__file__), '../../.cache/assets/luts/filmsim/')
 def load(f): return np.asarray(Image.open(f).convert('RGB')).astype(np.float64)/255
 def lut_apply(img, sid):
     L=np.asarray(Image.open(A+sid+'.png').convert('RGB')).astype(np.float64)/255   # 32 x 1024

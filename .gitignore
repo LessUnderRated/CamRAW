@@ -1,4 +1,5 @@
-# Exported model binaries are large and research-licensed; regenerate with tools/export_dp2.py
+# Third-party assets built by tools/assets/*.sh (licensed separately, never committed)
+.cache/
 *.apk
 *.iml
 .gradle/

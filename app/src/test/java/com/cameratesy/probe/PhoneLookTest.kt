@@ -12,7 +12,7 @@ import kotlin.math.max
 class PhoneLookTest {
 
     private fun provia(): CpuLut {
-        val f = listOf("src/main/assets/filmsim/abs/provia.png", "app/src/main/assets/filmsim/abs/provia.png").map(::File).first { it.exists() }
+        val f = listOf("../.cache/assets/luts/filmsim/abs/provia.png", ".cache/assets/luts/filmsim/abs/provia.png").map(::File).first { it.exists() }
         return CpuLut.fromStrip(png(f.readBytes()))
     }
 
