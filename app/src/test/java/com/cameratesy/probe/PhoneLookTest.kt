@@ -95,4 +95,20 @@ class PhoneLookTest {
         val noise = java.util.Random(1).let { r -> FloatArray(bw * bh * 3) { r.nextFloat() } }
         assertNull(PhoneLook.build(dev, gw, gh, noise, bw, bh, id))
     }
+
+    /** A window blown in the phone's JPEG and kept by the RAW: its picture stays, brighter than the wall; the wall gets the phone's brightness. */
+    @Test fun blownPhoneHighlightsKeepTheRaws() {
+        val n = 4000; val dev = FloatArray(n * 3); val phone = FloatArray(n * 3)
+        for (i in 0 until n) { val v = i / (n - 1f)                    // develop levels 0..1; the phone brighter, white from 0.7 on
+            for (c in 0..2) { dev[i * 3 + c] = v; phone[i * 3 + c] = (v / 0.7f).coerceAtMost(1f) } }
+        val diff = FloatArray(n * 3) { phone[it] - dev[it] }; PhoneLook.keepHighlights(diff, dev)
+        val out = FloatArray(n) { dev[it * 3] + diff[it * 3] }
+        for (i in 0 until n) if (phone[i * 3] < 0.8f) assertEquals(phone[i * 3], out[i], 1e-5f)
+        for (i in 1 until n) assertTrue("brightness order at $i: ${out[i - 1]} -> ${out[i]}", out[i] >= out[i - 1] - 1e-4f)
+        assertTrue("0.75 still white: ${out[(0.75f * n).toInt()]}", out[(0.75f * n).toInt()] < 0.93f)
+        assertEquals(1f, out[n - 1], 0.01f)
+        // blown in the RAW too: white stays white
+        val d2 = FloatArray(300) { if (it < 150) 0.5f else 1f }; val e2 = FloatArray(300) { if (it < 150) 0.1f else 0f }; PhoneLook.keepHighlights(e2, d2)
+        assertEquals(1f, d2[200] + e2[200], 1e-4f)
+    }
 }

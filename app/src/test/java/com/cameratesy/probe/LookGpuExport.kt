@@ -38,7 +38,7 @@ class LookGpuExport {
             val fd = PhoneLook.cell(w, h); val fj = PhoneLook.cell(jw, jh)
             val dev = cells(argb, w, h, fd); val j = cells(jpg, jw, jh, fj)
             val gw = w / fd; val gh = h / fd; val bw = jw / fj; val bh = jh / fj
-            val t = System.nanoTime(); val m = PhoneLook.build(dev, gw, gh, j, bw, bh, inv)!!
+            val t = System.nanoTime(); val m = PhoneLook.build(dev, gw, gh, j, bw, bh, inv, keep = false)!!
             println("$name: ${m.info} · CPU ${(System.nanoTime() - t) / 1000000} ms")
             f32(File(dir, "look_dev_$name.f32"), dev); f32(File(dir, "look_jpg_$name.f32"), j); f32(File(dir, "look_diff_$name.f32"), m.diff)
             File(dir, "look_$name.json").writeText("""{"gw":$gw,"gh":$gh,"bw":$bw,"bh":$bh,"info":"${m.info}"}""")

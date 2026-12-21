@@ -6,7 +6,7 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 /**
- * The phone's own look (its JPEG: the colour and the blown highlights you saw on the camera screen), as a low-resolution
+ * The phone's own look (its JPEG: the colour and brightness you saw on the camera screen), as a low-resolution
  * difference map the editor can add to the RAW develop (COLOR tab, COLOR MATCH: pre = phone, post = RAW develop).
  *
  * Only the large-scale difference is carried over, so the RAW keeps its detail and areas where the two already agree
@@ -166,8 +166,35 @@ object PhoneLook {
     /** Below this the JPEG does not line up with the develop. */
     const val MIN_CORRELATION = 0.6f
 
-    /** The finished map, with its log line: fit [p] at correlation [best]. */
-    fun map(gw: Int, gh: Int, diff: FloatArray, dev: FloatArray, p: FloatArray, best: Float): Map {
+    /** Brightness (sRGB-encoded luma) from which the phone's highlights give way to the develop's, and where they are all the develop's. */
+    private const val HL_FROM = 0.80f
+    private const val HL_FULL = 0.97f
+
+    /**
+     * Where the phone's JPEG is blown it has no picture to offer - only white, which painted over the windows and lamps the
+     * RAW was under-exposed to keep. Its brightness is followed up to [HL_FROM]; from there the develop's own highlights
+     * carry on: [t] rises from the develop level the phone shows at HL_FROM (so nothing jumps) to white at the
+     * develop's brightest, in the develop's colours. What is blown in the RAW as well still ends up white.
+     * [diff] is changed in place.
+     */
+    fun keepHighlights(diff: FloatArray, dev: FloatArray) {
+        val n = dev.size / 3; val d = lum(dev); val ph = FloatArray(n) { val i = it * 3; 0.2126f * (dev[i] + diff[i]) + 0.7152f * (dev[i + 1] + diff[i + 1]) + 0.0722f * (dev[i + 2] + diff[i + 2]) }
+        if (ph.none { it > HL_FROM }) return
+        val knee = (0 until n).filter { abs(ph[it] - HL_FROM) < 0.05f }.map { d[it] }.sorted()
+        val top = d.copyOf().also { it.sort() }[((n - 1) * 0.998f).toInt()].coerceIn(0.2f, 1f)
+        val dk = (if (knee.size >= 20) knee[knee.size / 2] else HL_FROM * top).coerceIn(0.1f, 0.9f * top)
+        for (k in 0 until n) {
+            if (ph[k] <= HL_FROM || d[k] < 1e-3f) continue
+            val t = if (d[k] < dk) HL_FROM * d[k] / dk else HL_FROM + (1f - HL_FROM) * ((d[k] - dk) / (top - dk)).coerceAtMost(1f)
+            if (t >= ph[k]) continue
+            val x = ((ph[k] - HL_FROM) / (HL_FULL - HL_FROM)).coerceIn(0f, 1f); val w = x * x * (3f - 2f * x)
+            for (c in 0..2) { val i = k * 3 + c; diff[i] += w * (dev[i] * (t / d[k] - 1f) - diff[i]) }
+        }
+    }
+
+    /** The finished map, with its log line: fit [p] at correlation [best]. [keep]: false only to compare the GPU's difference with the CPU's. */
+    fun map(gw: Int, gh: Int, diff: FloatArray, dev: FloatArray, p: FloatArray, best: Float, keep: Boolean = true): Map {
+        if (keep) keepHighlights(diff, dev)
         var sum = 0.0
         for (i in 0 until gw * gh) sum += max(abs(diff[i * 3]), max(abs(diff[i * 3 + 1]), abs(diff[i * 3 + 2])))
         return Map(gw, gh, diff, dev, String.format(java.util.Locale.US, "phone look %dx%d · scale %.4f radial %+.4f shift %+.4f/%+.4f correlation %.3f · mean difference %.3f",
@@ -180,7 +207,7 @@ object PhoneLook {
      * shift: the ISP's crop and distortion correction differ a little from the RAW's), taken through [inv], and the
      * difference is smoothed among cells of similar colour. Null if the two do not line up (correlation < 0.6).
      */
-    fun build(dev: FloatArray, gw: Int, gh: Int, jpg: FloatArray, bw: Int, bh: Int, inv: CpuLut): Map? {
+    fun build(dev: FloatArray, gw: Int, gh: Int, jpg: FloatArray, bw: Int, bh: Int, inv: CpuLut, keep: Boolean = true): Map? {
         val a = lum(dev); val b = lum(jpg)
         val p = floatArrayOf(1f, 0f, 0f, 0f)
         var best = ncc(a, gw, gh, b, bw, bh, p)
@@ -222,6 +249,6 @@ object PhoneLook {
             }
             diff[i] = d0 / w0; diff[i + 1] = d1 / w0; diff[i + 2] = d2 / w0
         }
-        return map(gw, gh, diff, dev, p, best)
+        return map(gw, gh, diff, dev, p, best, keep)
     }
 }

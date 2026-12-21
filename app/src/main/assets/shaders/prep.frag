@@ -63,6 +63,7 @@ vec3 toLin(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), 
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     vec3 c = texture(uImage, uv).rgb;
+    vec3 photo = c;                     // as stored: what the light detection below compares
     vec2 fu = toFrame(uv);              // position in the whole frame (depth, field, phone look)
 
     vec2 dp = fu * uDepthRes - 0.5;
@@ -105,7 +106,8 @@ void main() {
     if (uPhoneAmt > 0.0) {
         vec3 d = phoneDelta(fu, c);
         d *= smoothstep(0.02, 0.06, max(abs(d.r), max(abs(d.g), abs(d.b))));
-        c = clamp(c + uPhoneAmt * d, 0.0, 1.0);
+        // (a half-float develop's highlights above white stay above white)
+        c = clamp(c + uPhoneAmt * d, vec3(0.0), max(c, vec3(1.0)));
     }
     vec3 lin = toLin(c) * exp2(uExposure);
     // COLOR MATCH: back toward the develop before the per-shot colour match (its inverse matrix), only where the match
@@ -122,7 +124,9 @@ void main() {
     // colour (sunlit red fabric: R at 1, G/B low) has one - boosting that and clipping per channel turned red to white.
     // Brightest channel: warm and coloured lights (tungsten, sodium, LED) clip in one or two channels. Large saturated
     // surfaces (sunlit red fabric) are excluded by the isolation test below, not by colour.
-    float m = max(max(c.r, c.g), c.b);
+    // (the photo's own values, like the probes around it below: with the phone look added on one side only, a window it
+    // had brightened stood out from its surround as a lamp does, and was boosted up to ~30x)
+    float m = max(max(photo.r, photo.g), photo.b);
     // Re-expand clipped highlights ONLY where they will be defocused (bokeh energy). In-focus
     // glints keep their original value, so sharp areas never glow or sparkle.
     // in frame-relative terms (1.5..8 px on the 1440 px preview): in pixels, the 4000 px export boosted lights the
@@ -149,7 +153,7 @@ void main() {
             if (inner) tS = v > tS.x ? vec2(v, tS.x) : vec2(tS.x, max(tS.y, v));
             else tL = v > tL.x ? vec2(v, tL.x) : vec2(tL.x, max(tL.y, v));
         }
-        float lc = dot(c, vec3(0.2126, 0.7152, 0.0722));
+        float lc = dot(photo, vec3(0.2126, 0.7152, 0.0722));
         float isoS = smoothstep(0.06, 0.22, lc - tS.y) * smoothstep(0.06, 0.22, lc - tL.y);
         float isoL = smoothstep(0.06, 0.22, lc - tL.y);
         // Real lights are far above what the photo stored (a frosted bulb ~130 kcd/m2, a filament ~7 Mcd/m2, against a
