@@ -67,6 +67,7 @@ void main() {
         }
     }
     cr /= max(comp(gp, pr), 0.0) + uCe; cb /= max(comp(gp, pb), 0.0) + uCe;
+    cr = clamp(cr, -3e4, 3e4); cb = clamp(cb, -3e4, 3e4);      // half-float target
     o0 = vec4(g, cr, cb, 1.0);
     o1 = gp;
 }

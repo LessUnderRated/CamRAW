@@ -3,7 +3,6 @@ package com.cameratesy.probe
 import android.opengl.GLES30.*
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -11,14 +10,13 @@ import kotlin.math.max
  * ES 3.0 fragment passes (assets/shaders/align; tools/harness/align.html runs the same files in WebGL2 against the CPU
  * aligner). Lives in [GpuMerge]'s context (same thread) and reads the burst from its raw texture array - frames are
  * uploaded once. The CPU gets the finished flow (a few hundred x a few hundred tiles) for the rigid check and the
- * merge's flow texture, and two small read-backs per frame (half-size grey for the brightness match, row sums for
+ * merge's flow texture, and two small read-backs per frame (block means for the brightness match, row sums for
  * sharpness).
  */
-class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: Int, private val h: Int,
+class GpuAlign(private val c: Gpu.Ctx, private val rawTex: Int, private val w: Int, private val h: Int,
                private val black: FloatArray, private val white: Float) : AutoCloseable {
 
     val qw = w / 2; val qh = h / 2
-    private val progs = HashMap<String, Int>()
     private val fbo: Int
     private val texs = HashSet<Int>()
 
@@ -28,20 +26,7 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
     class Ref(val cfg: BurstAlign.Config, val img: List<T>, val grad: List<T>, val hess: List<T>)
 
     init {
-        val vs = src("fullscreen.vert"); val common = src("align/common.glsl")
-        for (n in PASSES) {
-            val p = glCreateProgram()
-            for ((type, s) in listOf(GL_VERTEX_SHADER to vs, GL_FRAGMENT_SHADER to "#version 300 es\n$common\n${src("align/$n.frag")}")) {
-                val sh = glCreateShader(type); glShaderSource(sh, s); glCompileShader(sh)
-                val ok = IntArray(1); glGetShaderiv(sh, GL_COMPILE_STATUS, ok, 0)
-                check(ok[0] != 0) { "align/$n: ${glGetShaderInfoLog(sh)}" }
-                glAttachShader(p, sh); glDeleteShader(sh)
-            }
-            glLinkProgram(p)
-            val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0)
-            check(ok[0] != 0) { "align/$n link: ${glGetProgramInfoLog(p)}" }
-            progs[n] = p
-        }
+        for (n in PASSES) c.program("align", n)      // all of them now: a pass that does not compile is found before the burst
         fbo = IntArray(1).also { glGenFramebuffers(1, it, 0) }[0]
     }
 
@@ -62,7 +47,7 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
 
     /** One pass into [out]; [texs] (uniform name, texture) on units 0.. (the raw array on unit 7). */
     private fun draw(name: String, out: T, texs: List<Pair<String, T>> = emptyList(), set: (Int) -> Unit = {}) {
-        val p = progs.getValue(name)
+        val p = c.program("align", name)
         glBindFramebuffer(GL_FRAMEBUFFER, fbo)
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, out.id, 0)
         glDrawBuffers(1, intArrayOf(GL_COLOR_ATTACHMENT0), 0)
@@ -106,12 +91,23 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
         return o
     }
 
-    /** Half-size grey for the brightness match (BurstAlign.gain on it: a median of mid-tones, size hardly matters). */
-    fun half(g: T): BurstAlign.Plane {
+    /** Half-size grey for the brightness match. */
+    fun half(g: T): T {
         val d = tex((g.w + 1) / 2, (g.h + 1) / 2, GL_R32F)
         draw("down2", d, listOf("uSrc" to g)) { p -> glUniform2i(loc(p, "uN"), g.w, g.h) }
-        val a = readRgba(d); del(d)
-        return BurstAlign.Plane(d.w, d.h, FloatArray(d.w * d.h) { a[it * 4] })
+        return d
+    }
+
+    /** [t] read back. */
+    fun plane(t: T): BurstAlign.Plane { val a = readRgba(t); return BurstAlign.Plane(t.w, t.h, FloatArray(t.w * t.h) { a[it * 4] }) }
+
+    /** BurstAlign.pairGain of two [half] pictures: the block statistics made here, a few thousand numbers read back. */
+    fun pairGain(ref: T, mov: T): BurstAlign.Companion.PairGain? {
+        if (ref.w != mov.w || ref.h != mov.h) return null
+        val bs = BurstAlign.blockSize(ref.w); val b = tex(ref.w / bs, ref.h / bs, GL_RGBA32F)
+        draw("blocks", b, listOf("uRef" to ref, "uMov" to mov)) { p -> glUniform1i(loc(p, "uBs"), bs) }
+        val a = readRgba(b); del(b)
+        return BurstAlign.pairGain(a, b.w, b.h)
     }
 
     /** BurstAlign.sharpness: mean squared gradient (row sums on the GPU). */
@@ -254,16 +250,13 @@ class GpuAlign(src: (String) -> String, private val rawTex: Int, private val w: 
     }
 
     override fun close() {
+        if (!c.alive) { texs.clear(); return }
         if (texs.isNotEmpty()) glDeleteTextures(texs.size, texs.toIntArray(), 0)
         texs.clear()
         glDeleteFramebuffers(1, intArrayOf(fbo), 0)
-        for (p in progs.values) glDeleteProgram(p)
     }
 
     companion object {
-        val PASSES = listOf("grey", "blur121", "down2", "grad", "hess", "bm", "ica", "transfer", "median3", "sharp", "clamp")
-        /** Brightness ratio as the CPU computes it, on any two planes of the same size. */
-        fun gainOf(ref: BurstAlign.Plane, mov: BurstAlign.Plane) = BurstAlign.gain(ref, mov)
-        @Suppress("unused") private fun same(a: Float, b: Float) = abs(a - b) < 1e-6f
+        val PASSES = listOf("grey", "blur121", "down2", "grad", "hess", "bm", "ica", "transfer", "median3", "sharp", "clamp", "blocks")
     }
 }

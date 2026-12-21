@@ -8,7 +8,7 @@ async function init() {
   gl = document.createElement('canvas').getContext('webgl2');
   if (!gl.getExtension('EXT_color_buffer_float')) return 'no EXT_color_buffer_float';
   const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'align/common.glsl');
-  for (const n of ['grey', 'blur121', 'down2', 'grad', 'hess', 'bm', 'ica', 'transfer', 'median3', 'sharp']) {
+  for (const n of ['grey', 'blur121', 'down2', 'grad', 'hess', 'bm', 'ica', 'transfer', 'median3', 'sharp', 'blocks']) {
     const p = gl.createProgram();
     for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, '#version 300 es\n' + common + '\n' + await txt(A + 'align/' + n + '.frag')]]) {
       const sh = gl.createShader(t); gl.shaderSource(sh, s); gl.compileShader(sh);
@@ -108,6 +108,16 @@ async function unblock(dir) {
   let mx = 0, sum = 0; for (let i = 0; i < cpu.length; i++) { const d = Math.abs(a[i * 4] - cpu[i]); mx = Math.max(mx, d); sum += d; }
   return {tiles: cpu.length, mean: sum / cpu.length, max: mx, meanScore: cpu.reduce((p, v) => p + v, 0) / cpu.length};
 }
+// GpuAlign.pairGain's block statistics (align/blocks) against the same sums over the planes read back
+function blockCheck(a, b) {
+  const h1 = tex((a.w + 1) >> 1, (a.h + 1) >> 1, 'R32F'), h2 = tex(h1.w, h1.h, 'R32F'); draw('down2', h1, [['uSrc', a]], {uN: {i: [a.w, a.h]}}); draw('down2', h2, [['uSrc', b]], {uN: {i: [b.w, b.h]}});
+  const bs = Math.max(4, (h1.w / 64) | 0), bw = (h1.w / bs) | 0, bh = (h1.h / bs) | 0, t = tex(bw, bh, 'RGBA32F'); draw('blocks', t, [['uRef', h1], ['uMov', h2]], {uBs: {i: [bs]}});
+  const g = read(t), p = read(h1), q = read(h2); let mx = 0;
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) { const e = [0, 0, 0, 0];
+    for (let j = 0; j < bs; j++) for (let i = 0; i < bs; i++) { const o = ((y * bs + j) * h1.w + x * bs + i) * 4; e[0] += p[o] / bs / bs; e[1] += q[o] / bs / bs; e[2] = Math.max(e[2], p[o]); e[3] = Math.max(e[3], q[o]); }
+    for (let c = 0; c < 4; c++) mx = Math.max(mx, Math.abs(e[c] - g[(y * bw + x) * 4 + c])); }
+  [h1, h2, t].forEach(del); return {blocks: bw * bh, bs, maxDiff: mx};
+}
 async function run(dir) {
   const J = await (await fetch(dir + '/align.json')).json();
   W = J.w; H = J.h; QW = W >> 1; QH = H >> 1; BLK = J.black; WHT = J.white;
@@ -121,7 +131,7 @@ async function run(dir) {
   const half0 = halfPlane(g0);
   const R = reference(g0, cfg);
   for (const fm of J.frames) {
-    let mg = grey(fm.k); const gain = window.CPUGAIN ? fm.gain : gainOf(half0, halfPlane(mg));
+    let mg = grey(fm.k); out.blocks = blockCheck(g0, mg); const gain = window.CPUGAIN ? fm.gain : gainOf(half0, halfPlane(mg));
     if (Math.abs(gain - 1) > 0.02) { del(mg); mg = grey(fm.k, gain, 1); }
     const r = align(R, mg); del(mg);
     const cpu = new Float32Array(await (await fetch(dir + '/flow_' + fm.k + '.f32')).arrayBuffer());

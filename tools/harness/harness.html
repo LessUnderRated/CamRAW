@@ -50,6 +50,7 @@ async function init() {
   const vs = await loadText('shaders/fullscreen.vert');
   for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'depthviz', 'copy', 'compose', 'ambient'])
     SH[n] = compile(vs, await loadText('shaders/' + n + '.frag'));
+  SH.area = compile(vs, (await loadText('shaders/bokeh.frag')).replace('\n', '\n#define AREA_MAP\n'));
   window.LENSES = (await (await fetch('lenses.json')).json()).lenses;
   window.META = await (await fetch('data/meta.json')).json();
   window.DEPTH = new Float32Array(await (await fetch('data/depth.bin')).arrayBuffer());
@@ -116,9 +117,12 @@ async function render(photo, W, lensId, p, focusUv, debug) {
   pass(SH.dilate, t2, {uSrc: t1}, {uRes: [tw, th], uDir: [1, 0], uRadius: rad});
   pass(SH.dilate, t1, {uSrc: t2}, {uRes: [tw, th], uDir: [0, 1], uRadius: rad});
   const bok = target(W, H, gl.RGBA16F, gl.LINEAR);
-  pass(SH.bokeh, bok, {uSrc: prep, uTileMax: t1}, {uRes: [W, H], uTaps: p.taps, uSeed: 1.7, uBlades: p.blades,
+  const area = target(64, 48, gl.RGBA16F, gl.LINEAR);
+  const bu = {uFrameRes: [W, H], uTaps: p.taps, uSeed: 1.7, uBlades: p.blades,
        uRot: p.rot * Math.PI / 180, uRound: L.round, uCat: L.cat, uSwirl: p.swirl, uRim: p.rim, uDisp: L.disp,
-       uOnion: p.onion || 0, uApod: p.apod || 0, uSqueeze: p.squeeze || 1, uAstig: p.astig || 0});
+       uOnion: p.onion || 0, uApod: p.apod || 0, uSqueeze: p.squeeze || 1};
+  pass(SH.area, area, {}, Object.assign({}, bu, {uRes: [64, 48]}));
+  pass(SH.bokeh, bok, {uSrc: prep, uTileMax: t1, uArea: area}, Object.assign({}, bu, {uRes: [W, H]}));
   const bw = Math.ceil(W / 4), bh = Math.ceil(H / 4);
   const b1 = target(bw, bh, gl.RGBA16F, gl.LINEAR), b2 = target(bw, bh, gl.RGBA16F, gl.LINEAR);
   pass(SH.bright, b1, {uSrc: bok, uSharp: prep}, {uRes: [bw, bh]});

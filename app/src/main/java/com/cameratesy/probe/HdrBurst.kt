@@ -1,6 +1,5 @@
 package com.cameratesy.probe
 
-import android.content.Context
 import java.util.Locale
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -10,7 +9,7 @@ import kotlin.math.roundToInt
 
 /**
  * One HDR burst from capture to merged frame. Frames come in as they arrive ([frame], camera thread, any order); the
- * work runs on one thread of its own (it owns the GPU context):
+ * work runs on the photo GPU thread ([Gpu]):
  *  - reference: of the first frames, the sharpest (image gradient energy), discounted by the gyroscope's turning
  *    during its exposure (HDR+ picks the sharpest of the first frames; frame 0, whose JPEG the editor uses, wins ties)
  *  - each other frame: brightness ratio, alignment ([BurstAlign], gyroscope shift as a candidate), robustness (GPU)
@@ -18,7 +17,6 @@ import kotlin.math.roundToInt
  *    pixel. Without a usable GPU, or when it fails part way: the earlier CPU merge ([RawMerge]).
  */
 class HdrBurst(
-    private val ctx: Context,
     val n: Int, val w: Int, val h: Int, private val cfa: Int, private val black: FloatArray, private val white: Float,
     private val gyro: Gyro?, private val geom: Geom?,
     /** frame 0 (auto-exposed, with the JPEG) is this much brighter than the rest; its clipped samples are not merged */
@@ -36,7 +34,7 @@ class HdrBurst(
     /** Camera geometry for the gyroscope: focal length in raw pixels, SENSOR_ORIENTATION, optical stabilisation on. */
     class Geom(val fPx: Float, val orient: Int, val ois: Boolean)
 
-    private val exec = Executors.newSingleThreadExecutor()
+    @Volatile private var closed = false
     private val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 8)
     private val pool = Executors.newFixedThreadPool(threads)
     private val al = BurstAlign(pool, threads)
@@ -61,7 +59,7 @@ class HdrBurst(
     // GPU alignment (GpuAlign, in the merge's context): greys on the GPU, the reference pyramid, its half-size grey
     private val ggreys = arrayOfNulls<GpuAlign.T>(n)
     private var gRef: GpuAlign.Ref? = null
-    private var refHalf: BurstAlign.Plane? = null
+    private var refHalf: GpuAlign.T? = null
     private val ga get() = gpu?.align
     var info = ""; private set
     /** Picture motion / gyroscope-predicted motion over this burst (median; NaN: too little turning to tell). After [finish]. */
@@ -76,11 +74,11 @@ class HdrBurst(
     private val t0 = System.currentTimeMillis()
 
     init {
-        exec.execute {
+        onExec {
             try {
-                gpu = GpuMerge({ ctx.assets.open("shaders/$it").bufferedReader().readText() }, w, h, n, cfa, black, white)
+                gpu = GpuMerge(Gpu.ctx(), w, h, n, cfa, black, white)
                 log("HDR GPU merge on ${gpu!!.renderer}" + if (gpu!!.align != null) " · alignment on the GPU" else " · alignment on the CPU (${gpu!!.alignError})")
-            } catch (t: Throwable) { gpu = null; log("HDR GPU merge unavailable (${t.message}), CPU merge instead") }
+            } catch (t: Throwable) { gpu = null; Gpu.reset(); log("HDR GPU merge unavailable (${t.message}), CPU merge instead") }
         }
     }
 
@@ -88,8 +86,8 @@ class HdrBurst(
     private fun candidates() = if (bracket && nShort > 0) (1..minOf(nShort, n - 1)).take(3) else (if (n > 1) (1 until n) else (0 until n)).take(3)
 
     /** Frame [k] of the burst: raw samples, SENSOR_TIMESTAMP and exposure time (ns). */
-    /** Queue on the burst's thread; a camera frame arriving after [close] is dropped, not a RejectedExecutionException. */
-    private fun onExec(job: () -> Unit) { if (exec.isShutdown) return; try { exec.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) {} }
+    /** Queue on the GPU thread; a camera frame arriving after [close] is dropped. */
+    private fun onExec(job: () -> Unit) { if (!closed) Gpu.post(job) }
 
     /** What the sensor reports it used for the frame with SENSOR_TIMESTAMP [tsNs] (its capture result; the frame itself
      *  may arrive before or after): replaces the settings asked for. */
@@ -126,7 +124,7 @@ class HdrBurst(
      *  so far again from their copies, the later ones as they come. */
     private fun gpuFailed() {
         try { gpu?.close() } catch (_: Throwable) {}
-        gpu = null; gRef = null; refHalf = null; refPyr = null; ggreys.fill(null)
+        gpu = null; Gpu.reset(); gRef = null; refHalf = null; refPyr = null; ggreys.fill(null)
         if (ref >= 0 && cpu == null) {
             val rd = unstash(ref) ?: run { log("HDR: no copy of the reference frame left"); return }
             log("HDR: merging the burst on the CPU instead")
@@ -221,8 +219,9 @@ class HdrBurst(
         if (a != null) {
             var t = ggreys[k] ?: a.grey(k); ggreys[k] = null
             val mh = a.half(t)
-            pg = BurstAlign.pairGain(refHalf!!, mh)
-            gain = (pg?.gain ?: meta ?: BurstAlign.gain(refHalf!!, mh)).coerceIn(1f / 256f, 16f)
+            pg = a.pairGain(refHalf!!, mh)
+            gain = (pg?.gain ?: meta ?: BurstAlign.gain(a.plane(refHalf!!), a.plane(mh))).coerceIn(1f / 256f, 16f)
+            a.del(mh)
             if (pg?.split == true) a.del(t)
             else { if (kotlin.math.abs(gain - 1f) > 0.02f) { a.del(t); t = a.grey(k, gain, true) }; mgT = t }
         } else {
@@ -276,7 +275,7 @@ class HdrBurst(
     /** Merge what arrived; [meta] supplies WB gains, colour matrix and shading (frame 0's capture). */
     fun finish(meta: RawDevelop.Input): CompletableFuture<RawDevelop.Input?> {
         val out = CompletableFuture<RawDevelop.Input?>()
-        if (exec.isShutdown) { out.complete(null); return out }
+        if (closed) { out.complete(null); return out }
         onExec {
             try { out.complete(merge(meta)) } catch (t: Throwable) { log("HDR merge failed: ${t.message}"); out.complete(null) }
             finally { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; dropStash() }
@@ -312,9 +311,9 @@ class HdrBurst(
         (0 until n).filter { it != ref && gl[it] > 0f && kotlin.math.abs(gl[it] - 1f) < 0.05f && stabG[it] >= 1.5f }.map { stabA[it] / stabG[it] }.sorted().let { r ->
             if (r.size >= 2) { stabMeasured = r[r.size / 2]; log(String.format(Locale.US, "HDR stabilisation: the picture moved x%.2f of the gyroscope's turning (%d frames)", stabMeasured, r.size)) }
         }
-        val planes = Array(3) { ShortArray(w * h) }; val data = ShortArray(w * h)
+        val data = ShortArray(w * h); var planes: Array<ShortArray>? = null; var photo: Gpu.Photo? = null
         val nOther = (0 until n).count { it != ref && gl[it] > 0f }
-        // fused and encoded on the GPU, read straight into the planes and the mosaic
+        // fused and encoded on the GPU, where the three colour planes stay for the develop; the mosaic is read back as well
         val frameT = min(4f, max(0.5f, 0.6f * nOther))
         // Each frame weighted by the inverse of its noise variance in the reference's units. Shot noise depends only on
         // the light gathered (Google, "HDR+ with Bracketing": N frames of E seconds have the shot noise of one frame of
@@ -325,19 +324,19 @@ class HdrBurst(
         // one - a sensor still on the old settings - counts as a short one)
         val wts = FloatArray(n) { if (gl[it] > 0f && exps[ref] > 0 && exps[it] > 0) minOf(exps[it].toFloat() / exps[ref], 1f / gl[it]).coerceIn(0.125f, 64f) else 1f }
         log((if (bracket) "HDR+" else "HDR") + " frames " + (0 until n).filter { gl[it] > 0f }.joinToString(", ") { String.format(Locale.US, "%d: %.2f ms ISO %d x%.2f weight %.1f", it, exps[it] / 1e6, isos[it], gl[it], wts[it]) })
-        val usedSum = try { g.fuseEncoded(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, planes = planes, mosaic = data, weights = wts) }
+        val usedSum = try { g.fuseOnGpu(n, ref, gl, clipSkip, frameT = frameT, b0 = B0, range = RANGE, mosaic = data, weights = wts).let { photo = it.first; it.second } }
         catch (t: Throwable) {
-            // the read-back of the encoded strips failed on this driver: the float strips and the CPU encoding (slower)
+            // the 16-bit targets failed on this driver: the float strips and the CPU encoding (slower)
             log("HDR GPU encoding failed ($t) - CPU encoding")
-            var used = 0.0
+            var used = 0.0; val pl = Array(3) { ShortArray(w * h) }.also { planes = it }
             g.fuse(n, ref, gl, clipSkip, frameT = frameT, weights = wts) { y0, rows, buf ->
                 for (r in 0 until rows) {
                     val y = y0 + r
                     for (x in 0 until w) {
                         val o = (r * w + x) * 4; val i = y * w + x
-                        for (c in 0 until 3) planes[c][i] = enc(buf.get(o + c))
+                        for (c in 0 until 3) pl[c][i] = enc(buf.get(o + c))
                         used += buf.get(o + 3)
-                        data[i] = planes[pat[(y and 1) * 2 + (x and 1)]][i]
+                        data[i] = pl[pat[(y and 1) * 2 + (x and 1)]][i]
                     }
                 }
             }
@@ -348,7 +347,7 @@ class HdrBurst(
         info += String.format(Locale.US, " · %d frames, %.2f used per pixel", used, usedSum / (w.toDouble() * h))
         log(String.format(Locale.US, "HDR merged %d frames on the GPU (reference %d) · %.2f frames per pixel · fusion %d ms · total %d ms",
             used, ref, usedSum / (w.toDouble() * h), System.currentTimeMillis() - tF, System.currentTimeMillis() - t0))
-        return RawDevelop.Input(w, h, data, cfa, FloatArray(4) { B0 }, B0 + RANGE, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, rgb = planes)
+        return RawDevelop.Input(w, h, data, cfa, FloatArray(4) { B0 }, B0 + RANGE, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, rgb = planes, merged = photo)
     }
 
     /**
@@ -392,8 +391,9 @@ class HdrBurst(
     }
 
     override fun close() {
-        onExec { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null; dropStash() }
-        exec.shutdown(); pool.shutdown()
+        if (closed) return
+        onExec { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null; dropStash(); pool.shutdown() }
+        closed = true
     }
 
     companion object {

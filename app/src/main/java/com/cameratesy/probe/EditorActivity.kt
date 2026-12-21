@@ -137,7 +137,7 @@ class EditorActivity : Activity() {
         phoneEq = intent.getFloatExtra("phoneEq", 0f)
         linear = intent.getBooleanExtra("linear", false)
         intent.getFloatArrayExtra("focus")?.let { if (it.size == 2) focusUv = it }
-        val pend = if (intent.getBooleanExtra("pending", false)) Shared.pending else null
+        val pend = if (intent.getBooleanExtra("pending", false)) Shared.pending else null; myPend = pend
         AppLog.log(this, "Editor open ${uri.lastPathSegment} · linear $linear · pending ${pend != null} · eq $phoneEq")
         merging = pend != null
         onWork { load(uri) }
@@ -194,7 +194,7 @@ class EditorActivity : Activity() {
     private fun swapIn(p: Shared.Pending?) {
         try {
             if (p == null || renderer == null) return
-            val (bmp, _) = decode(p.uri)
+            val bmp = p.bitmap; srcWhiteT = p.whiteT; myShot = Shared.devShot?.takeIf { hdrPlusShot }
             linear = p.linear; renderer?.linearSrc = p.linear; renderer?.whiteT = srcWhiteT; renderer?.matchInv = p.matchInv; matchAvail = p.matchInv != null; renderer?.setPhone(p.phone); phoneAvail = p.phone != null
             fullOrig = bmp; full = bmp
             measureNoise(bmp)
@@ -206,7 +206,7 @@ class EditorActivity : Activity() {
             merging = false
             applyMetering()
             if (tapped) ui.post { noteRefresh?.invoke() }
-            AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
+            AppLog.log(this, "Editor swapped in ${bmp.width}x${bmp.height} · linear ${p.linear} · ${p.note}")
         } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
         finally { merging = false; ui.post { requestRender(); overlay.invalidate() } }
     }
@@ -227,16 +227,10 @@ class EditorActivity : Activity() {
         }
     }
 
-    /** The develop's shoulder white (RawDevelop.Output.whiteT) of the loaded lossless file; 1 for everything else. */
+    /** The develop's shoulder white (RawDevelop.Output.whiteT) of the picture; 1 for everything but a RAW develop. */
     @Volatile private var srcWhiteT = 1f
 
     private fun decode(uri: Uri): Pair<Bitmap, Float> {
-        // the camera's own lossless hand-over (half-float RAW develop or 8-bit merge): pixels as they were, no decoding
-        if (uri.scheme == "file" && uri.path?.endsWith(LosslessImage.EXT) == true) {
-            val im = LosslessImage.read(java.io.File(uri.path!!))
-            srcWhiteT = im.whiteT
-            return im.bitmap to 26f
-        }
         srcWhiteT = 1f
         val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
         val exif = ExifInterface(bytes.inputStream())
@@ -330,9 +324,11 @@ class EditorActivity : Activity() {
     // ------------------------------------------------------------------ exposure after the shot = developing again
     // EXPOSURE, METERING and TAP on a RAW-based shot from the camera set the exposure the shot is developed at - the
     // merged RAW data (Shared.devShot) goes through the whole develop again, as if the picture had been taken at that
-    // exposure: nothing is brightened or darkened on top of the finished picture. The develop's plan is made once
-    // (RawDevelop.replan for each exposure); while the exposure keeps changing only the latest one is developed.
+    // exposure: nothing is brightened or darkened on top of the finished picture. What no exposure changes was done once, at
+    // the capture, and is still on the GPU (Shared.DevShot.gpu): only the tone map, colour denoise and output run again.
+    // While the exposure keeps changing only the latest one is developed.
     private val fromShot by lazy { intent.getBooleanExtra("pending", false) }
+    private var myPend: java.util.concurrent.CompletableFuture<Shared.Pending?>? = null
     private val devExec = Executors.newSingleThreadExecutor()
     private val devLock = Any()
     @Volatile private var devWant = Float.NaN        // exposure asked for (EV of the develop)
@@ -340,8 +336,9 @@ class EditorActivity : Activity() {
     @Volatile private var devShown = Float.NaN       // exposure of the picture shown
     @Volatile private var devBusy = false
     @Volatile private var devDoneFull = true          // the last develop made was full size
-    private var devSmall: RawDevelop.Input? = null; private var devPlanSmall: RawDevelop.Plan? = null
-    private var devDev: RawDevelop? = null; private var devGpu: GpuDevelop? = null; private var devPlan: RawDevelop.Plan? = null
+    private var devSmall: RawDevelop.Input? = null        // the shot at half the size, for the CPU develop
+    private var devDev: RawDevelop? = null
+    @Volatile private var myShot: Shared.DevShot? = null   // given up with this editor
     private var devBmp: Bitmap? = null                // the last re-developed picture (recycled when the next one is shown)
 
     /** Geometric mean of the frame's scene luma (RawDevelop.stats of the shot), for the frame's share in TAP metering. */
@@ -386,8 +383,8 @@ class EditorActivity : Activity() {
                 val w = devWant
                 if (isDestroyed || (kotlin.math.abs(w - devDone) < 0.01f && devDoneFull)) { devBusy = false; null } else w
             } ?: break
-            // a new exposure: the half-size develop first (~1/4 of the work), cross-faded in; the full-size one when the
-            // exposure has rested for a moment (another tap meanwhile starts over with a half-size one)
+            // a new exposure: the picture at half the size first (a quarter to read back and show), cross-faded in; the full
+            // one when the exposure has rested for a moment (another tap meanwhile starts over with a half-size one)
             val full = kotlin.math.abs(ev - devDone) < 0.01f
             if (full) {
                 var waited = 0
@@ -411,10 +408,9 @@ class EditorActivity : Activity() {
         ui.post { noteRefresh?.invoke() }
     }
 
-    /** The shot's data developed at [ev] (dev thread: the GPU develop's context lives on it). */
+    /** The shot developed at [ev]; [small]: at half the size (on the GPU the full one stays there, only to be read back). */
     private fun developAt(ds: Shared.DevShot, ev: Float, small: Boolean = false): Pair<Bitmap, Float> {
         val dev = devDev ?: RawDevelop().also { devDev = it }
-        val inp = if (small) devSmall ?: dev.binned(ds.inp).also { devSmall = it } else ds.inp
         // brighter than the shot: the scene's highlights are that much further over white. The develop's limits (white
         // point it can bring into range 16, local tone map x8) were set for a normal shot - lifting a dark spot by ~6 EV
         // pushed most of the room over them and blew it out. They grow with the push: up to 1024 and x32 (s10 test RAW
@@ -427,16 +423,19 @@ class EditorActivity : Activity() {
         // (x1 at the shot's exposure, x2 from +3.3 EV)
         val denoise = (1f + 0.3f * push).coerceAtMost(2f)
         var out: RawDevelop.Output? = null
-        if (inp.w * inp.h <= 20_000_000) {
-            val g = devGpu ?: try { GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.also { devGpu = it } }
-                catch (t: Throwable) { AppLog.log(this, "No GPU develop here ($t) - CPU develop"); null }
-            if (g != null) try {
-                val p0 = (if (small) devPlanSmall else devPlan) ?: dev.plan(inp, ds.ev, white = dev.whitePoint(ds.stats, ds.ev), crop = ds.crop, gpuStats = true)
-                    .also { if (small) devPlanSmall = it else devPlan = it }
-                out = g.develop(inp, dev.replan(p0, ev, white, maxRatio, denoise), hdr = true, orient = ds.orientation, crop = ds.crop)
-            } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop"); try { g.close() } catch (_: Throwable) {}; devGpu = null }
+        if (ds.inp.w * ds.inp.h <= 20_000_000) try {
+            out = Gpu.run { c ->
+                check(!ds.dropped) { "the shot is gone" }
+                val g = ds.gpu?.takeIf { it.usable() } ?: GpuDevelop(c, ds.inp, dev.plan(ds.inp, ds.ev, crop = ds.crop, gpuStats = true)).also { ds.gpu = it }
+                if (!g.holds(ev)) g.render(dev.replan(g.plan, ev, white, maxRatio, denoise, ds.inp.ccm), ds.orientation, ds.crop)
+                g.read(half = small).also { if (!small) g.dropPicture() }
+            }
+        } catch (t: Throwable) {
+            if (ds.dropped) throw t
+            AppLog.log(this, "GPU develop failed ($t) - CPU develop"); Gpu.reset(); ds.gpu = null
         }
-        val o = out ?: dev.develop(inp, ev, white = white, crop = ds.crop, hdr = true, maxRatio = maxRatio, denoise = denoise)
+        val o = out ?: (if (small) devSmall ?: dev.binned(ds.inp).also { devSmall = it } else ds.inp)
+            .let { dev.develop(it, ev, white = white, crop = ds.crop, hdr = true, maxRatio = maxRatio, denoise = denoise) }
         var bmp = o.f16?.let { val b = LosslessImage.f16Bitmap(o.w, o.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(o.argb, o.w, o.h, Bitmap.Config.ARGB_8888)
         if (!o.upright) {
             if (ds.crop > 1.01f) {
@@ -562,7 +561,7 @@ class EditorActivity : Activity() {
                 val taps = interactiveTaps()
                 val f = r.render(l, params.copy(), phoneEq, taps, gain = hdrView)
                 lastRenderMs = f.ms
-                if (taps == fullTaps && params.view == 0) fullMs = f.ms
+                if (taps == fullTaps && params.view == 0 && f.blurred) fullMs = f.ms
                 ui.post {
                     lastFrame = f.bitmap; hiShown = false; if (!comparing) show(f.bitmap); overlay.invalidate()
                     if (taps == fullTaps && synchronized(renderLock) { generation == gen }) { scheduleDetail(); scheduleHiRes() }
@@ -587,7 +586,7 @@ class EditorActivity : Activity() {
                 val r = renderer; val l = lens
                 if (r != null && l != null) {
                     val f = r.render(l, params.copy(), phoneEq, fullTaps, gain = hdrView)
-                    if (params.view == 0) fullMs = f.ms
+                    if (params.view == 0 && f.blurred) fullMs = f.ms
                     renderInfo(f.bitmap, fullTaps)
                     synchronized(renderLock) { if (generation == gen) ui.post { if (synchronized(renderLock) { generation == gen }) { lastFrame = f.bitmap; hiShown = false; if (!comparing) show(f.bitmap); scheduleDetail(); scheduleHiRes() } } }
                 }
@@ -612,9 +611,13 @@ class EditorActivity : Activity() {
                 r.setImage(f)
                 val t0 = System.currentTimeMillis()
                 // the photo, also while the DEPTH tab shows the depth map or its overlay
-                val out = r.render(l, params.copy(view = 0), phoneEq, 384, strips = true).bitmap
+                // ULTRA HDR: the same JPEG plus a gain map (Android 14+): HDR screens show the highlights the SDR picture
+                // compressed - the RAW develop's headroom, bright lights, bloom and flare - other viewers the plain JPEG
+                val hdr = fmt != FMT_JPEG && android.os.Build.VERSION.SDK_INT >= 34
+                val heicFirst = fmt == FMT_HEIC_HLG || fmt == FMT_HEIC_SDR
+                var out = r.render(l, params.copy(view = 0), phoneEq, 384, strips = true, gain = hdr && !heicFirst).bitmap
                 var note = ""
-                if (fmt == FMT_HEIC_HLG || fmt == FMT_HEIC_SDR) {
+                if (heicFirst) {
                     val heic = try { saveHeic(r, l, out.width, out.height, if (fmt == FMT_HEIC_HLG) Heif10.Tf.HLG else Heif10.Tf.SDR) }
                         catch (t: Throwable) { AppLog.log(this, "10-bit HEIC failed: $t"); setPill("10-bit HEIC failed (${t.message}) — saving Ultra HDR JPEG instead"); null }
                     if (heic != null) {
@@ -623,13 +626,9 @@ class EditorActivity : Activity() {
                         ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC${if (fmt == FMT_HEIC_HLG) " (HLG)" else ""} to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
                         return@onWork
                     }
+                    if (hdr) out = r.render(l, params.copy(view = 0), phoneEq, 384, strips = true, gain = true).bitmap
                 }
-                // ULTRA HDR: the same JPEG plus a gain map (Android 14+): HDR screens show the highlights the SDR picture
-                // compressed - the RAW develop's headroom, bright lights, bloom and flare - other viewers the plain JPEG
-                if (fmt != FMT_JPEG && android.os.Build.VERSION.SDK_INT >= 34) {
-                    val gm = try { r.renderGainmap() } catch (t: Throwable) { AppLog.log(this, "Gain map failed: ${t.message}"); null }
-                    if (gm != null) { GlRenderer.withGainmap(out, gm); note = " (Ultra HDR)" } else note = " (nothing over white: plain JPEG)"
-                }
+                if (hdr) note = if (out.hasGainmap()) " (Ultra HDR)" else " (nothing over white: plain JPEG)"
                 r.trim(); r.setImage(preview ?: pv); ui.post { requestRender() }    // the preview's buffers back (zoom detail needs them)
                 val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
@@ -1495,7 +1494,9 @@ class EditorActivity : Activity() {
     }
 
     override fun onDestroy() {
-        try { devExec.execute { try { devGpu?.close() } catch (_: Throwable) {}; devDev?.close() } } catch (_: Throwable) {}
+        try { devExec.execute { devDev?.close() } } catch (_: Throwable) {}
+        // nothing opens this shot again: its data goes now, not with the next picture
+        if (isFinishing) { myShot?.let { if (Shared.devShot === it) Shared.dropShot() }; if (myPend != null && Shared.pending === myPend) Shared.pending = null }
         devExec.shutdown()
         onWork { renderer?.release() }
         work.shutdown()

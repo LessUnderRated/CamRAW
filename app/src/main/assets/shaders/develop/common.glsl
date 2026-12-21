@@ -41,3 +41,14 @@ float quadAt(sampler2D t, ivec2 px) { return comp(texelFetch(t, px >> 1, 0), pha
 float enc(float l) { float v = clamp(l, 0.0, 1.0); return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
 float encX(float l) { float v = max(l, 0.0); return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1.0 / 2.4) - 0.055; }
 float dec(float c) { return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+
+#define SHOULDER 0.5
+/** The hue-preserving shoulder: linear colours above SHOULDER brought under 1 (wT: its white parameter). */
+vec3 shoulder(vec3 c, float wT) {
+    float mx = max(c.r, max(c.g, c.b));
+    if (mx <= SHOULDER) return c;
+    float t = (mx - SHOULDER) / (1.0 - SHOULDER);
+    return c * ((t >= wT ? 1.0 : SHOULDER + (1.0 - SHOULDER) * t * (1.0 + t / (wT * wT)) / (1.0 + t)) / mx);
+}
+/** The finished picture (extended sRGB, highlights above white kept) as the 8-bit develop shows it. */
+vec3 sdr(vec3 e, float wT) { vec3 c = shoulder(vec3(dec(e.r), dec(e.g), dec(e.b)), wT); return vec3(enc(c.r), enc(c.g), enc(c.b)); }

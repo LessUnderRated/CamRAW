@@ -45,7 +45,22 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
          * differences from these instead of interpolating them (except in clipped quads, rebuilt from the mosaic).
          */
         val rgb: Array<ShortArray>? = null,
-    )
+        /** The same three planes still on the GPU ([Gpu.Photo]), where the GPU develop takes them; [rgb] is null then. */
+        val merged: Merged? = null,
+    ) {
+        /** All three colours measured at every pixel? */
+        val colours get() = rgb != null || merged != null
+        /** This picture for work on the CPU: the merged planes copied out of the GPU if they are there. */
+        fun onCpu(): Input = if (rgb != null || merged == null) this else Input(w, h, data, cfa, black, white, gains, ccm, shading, mapW, mapH, dngDiv, merged.planes())
+        /** Without the planes on the GPU (given up once the picture is developed: ~100 MB). */
+        fun mosaicOnly(): Input = if (merged == null) this else Input(w, h, data, cfa, black, white, gains, ccm, shading, mapW, mapH, dngDiv, rgb)
+    }
+
+    /** A merged burst's R, G, B planes kept outside this class (on the GPU). */
+    interface Merged : AutoCloseable {
+        /** A copy of the planes; null when they are gone. */
+        fun planes(): Array<ShortArray>?
+    }
 
     /** [argb]: the 8-bit develop (highlights through the shoulder). [f16] (hdr = true, a direct buffer - native memory,
      *  not the Java heap: 100 MB for a 12 MP frame ran an 8-frame HDR out of the app's 512 MB heap): the same picture as RGBA half
@@ -438,7 +453,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         // merged burst: real green at every pixel and measured colour differences, up to where the highlight
         // reconstruction starts to act (FADE_FIRST); from there blended over to the reconstructed mosaic, which has
         // taken over where a sample is near clipping (CLIP_LO) - a hard switch there showed the roll-off as an edge
-        inp.rgb?.let { pl ->
+        inp.onCpu().rgb?.let { pl ->
             val scale = scales(inp)
             val bk = FloatArray(3) { c -> inp.black[pat.indexOf(c)] }; val sc = FloatArray(3) { c -> scale[pat.indexOf(c)] }
             parallel(qh) { a, b ->
@@ -551,7 +566,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         val cw = (qw / max(1f, crop)).toInt().coerceIn(1, qw); val ch = (qh / max(1f, crop)).toInt().coerceIn(1, qh)
         val x0 = (qw - cw) / 2; val y0 = (qh - ch) / 2
         val st = min(step, max(1, min(cw, ch) / 96))
-        val out = ArrayList<Float>()
+        val out = FloatArray(((cw + st) / st) * ((ch + st) / st) * 3); var n = 0
         val rgb = FloatArray(3); val cnt = IntArray(3)
         var qy = y0 + st / 2
         while (qy < y0 + ch) {
@@ -567,14 +582,14 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 for (c in 0 until 3) rgb[c] /= max(1, cnt[c])
                 if (clipped) { val top = max(rgb[0], max(rgb[1], rgb[2])); rgb.fill(top) }
                 val cc = inp.ccm
-                out += max(0f, cc[0] * rgb[0] + cc[1] * rgb[1] + cc[2] * rgb[2])
-                out += max(0f, cc[3] * rgb[0] + cc[4] * rgb[1] + cc[5] * rgb[2])
-                out += max(0f, cc[6] * rgb[0] + cc[7] * rgb[1] + cc[8] * rgb[2])
+                out[n++] = max(0f, cc[0] * rgb[0] + cc[1] * rgb[1] + cc[2] * rgb[2])
+                out[n++] = max(0f, cc[3] * rgb[0] + cc[4] * rgb[1] + cc[5] * rgb[2])
+                out[n++] = max(0f, cc[6] * rgb[0] + cc[7] * rgb[1] + cc[8] * rgb[2])
                 qx += st
             }
             qy += st
         }
-        return out.toFloatArray()
+        return out.copyOf(n)
     }
 
     /**
@@ -651,11 +666,13 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      * (median luma of the phone's JPEG, sRGB-encoded 0..1). Bisection: the LUT output rises with exposure.
      */
     fun solveExposure(stats: FloatArray, lut: CpuLut, targetMedian: Float, lo: Float = -3f, hi: Float = 6f): Float {
-        val n = stats.size / 3; val lum = FloatArray(n); val o = FloatArray(3)
+        // 18 medians through the film LUT: every k-th sample, ~12,000 of them, places the median as well as all 48,000
+        val k = max(1, stats.size / 3 / 12_000); val n = stats.size / 3 / k; val lum = FloatArray(n); val o = FloatArray(3)
         fun median(ev: Float): Float {
             val g = 2f.pow(ev)
             for (i in 0 until n) {
-                lut.apply(enc(stats[i * 3] * g), enc(stats[i * 3 + 1] * g), enc(stats[i * 3 + 2] * g), o)
+                val j = i * k * 3
+                lut.apply(enc(stats[j] * g), enc(stats[j + 1] * g), enc(stats[j + 2] * g), o)
                 lum[i] = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2]
             }
             lum.sort(); return lum[n / 2]
@@ -688,7 +705,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     fun withMatrix(inp: Input, m: FloatArray): Input {
         val c = inp.ccm; val o = FloatArray(9)
         for (r in 0 until 3) for (k in 0 until 3) o[r * 3 + k] = m[r * 3] * c[k] + m[r * 3 + 1] * c[3 + k] + m[r * 3 + 2] * c[6 + k]
-        return Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, inp.gains, o, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, inp.rgb)
+        return Input(inp.w, inp.h, inp.data, inp.cfa, inp.black, inp.white, inp.gains, o, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, inp.rgb, inp.merged)
     }
 
     class ColourMatch(val m: FloatArray, val info: String)
@@ -932,7 +949,7 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
     }
 
     /** [gpuStats]: leave the per-block highlight statistics to the GPU ([GpuDevelop] fills them in; the frame-wide
-     *  colour statistic then comes from every other quad in each direction, weights x4). */
+     *  colour statistic then comes from every 4th quad in each direction, weights x16). */
     fun plan(inp: Input, ev: Float, denoise: Float = 1f, white: Float = 1f, crop: Float = 1f, gpuStats: Boolean = false, maxRatio: Float = LTM_RATIO): Plan {
         val t0 = System.currentTimeMillis()
         val pat = pattern(inp.cfa); val scale = scales(inp)
@@ -971,34 +988,35 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                 for (x in 0 until w) { val p = (y and 1) * 2 + (x and 1)
                     d[y * w + x] = bin(inp.data, by * W + (x shr 1) * 4 + (x and 1), 2, 2 * W, lo[p], hi[p]) } }
         }
-        val rgb = inp.rgb?.let { pl -> Array(3) { c -> val p = pat.indexOf(c); ShortArray(w * h).also { out ->
+        val rgb = inp.onCpu().rgb?.let { pl -> Array(3) { c -> val p = pat.indexOf(c); ShortArray(w * h).also { out ->
             parallel(h) { a, b -> for (y in a until b) for (x in 0 until w) out[y * w + x] = bin(pl[c], 2 * y * W + 2 * x, 1, W, lo[p], hi[p]) } } } }
         return Input(w, h, d, inp.cfa, inp.black, inp.white, inp.gains, inp.ccm, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, rgb)
     }
 
     /**
      * [p] at another exposure: only the gain and what follows from the white point (local tone map on/off, its ratio, the
-     * shoulder) change with it - the gain grid, highlight statistics and noise model are the data's own. For developing
+     * shoulder) change with it - the gain grid, highlight statistics and noise model are the data's own (so is everything [GpuDevelop] prepares from
+     * them: [ccm], the colour matrix after the colour match, can come later too). For developing
      * the same shot again at another exposure (the editor) without the ~0.1-0.4 s of planning each time.
      */
-    fun replan(p: Plan, ev: Float, white: Float, maxRatio: Float = LTM_RATIO, denoise: Float = p.denoise): Plan {
+    fun replan(p: Plan, ev: Float, white: Float, maxRatio: Float = LTM_RATIO, denoise: Float = p.denoise, ccm: FloatArray = p.ccm): Plan {
         val ltm = white > LTM_FROM
         val ratio = min(max(1f, white), maxRatio)
         val wT = ((if (ltm) white / ratio else max(1f, white)).coerceAtLeast(1f) - SHOULDER) / (1f - SHOULDER)
         return Plan(p.pat, p.scale, p.gbw, p.gbh, p.gains, p.hl, p.bq, p.gw, p.gh, p.fw, p.fs, p.glob, p.clipped, p.noise, p.ce, 2f.pow(ev),
-            ltm, ratio, wT, p.ccm, denoise, p.crop, 0L)
+            ltm, ratio, wT, ccm, denoise, p.crop, 0L)
     }
 
-    /** [hlStats]' frame-wide statistic alone, from every other quad in each direction (weights x4). */
+    /** [hlStats]' frame-wide statistic alone, from every 4th quad in each direction (weights x16). */
     private fun hlGlob(inp: Input, gg: Gains): HlStats {
         val pat = pattern(inp.cfa); val scale = scales(inp); val w = inp.w
         val qw = inp.w / 2; val qh = inp.h / 2
         val bq = (qw / 128).coerceIn(4, 32)
         val gw = (qw + bq - 1) / bq; val gh = (qh + bq - 1) / bq
         val glob = FloatArray(3 * GBINS * 2)
-        parallel((qh + 1) / 2) { a, b ->
+        parallel((qh + 3) / 4) { a, b ->
             val f = FloatArray(3); val v = FloatArray(3); val l = FloatArray(3); val gl = FloatArray(3 * GBINS * 2)
-            for (qy2 in a until b) { val qy = qy2 * 2
+            for (qy4 in a until b) { val qy = qy4 * 4
                 val gRow = min(gg.bh - 1, qy / 4) * gg.bw
                 var qx = 0
                 while (qx < qw) {
@@ -1014,15 +1032,15 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                     for (c in 0 until 3) l[c] = if (f[c] < CLIP_LO && v[c] > 1e-4f) ln(v[c]) else Float.NaN
                     for (c in 0 until 3) {
                         if (l[c].isNaN()) continue
-                        val t = f[c] / CLIP_LO; val t2 = t * t; val t4 = t2 * t2; val wt = 4f * t4 * t4
-                        if (wt < 4e-7f) continue
+                        val t = f[c] / CLIP_LO; val t2 = t * t; val t4 = t2 * t2; val wt = 16f * t4 * t4
+                        if (wt < 16e-7f) continue
                         val u1 = if (c == 0) 1 else 0; val u2 = if (c == 2) 1 else 2
                         if (!l[u1].isNaN() && !l[u2].isNaN()) {
                             val k = (c * GBINS + gbin(l[u1] - l[u2]).toInt()) * 2
                             gl[k] += wt; gl[k + 1] += wt * (l[c] - l[u1])
                         }
                     }
-                    qx += 2
+                    qx += 4
                 }
             }
             synchronized(glob) { for (k in gl.indices) glob[k] += gl[k] }

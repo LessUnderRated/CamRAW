@@ -25,19 +25,21 @@ function tex(w, h, ifmt, fmt, type, data, filter) {
 const targets = {};
 function target(key, w, h, ifmt, filter) {
   const o = targets[key]; if (o && o.w === w && o.h === h) return o;
-  const isF = ifmt !== gl.RGBA8;
-  const T = tex(w, h, ifmt, isF ? (ifmt === gl.R16F ? gl.RED : gl.RGBA) : gl.RGBA, isF ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE, null, filter);
+  if (o) { gl.deleteTexture(o.t); gl.deleteFramebuffer(o.fb); }
+  // storage for all levels at once, as GlRenderer.target
+  const T = {t: gl.createTexture(), w, h}; gl.bindTexture(gl.TEXTURE_2D, T.t);
+  gl.texStorage2D(gl.TEXTURE_2D, filter === gl.LINEAR_MIPMAP_LINEAR ? 32 - Math.clz32(Math.max(w, h)) : 1, ifmt, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter === gl.NEAREST ? gl.NEAREST : gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   T.fb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, T.fb);
   gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0);
   return targets[key] = T;
 }
-/** The mip chain of T, each level the exact mean of the area it covers (mip.frag), any size. glGenerateMipmap only
- *  allocates the levels. A level can't be rendered into while the texture is sampled (GL needs the attached level inside
+/** The mip chain of T, each level the exact mean of the area it covers (mip.frag), any size. A level can't be rendered into while the texture is sampled (GL needs the attached level inside
  *  [base, max], and sampling the attached level is a feedback loop), so each level is made in a scratch texture with T
  *  limited to the level above, then blitted into place. GlRenderer.mips does the same. */
 let mipFb = null;
 function mips(T) {
-  gl.bindTexture(gl.TEXTURE_2D, T.t); gl.generateMipmap(gl.TEXTURE_2D);
   const sw = Math.max(1, T.w >> 1), sh = Math.max(1, T.h >> 1);
   const scr = target('mipScratch' + sw + 'x' + sh, sw, sh, gl.RGBA16F, gl.NEAREST);
   if (!mipFb) mipFb = gl.createFramebuffer();
@@ -81,6 +83,7 @@ async function init() {
   const vs = await txt(A + 'shaders/fullscreen.vert');
   for (const n of ['prep', 'tilemax', 'dilate', 'bokeh', 'bright', 'blur', 'final', 'glow', 'stats', 'mip'])
     try { SH[n] = compile(vs, await txt(A + 'shaders/' + n + '.frag'), n); } catch (e) { if (n !== 'glow') throw e; }
+  SH.area = compile(vs, (await txt(A + 'shaders/bokeh.frag')).replace('\n', '\n#define AREA_MAP\n'), 'area');
   LENSES = (await (await fetch(A + 'lenses.json')).json()).lenses;
   return Object.keys(SH).join(',');
 }
@@ -271,9 +274,12 @@ async function pipeline(key, C, imgCv, frame, frameRes, ownFlare, taps) {
   pass('dilate', t2, [['uSrc', t1]], {uRes: [tw, th], uDir: [1, 0], uRadius: rad});
   pass('dilate', t1, [['uSrc', t2]], {uRes: [tw, th], uDir: [0, 1], uRadius: rad});
   const bok = target(key + 'bok', w, h, gl.RGBA16F, ownFlare ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
-  pass('bokeh', bok, [['uSrc', prep], ['uTileMax', t1]], Object.assign({uRes: res, uTaps: taps || 160, uSeed: 1.7, uBlades: p.blades, uRot: p.rot * Math.PI / 180,
+  const bu = Object.assign({uTaps: taps || 160, uSeed: 1.7, uBlades: p.blades, uRot: p.rot * Math.PI / 180,
     uRound: L.round, uCat: L.cat, uSwirl: p.swirl, uRim: p.rim, uDisp: L.disp, uOnion: p.onion, uApod: p.apod, uSqueeze: p.squeeze, uGrainA: window.NOISE ? window.NOISE.area : 1,
-    uCatN: L.catN, uAstigPx: L.astigPx, uApodA: L.apodA, uDiffRim: L.diffRim, uSaC0: L.saC0}, fu));
+    uCatN: L.catN, uAstigPx: L.astigPx, uApodA: L.apodA, uDiffRim: L.diffRim, uSaC0: L.saC0}, fu);
+  const area = target(key + 'area', 64, 48, gl.RGBA16F, gl.LINEAR);
+  if (!(L.astigPx > 0)) pass('area', area, [], Object.assign({uRes: [64, 48]}, bu));
+  pass('bokeh', bok, [['uSrc', prep], ['uTileMax', t1], ['uArea', area]], Object.assign({uRes: res}, bu));
   if (ownFlare) {
     const bw = Math.ceil(w / 4), bh = Math.ceil(h / 4), bres = [bw, bh];
     const sk = 360 / Math.max(w, h), sw = Math.max(1, Math.round(w * sk)), sh = Math.max(1, Math.round(h * sk)), sres = [sw, sh];

@@ -39,9 +39,10 @@ void main() {
     for (int r = 0; r < 4; r++) {
         float rad = s * 3.0 * pow(2.2, float(r));
         vec3 top = vec3(0.0);
+        // (this buffer is a quarter of the frame: mip 2)
         for (int i = 0; i < 12; i++) {
             float a = float(i) * 0.5236 + 0.26 * float(r);
-            float v = luma(texture(uSharp, uv + vec2(cos(a), sin(a)) * rad / uRes).rgb);
+            float v = luma(textureLod(uSharp, uv + vec2(cos(a), sin(a)) * rad / uRes, 2.0).rgb);
             top = v > top.x ? vec3(v, top.xy) : v > top.y ? vec3(top.x, v, top.y) : vec3(top.xy, max(top.z, v));
         }
         iso = max(iso, smoothstep(0.1, 0.3, lc - top.z));

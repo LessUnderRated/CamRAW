@@ -7,7 +7,8 @@ const S = path.resolve(__dirname, '../../app/src/main/assets/shaders');
   const pg = await b.newPage(); await pg.setContent('<canvas></canvas>');
   const vs = fs.readFileSync(path.join(S, 'fullscreen.vert'), 'utf8');
   const jobs = [];
-  for (const d of ['', 'merge', 'align', 'develop']) {
+  jobs.push({name: 'area (bokeh.frag)', src: fs.readFileSync(path.join(S, 'bokeh.frag'), 'utf8').replace('\n', '\n#define AREA_MAP\n')});
+  for (const d of ['', 'merge', 'align', 'develop', 'look']) {
     const dir = path.join(S, d); const common = d && fs.existsSync(path.join(dir, 'common.glsl')) ? fs.readFileSync(path.join(dir, 'common.glsl'), 'utf8') : '';
     for (const f of fs.readdirSync(dir).filter(f => f.endsWith('.frag'))) {
       let src = fs.readFileSync(path.join(dir, f), 'utf8');

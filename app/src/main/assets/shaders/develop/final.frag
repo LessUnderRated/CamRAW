@@ -1,9 +1,7 @@
 // Demosaic part 2 and output (RawDevelop.develop): red and blue = green + the colour ratio (x green + ce), bilinear
 // between the quads' red / blue sites and weighted by how close the green there is to this pixel's (joint bilateral
-// upsampling); the local tone-map gain; colour matrix and exposure; then
-//   out 0 (RGBA8): through the hue-preserving shoulder, sRGB-encoded as the CPU's 16384-step table does
-//   out 1 (RGBA16F): extended sRGB, not through the shoulder (the highlights above white kept)
-// Rows uY0.. of the picture (strips).
+// upsampling); the local tone-map gain; colour matrix and exposure; written as extended sRGB half floats, not through the
+// shoulder (the highlights above white kept; whoever shows it as SDR applies the shoulder, common.glsl).
 uniform sampler2D uG;          // green plane (quad)
 uniform sampler2D uC;          // (g, cr, cb) after the denoise
 uniform sampler2D uGain;       // local tone-map gain per quad (.r), when uLtm
@@ -13,15 +11,10 @@ uniform mat3 uCcm;
 uniform float uExpG;           // exposure gain
 uniform vec2 uNoise;
 uniform float uCe;
-uniform float uWT;             // shoulder white parameter
-uniform int uY0;
 uniform int uOrient;           // the output turned clockwise by this (SENSOR_ORIENTATION) ...
 uniform ivec2 uCropOrg;        // ... from this part of the sensor picture (the zoom crop)
 uniform ivec2 uCropN;
-#define SHOULDER 0.5
-#define ENC_N 16384.0
-layout(location = 0) out vec4 o0;
-layout(location = 1) out vec4 o1;
+out vec4 o;
 float gainAt(ivec2 px) {
     if (uLtm == 0) return 1.0;
     vec2 f = clamp((vec2(px) - 0.5) * 0.5, vec2(0.0), vec2(uQ) - 1.0);
@@ -30,10 +23,9 @@ float gainAt(ivec2 px) {
                   mix(texelFetch(uGain, ivec2(a.x, b.y), 0).r, texelFetch(uGain, b, 0).r, t.x), t.y);
     return v * uLtmMul;
 }
-float q8(float v) { float vq = floor(clamp(v, 0.0, 1.0) * ENC_N) / ENC_N; return floor(enc(vq) * 255.0 + 0.5) / 255.0; }
 void main() {
     // output pixel -> sensor pixel (Bitmap.createBitmap(crop) then postRotate(uOrient), as the CPU path frames it)
-    ivec2 op = ivec2(int(gl_FragCoord.x), int(gl_FragCoord.y) + uY0);
+    ivec2 op = ivec2(gl_FragCoord.xy);
     ivec2 cp = uOrient == 90 ? ivec2(op.y, uCropN.y - 1 - op.x) : uOrient == 180 ? ivec2(uCropN.x - 1 - op.x, uCropN.y - 1 - op.y)
              : uOrient == 270 ? ivec2(uCropN.x - 1 - op.y, op.x) : op;
     ivec2 px = uCropOrg + cp;
@@ -63,12 +55,5 @@ void main() {
     }
     float b = gv + s / sw * (max(gv, 0.0) + uCe);
     vec3 c = uCcm * vec3(r, gv, b) * (uExpG * gainAt(px));
-    o1 = vec4(encX(c.r), encX(c.g), encX(c.b), 1.0);
-    float mx = max(c.r, max(c.g, c.b));
-    if (mx > SHOULDER) {
-        float t = (mx - SHOULDER) / (1.0 - SHOULDER);
-        float k = (t >= uWT ? 1.0 : SHOULDER + (1.0 - SHOULDER) * t * (1.0 + t / (uWT * uWT)) / (1.0 + t)) / mx;
-        c *= k;
-    }
-    o0 = vec4(q8(c.r), q8(c.g), q8(c.b), 1.0);
+    o = vec4(encX(c.r), encX(c.g), encX(c.b), 1.0);
 }

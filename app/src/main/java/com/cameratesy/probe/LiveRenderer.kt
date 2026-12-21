@@ -175,7 +175,8 @@ class LiveRenderer(
     @Volatile private var nextDepthNs = 0L
     private var liveSources: List<FlareSources.Src> = emptyList()
     private var liveSrcAge = 0
-    private fun flareFx(p: LensParams) = p.flare > 0f || p.halo > 0f || p.stars > 0f || p.streak > 0f || p.haze > 0f
+    private val flareRead = GlRead(); private var flarePx = FloatArray(0)
+    private val ATTACHMENT = intArrayOf(GL_COLOR_ATTACHMENT0); private val SCREEN = intArrayOf(GL_COLOR)
     private var latencyNs = 120e6; private var periodNs = 120e6; private var lastDepthDone = 0L
     private var frames = 0; private var lastStat = System.nanoTime()
 
@@ -229,11 +230,11 @@ class LiveRenderer(
             CrashLog.glStep(ctx, null); sp.edit().putLong("effectsOffVersion", ver).commit()
         }
         if (sp.getLong("effectsOffVersion", -1L) == ver || Shared.safeMode) effectsOk = false
-        for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats", "mip")) {
+        for (n in listOf("copy_oes", "copy", "compose", "ambient", "prep", "tilemax", "dilate", "bokeh", "bright", "blur", "final", "depthviz", "stats", "mip", "area")) {
             if (!effectsOk && n !in essential) continue
             CrashLog.glStep(ctx, "live shader $n (version code $ver)")
             try {
-                val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, asset("$n.frag"), n)); glLinkProgram(p)
+                val p = glCreateProgram(); glAttachShader(p, vs); glAttachShader(p, sh(GL_FRAGMENT_SHADER, GlRenderer.source(ctx, n), n)); glLinkProgram(p)
                 val ok = IntArray(1); glGetProgramiv(p, GL_LINK_STATUS, ok, 0); check(ok[0] != 0) { "link $n: ${glGetProgramInfoLog(p)}" }
                 progs[n] = p
             } catch (t: Throwable) {
@@ -254,13 +255,11 @@ class LiveRenderer(
         val t = IntArray(1); glGenTextures(1, t, 0); glBindTexture(GL_TEXTURE_2D, t[0])
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-        when (fmt) {
-            GL_RGBA8 -> glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null)
-            GL_R16F -> glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, w, h, 0, GL_RED, GL_HALF_FLOAT, null)
-            else -> glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, null)
-        }
+        glTexStorage2D(GL_TEXTURE_2D, if (filter == GL_LINEAR_MIPMAP_LINEAR) GlRenderer.levels(w, h) else 1, fmt, w, h)   // [mips] fills the levels
         val fb = IntArray(1); glGenFramebuffers(1, fb, 0); glBindFramebuffer(GL_FRAMEBUFFER, fb[0])
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t[0], 0)
+        // defined contents from the start: the final pass samples the glow's buffers (times 0) also while they aren't drawn
+        glClearColor(0f, 0f, 0f, 0f); glClear(GL_COLOR_BUFFER_BIT)
         return Tex(t[0], w, h, fb[0])
     }
 
@@ -270,17 +269,22 @@ class LiveRenderer(
     private fun pass(name: String, fbo: Int, w: Int, h: Int, texs: List<Pair<String, Int>>, u: Map<String, Any>, oes: Int = 0) {
         val p = progs[name]!!
         glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, fbo); glViewport(0, 0, w, h)
+        // every pixel is overwritten: without this a tiling GPU first loads the old picture into its tile memory
+        glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, if (fbo == 0) SCREEN else ATTACHMENT, 0)
         var unit = 0
-        for ((n, id) in texs) { glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_2D, id); glUniform1i(glGetUniformLocation(p, n), unit); unit++ }
-        if (oes != 0) { glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oes); glUniform1i(glGetUniformLocation(p, "uCam"), unit) }
+        for ((n, id) in texs) { glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_2D, id); glUniform1i(loc(p, n), unit); unit++ }
+        if (oes != 0) { glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oes); glUniform1i(loc(p, "uCam"), unit) }
         for ((n, v) in u) {
-            val loc = glGetUniformLocation(p, n); if (loc < 0) continue
+            val loc = loc(p, n); if (loc < 0) continue
             when (v) { is Int -> glUniform1i(loc, v); is Float -> glUniform1f(loc, v)
                 is FloatArray -> when (v.size) { 16 -> glUniformMatrix4fv(loc, 1, false, v, 0); 4 -> glUniform4f(loc, v[0], v[1], v[2], v[3]); 3 -> glUniform3f(loc, v[0], v[1], v[2]); else -> glUniform2f(loc, v[0], v[1]) }
                 is UArr -> if (v.n == 4) glUniform4fv(loc, v.v.size / 4, v.v, 0) else glUniform3fv(loc, v.v.size / 3, v.v, 0) }
         }
         glDrawArrays(GL_TRIANGLES, 0, 3)
     }
+
+    private val locs = HashMap<Int, HashMap<String, Int>>()
+    private fun loc(p: Int, n: String) = locs.getOrPut(p) { HashMap() }.getOrPut(n) { glGetUniformLocation(p, n) }
 
     // ------------------------------------------------------------------ per camera frame
 
@@ -383,9 +387,20 @@ class LiveRenderer(
         depthBusy = true
         val small = target("depthIn", 480, 640, GL_RGBA8, GL_LINEAR)
         pass("copy", small.fbo, 480, 640, listOf("uSrc" to slot.id), mapOf("uRes" to floatArrayOf(480f, 640f), "uFlipY" to 0f))
-        val buf = ByteBuffer.allocateDirect(480 * 640 * 4).order(ByteOrder.nativeOrder())
-        glReadPixels(0, 0, 480, 640, GL_RGBA, GL_UNSIGNED_BYTE, buf)
-        val bmp = Bitmap.createBitmap(480, 640, Bitmap.Config.ARGB_8888).apply { buf.rewind(); copyPixelsFromBuffer(buf) }
+        depthRead.start(small.fbo, 480, 640, GL_UNSIGNED_BYTE); depthReadT = t
+        h.post(collectDepth)       // runs after this frame is drawn: the small copy is done by then
+    }
+
+    private val depthRead = GlRead(); private var depthReadT = 0L
+    private val collectDepth = object : Runnable {
+        override fun run() {
+            if (released) return
+            val bmp = depthRead.take { px -> Bitmap.createBitmap(480, 640, Bitmap.Config.ARGB_8888).apply { copyPixelsFromBuffer(px) } }
+            if (bmp != null) estimateDepth(bmp, depthReadT) else if (depthRead.busy) h.postDelayed(this, 2) else depthBusy = false
+        }
+    }
+
+    private fun estimateDepth(bmp: Bitmap, t: Long) {
         val eq = phoneEq; val ll = params.lowLight
         depthExec.execute {
             val d = try { DepthEngine.estimate(ctx, bmp, eq, ll) } catch (_: Throwable) { null }
@@ -412,7 +427,7 @@ class LiveRenderer(
         }
         glBindTexture(GL_TEXTURE_2D, tex.id)
         val fb = ByteBuffer.allocateDirect(raw.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().put(raw).also { it.rewind() }
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R16F, d.w, d.h, 0, GL_RED, GL_FLOAT, fb)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, d.w, d.h, GL_RED, GL_FLOAT, fb)
         if (dropDepthBefore > 0L && t >= dropDepthBefore) {
             // first depth of the new camera: the old camera's maps (kept across the hand-over) go
             while (depths.isNotEmpty() && depths.first().time < dropDepthBefore) depths.removeFirst().tex.let { glDeleteTextures(1, intArrayOf(it.id), 0); glDeleteFramebuffers(1, intArrayOf(it.fbo), 0) }
@@ -434,8 +449,7 @@ class LiveRenderer(
     /** The mip chain with each level the exact mean of the area it covers (see GlRenderer.mips: glGenerateMipmap lost
      *  big out-of-focus lights at odd sizes); glGenerateMipmap alone if the mip shader didn't compile on this GPU. */
     private fun mips(t: Tex) {
-        glBindTexture(GL_TEXTURE_2D, t.id); glGenerateMipmap(GL_TEXTURE_2D)
-        val p = progs["mip"] ?: return
+        val p = progs["mip"] ?: run { glBindTexture(GL_TEXTURE_2D, t.id); glGenerateMipmap(GL_TEXTURE_2D); return }
         val sw = max(1, t.w / 2); val sh = max(1, t.h / 2)
         val scr = target("mipScratch${sw}x$sh", sw, sh, GL_RGBA16F, GL_NEAREST)
         if (mipFb == 0) { val f = IntArray(1); glGenFramebuffers(1, f, 0); mipFb = f[0] }
@@ -443,7 +457,8 @@ class LiveRenderer(
         while (w > 1 || h > 1) {
             val nw = max(1, w / 2); val nh = max(1, h / 2)
             glUseProgram(p); glBindFramebuffer(GL_FRAMEBUFFER, scr.fbo); glViewport(0, 0, nw, nh)
-            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t.id); glUniform1i(glGetUniformLocation(p, "uSrc"), 0)
+            glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, ATTACHMENT, 0)
+            glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, t.id); glUniform1i(loc(p, "uSrc"), 0)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, k); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, k)
             glDrawArrays(GL_TRIANGLES, 0, 3)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 1000)
@@ -542,37 +557,48 @@ class LiveRenderer(
         pass("dilate", t2.fbo, tw, th, listOf("uSrc" to t1.id), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(1f, 0f), "uRadius" to rad))
         pass("dilate", t1.fbo, tw, th, listOf("uSrc" to t2.id), mapOf("uRes" to floatArrayOf(tw.toFloat(), th.toFloat()), "uDir" to floatArrayOf(0f, 1f), "uRadius" to rad))
         val bok = target("bokeh", RW, RH, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)   // mipmapped for the FILTER ghost
-        pass("bokeh", bok.fbo, RW, RH, listOf("uSrc" to prep.id, "uTileMax" to t1.id), mapOf(
-            "uRes" to res, "uTaps" to 64, "uSeed" to 1.7f, "uBlades" to pp.blades, "uRot" to Math.toRadians(pp.rot.toDouble()).toFloat(),
+        val shape = mapOf<String, Any>(
+            "uFrameRes" to res, "uTaps" to 64, "uSeed" to 1.7f, "uBlades" to pp.blades, "uRot" to Math.toRadians(pp.rot.toDouble()).toFloat(),
             "uRound" to L.round, "uCat" to L.cat, "uSwirl" to pp.swirl, "uRim" to pp.rim, "uDisp" to L.disp,
-            "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze) + GlRenderer.bokehShape(L))
+            "uOnion" to pp.onion, "uApod" to pp.apod, "uSqueeze" to pp.squeeze) + GlRenderer.bokehShape(L)
+        // the disc's area share over the field (with astigmatism the gather works it out itself)
+        val area = target("area", GlRenderer.AREA_W, GlRenderer.AREA_H, GL_RGBA16F, GL_LINEAR)
+        if (L.astigPx <= 0f) pass("area", area.fbo, area.w, area.h, emptyList(), shape + mapOf("uRes" to floatArrayOf(area.w.toFloat(), area.h.toFloat())))
+        pass("bokeh", bok.fbo, RW, RH, listOf("uSrc" to prep.id, "uTileMax" to t1.id, "uArea" to area.id), shape + mapOf("uRes" to res))
+        // what the final pass reads of these depends on the lens: only that is drawn
+        val flare = GlRenderer.flareFx(pp); val filter = Accessory.ghost(pp.filter) > 0f; val bloom = L.bloom > 0f
         val bw = ceil(RW / 4.0).toInt(); val bh = ceil(RH / 4.0).toInt()
         val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR)
         val bres = floatArrayOf(bw.toFloat(), bh.toFloat())
-        mips(bok)
-        pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
+        if (filter) mips(bok)
+        if (bloom || flare || filter) pass("bright", b1.fbo, bw, bh, listOf("uSrc" to bok.id, "uSharp" to prep.id), mapOf("uRes" to bres))
         // soft copies (bloom, ghosts) and the lens glow on a buffer 360 px on the long side, as GlRenderer: their blur is
         // then the same share of the frame as in the editor and the saved photo (on the quarter-res 180 x 240 buffer it
         // was 1.5x wider)
         val sk = 360f / max(RW, RH); val sw = Math.round(RW * sk); val sh = Math.round(RH * sk); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
         val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
-        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to b1.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to 1f))
-        pass("blur", b3.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
+        if (bloom) {
+            pass("blur", b2.fbo, sw, sh, listOf("uSrc" to b1.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to 1f))
+            pass("blur", b3.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
+        }
         val ga = target("glowA", sw, sh, GL_RGBA16F, GL_LINEAR); val gb = target("glowB", sw, sh, GL_RGBA16F, GL_LINEAR)
-        val glod = kotlin.math.log2(max(1f, max(RW, RH) / 360f))
-        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to prep.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to glod, "uStep" to GlRenderer.GLOW_STEP_A))
-        pass("blur", ga.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_A))
-        pass("blur", b2.fbo, sw, sh, listOf("uSrc" to ga.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
-        pass("blur", gb.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
+        if (bloom || pp.haze > 0f || filter) {
+            val glod = kotlin.math.log2(max(1f, max(RW, RH) / 360f))
+            pass("blur", b2.fbo, sw, sh, listOf("uSrc" to prep.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to glod, "uStep" to GlRenderer.GLOW_STEP_A))
+            pass("blur", ga.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_A))
+            pass("blur", b2.fbo, sw, sh, listOf("uSrc" to ga.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
+            pass("blur", gb.fbo, sw, sh, listOf("uSrc" to b2.id), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to GlRenderer.GLOW_STEP_B))
+        }
         val stats = target("stats", 1, 1, GL_RGBA16F, GL_NEAREST)
-        pass("stats", stats.fbo, 1, 1, listOf("uSrc" to gb.id), mapOf("uVignette" to L.vignette, "uVigNat" to L.vigNat, "uAspect" to RW.toFloat() / RH))
-        // light sources for the flare: a small read-back every 4th frame (they move slowly; the read-back stalls the GPU)
-        if (flareFx(pp) && (liveSrcAge++ % 4 == 0)) liveSources = try {
-            glBindFramebuffer(GL_FRAMEBUFFER, b1.fbo)
-            val bb = ByteBuffer.allocateDirect(bw * bh * 16).order(ByteOrder.nativeOrder())
-            glReadPixels(0, 0, bw, bh, GL_RGBA, GL_FLOAT, bb)
-            val f = FloatArray(bw * bh * 4); bb.asFloatBuffer().get(f); FlareSources.find(f, bw, bh)
-        } catch (_: Throwable) { emptyList() } else if (!flareFx(pp)) liveSources = emptyList()
+        if (pp.haze > 0f || filter) pass("stats", stats.fbo, 1, 1, listOf("uSrc" to gb.id), mapOf("uVignette" to L.vignette, "uVigNat" to L.vigNat, "uAspect" to RW.toFloat() / RH))
+        // light sources for the flare: the bright pass read back every 4th frame (they move slowly) and searched when the
+        // next frame comes, so nothing waits for the GPU
+        flareRead.take { px ->
+            val f = flarePx.takeIf { it.size == bw * bh * 4 } ?: FloatArray(bw * bh * 4).also { flarePx = it }
+            px.asFloatBuffer().get(f); liveSources = try { FlareSources.find(f, bw, bh) } catch (_: Throwable) { emptyList() }
+        }
+        if (!flare) liveSources = emptyList()
+        else if (liveSrcAge++ % 4 == 0 && !flareRead.busy) flareRead.start(b1.fbo, bw, bh, GL_FLOAT)
         val v = viewTarget()
         pass("final", v.fbo, v.w, v.h, listOf("uBokeh" to bok.id, "uSrc" to prep.id, "uBloom" to b3.id, "uLut" to (if (pp.sim > 0) luts.texture(pp.sim) else 0), "uFrameSrc" to prep.id, "uGlowA" to ga.id, "uGlowB" to gb.id, "uFrameBok" to bok.id, "uFrameBright" to b1.id, "uStats" to stats.id), mapOf(
             "uSimAmt" to (if (pp.sim > 0) pp.simAmt else 0f), "uChrome" to pp.chrome, "uChromeBlue" to pp.chromeBlue,

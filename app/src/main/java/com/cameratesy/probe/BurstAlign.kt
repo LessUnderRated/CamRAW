@@ -385,15 +385,27 @@ class BurstAlign(private val pool: ExecutorService, private val nThreads: Int) {
          */
         fun pairGain(ref: Plane, mov: Plane): PairGain? {
             if (ref.w != mov.w || ref.h != mov.h) return null
-            val w = ref.w; val h = ref.h; val bs = max(4, w / 64)
-            val bw = w / bs; val bh = h / bs
-            val rs = ArrayList<FloatArray>()            // ref mean, mov mean, row
+            val w = ref.w; val h = ref.h; val bs = blockSize(w)
+            val bw = w / bs; val bh = h / bs; val b = FloatArray(bw * bh * 4)
             for (by in 0 until bh) for (bx in 0 until bw) {
                 var sr = 0f; var sm = 0f; var mxr = 0f; var mxm = 0f
                 for (y in by * bs until by * bs + bs) { val o = y * w
                     for (x in bx * bs until bx * bs + bs) { val r = ref.p[o + x]; val m = mov.p[o + x]; sr += r; sm += m; if (r > mxr) mxr = r; if (m > mxm) mxm = m } }
-                val n = (bs * bs).toFloat(); sr /= n; sm /= n
-                if (mxr < 0.8f && mxm < 0.8f && max(sr, sm) >= 0.02f && min(sr, sm) >= 0.001f) rs += floatArrayOf(sr, sm, by.toFloat())
+                val n = (bs * bs).toFloat(); val i = (by * bw + bx) * 4
+                b[i] = sr / n; b[i + 1] = sm / n; b[i + 2] = mxr; b[i + 3] = mxm
+            }
+            return pairGain(b, bw, bh)
+        }
+
+        /** Block side for [pairGain] on pictures [w] wide. */
+        fun blockSize(w: Int) = max(4, w / 64)
+
+        /** [pairGain] from the block statistics ([bw] x [bh] x (mean of each, brightest of each); align/blocks.frag makes them on the GPU). */
+        fun pairGain(blocks: FloatArray, bw: Int, bh: Int): PairGain? {
+            val rs = ArrayList<FloatArray>()            // ref mean, mov mean, row
+            for (by in 0 until bh) for (bx in 0 until bw) {
+                val i = (by * bw + bx) * 4; val sr = blocks[i]; val sm = blocks[i + 1]
+                if (blocks[i + 2] < 0.8f && blocks[i + 3] < 0.8f && max(sr, sm) >= 0.02f && min(sr, sm) >= 0.001f) rs += floatArrayOf(sr, sm, by.toFloat())
             }
             fun est(l: List<FloatArray>): Float {
                 if (l.size < 15) return Float.NaN

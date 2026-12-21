@@ -11,7 +11,7 @@ const srv = http.createServer((q, r) => { const u = decodeURIComponent(q.url.spl
   const pg = await b.newPage(); pg.on('pageerror', e => console.log('ERR', e.message)); pg.on('console', m => console.log('page:', m.text()));
   await pg.goto(`http://localhost:${+(process.env.PORT || 8769)}/tools/harness/develop.html`);
   console.log('init', await pg.evaluate(() => init()));
-  await pg.evaluate(a => { window.ORIENT = a.o; window.CROP = a.c; }, {o: +(process.env.ORIENT || 0), c: +(process.env.CROP || 1)});
+  await pg.evaluate(a => { window.ORIENT = a.o; window.CROP = a.c; window.F32 = a.f; }, {f: +(process.env.F32 || 0), o: +(process.env.ORIENT || 0), c: +(process.env.CROP || 1)});
   for (const c of cases) {
     const r = await pg.evaluate(a => run(a.d, a.c).catch(e => ({err: String(e)})), {d: '/@abs' + dir, c});
     if (r.err) { console.log(c, 'ERROR', r.err); continue; }

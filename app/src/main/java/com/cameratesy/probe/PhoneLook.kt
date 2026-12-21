@@ -111,6 +111,20 @@ object PhoneLook {
         return out
     }
 
+    /** Cells [a] ([w] x [h] rgb) turned [rot] degrees clockwise (a multiple of 90). */
+    fun turn(a: FloatArray, w: Int, h: Int, rot: Int): FloatArray {
+        if (rot == 0) return a
+        val nw = if (rot == 180) w else h; val nh = if (rot == 180) h else w; val o = FloatArray(a.size)
+        for (y in 0 until nh) for (x in 0 until nw) {
+            val sx = when (rot) { 90 -> y; 180 -> w - 1 - x; else -> w - 1 - y }; val sy = when (rot) { 90 -> h - 1 - x; 180 -> h - 1 - y; else -> x }
+            for (c in 0..2) o[(y * nw + x) * 3 + c] = a[(sy * w + sx) * 3 + c]
+        }
+        return o
+    }
+
+    /** Pixels per cell side for a [w] x [h] picture: at most 384 cells along the long side. */
+    fun cell(w: Int, h: Int) = max(1, (max(w, h) + 383) / 384)
+
     private fun lum(a: FloatArray) = FloatArray(a.size / 3) { 0.2126f * a[it * 3] + 0.7152f * a[it * 3 + 1] + 0.0722f * a[it * 3 + 2] }
 
     /** Develop cell centre (x, y) of a gw x gh grid -> JPEG grid position, for fit p = (scale, radial, shift x, shift y). */
@@ -139,9 +153,25 @@ object PhoneLook {
             val va = a[y * gw + x].toDouble(); val vb = bilin(b, bw, bh, 1, 0, q[0], q[1]).toDouble()
             n++; sa += va; sb += vb; sab += va * vb; saa += va * va; sbb += vb * vb
         }
+        return correlation(n.toDouble(), sa, sb, sab, saa, sbb)
+    }
+
+    /** Correlation from the sums over [n] cells of a, b, ab, aa, bb; -1 with too little to go by. */
+    fun correlation(n: Double, sa: Double, sb: Double, sab: Double, saa: Double, sbb: Double): Float {
         if (n < 100) return -1f
         val cov = sab / n - sa / n * (sb / n); val va = saa / n - (sa / n) * (sa / n); val vb = sbb / n - (sb / n) * (sb / n)
         return if (va <= 1e-9 || vb <= 1e-9) -1f else (cov / sqrt(va * vb)).toFloat()
+    }
+
+    /** Below this the JPEG does not line up with the develop. */
+    const val MIN_CORRELATION = 0.6f
+
+    /** The finished map, with its log line: fit [p] at correlation [best]. */
+    fun map(gw: Int, gh: Int, diff: FloatArray, dev: FloatArray, p: FloatArray, best: Float): Map {
+        var sum = 0.0
+        for (i in 0 until gw * gh) sum += max(abs(diff[i * 3]), max(abs(diff[i * 3 + 1]), abs(diff[i * 3 + 2])))
+        return Map(gw, gh, diff, dev, String.format(java.util.Locale.US, "phone look %dx%d · scale %.4f radial %+.4f shift %+.4f/%+.4f correlation %.3f · mean difference %.3f",
+            gw, gh, p[0], p[1], p[2], p[3], best, sum / (gw * gh)))
     }
 
     /**
@@ -168,8 +198,7 @@ object PhoneLook {
                 if (!moved) st[i] *= 0.5f
             }
         }
-        val fit = String.format(java.util.Locale.US, "scale %.4f radial %+.4f shift %+.4f/%+.4f correlation %.3f", p[0], p[1], p[2], p[3], best)
-        if (best < 0.6f) return null
+        if (best < MIN_CORRELATION) return null
         // phone colour per develop cell, into the develop's (pre-Provia) encoding
         val n = gw * gh; val raw = FloatArray(n * 3); val q = FloatArray(2); val o = FloatArray(3)
         for (y in 0 until gh) for (x in 0 until gw) {
@@ -180,7 +209,6 @@ object PhoneLook {
         }
         // cross-bilateral smoothing (5x5, guided by the develop): residual misregistration at edges averages out
         val diff = FloatArray(n * 3)
-        var sum = 0.0
         for (y in 0 until gh) for (x in 0 until gw) {
             val i = (y * gw + x) * 3
             var w0 = 0f; var d0 = 0f; var d1 = 0f; var d2 = 0f
@@ -193,8 +221,7 @@ object PhoneLook {
                 w0 += w; d0 += w * raw[m]; d1 += w * raw[m + 1]; d2 += w * raw[m + 2]
             }
             diff[i] = d0 / w0; diff[i + 1] = d1 / w0; diff[i + 2] = d2 / w0
-            sum += max(abs(diff[i]), max(abs(diff[i + 1]), abs(diff[i + 2])))
         }
-        return Map(gw, gh, diff, dev, String.format(java.util.Locale.US, "phone look %dx%d · %s · mean difference %.3f", gw, gh, fit, sum / n))
+        return map(gw, gh, diff, dev, p, best)
     }
 }

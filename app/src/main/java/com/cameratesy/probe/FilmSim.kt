@@ -52,6 +52,9 @@ object FilmSim {
 
 /** Trilinear 32^3 LUT on the CPU (exposure solve for the RAW develop, depth/preview input). Values 0..1. */
 class CpuLut(private val d: FloatArray) {
+    /** The table as rgb rows of a 1024 x 32 strip (blue slices along x, green down, red within a slice), for the GPU. */
+    fun strip() = FloatArray(N * N * N * 3).also { o -> for (b in 0 until N) for (g in 0 until N) for (r in 0 until N) for (c in 0..2) o[(g * N * N + b * N + r) * 3 + c] = d[((b * N + g) * N + r) * 3 + c] }
+
     companion object {
         const val N = 32
         /** [px]: 1024x32 ARGB strip, blue slice along x, green along y, red within a slice. */

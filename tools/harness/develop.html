@@ -8,7 +8,7 @@ async function init() {
   gl = document.createElement('canvas').getContext('webgl2');
   if (!gl.getExtension('EXT_color_buffer_float')) return 'no EXT_color_buffer_float';
   const vs = await txt(A + 'fullscreen.vert'), common = await txt(A + 'develop/common.glsl');
-  for (const n of ['mosaic', 'hlblock', 'hlrebuild', 'hlrim', 'ltmlevel0', 'down', 'ltmcollapse', 'ltmgain', 'ltmsample', 'chdir', 'chgreen', 'median', 'atrous', 'final']) {
+  for (const n of ['mosaic', 'hlblock', 'hlrebuild', 'hlrim', 'ltmlevel0', 'down', 'ltmcollapse', 'ltmgain', 'ltmsample', 'chdir', 'chgreen', 'median', 'atrous', 'final', 'box', 'half']) {
     const fs = '#version 300 es\n' + common + '\n' + await txt(A + 'develop/' + n + '.frag');
     const p = gl.createProgram();
     for (const [t, s] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
@@ -21,7 +21,7 @@ async function init() {
   }
   return 'ok';
 }
-const FMT = { RGBA32F: [gl => gl.RGBA32F, gl => gl.RGBA, gl => gl.FLOAT], RG32F: [gl => gl.RG32F, gl => gl.RG, gl => gl.FLOAT], R32F: [gl => gl.R32F, gl => gl.RED, gl => gl.FLOAT],
+const FMT = { RGBA32F: [gl => gl.RGBA32F, gl => gl.RGBA, gl => gl.FLOAT], RG32F: [gl => gl.RG32F, gl => gl.RG, gl => gl.FLOAT], RG16F: [gl => gl.RG16F, gl => gl.RG, gl => gl.HALF_FLOAT], R16F: [gl => gl.R16F, gl => gl.RED, gl => gl.HALF_FLOAT], R32F: [gl => gl.R32F, gl => gl.RED, gl => gl.FLOAT],
   RGBA8: [gl => gl.RGBA8, gl => gl.RGBA, gl => gl.UNSIGNED_BYTE], RGBA16F: [gl => gl.RGBA16F, gl => gl.RGBA, gl => gl.HALF_FLOAT], R16UI: [gl => gl.R16UI, gl => gl.RED_INTEGER, gl => gl.UNSIGNED_SHORT],
   RGB32F: [gl => gl.RGB32F, gl => gl.RGB, gl => gl.FLOAT] };
 function tex(w, h, f, data = null) {
@@ -32,6 +32,8 @@ function tex(w, h, f, data = null) {
   return {t, w, h};
 }
 function del(T) { if (T) gl.deleteTexture(T.t); }
+// GpuDevelop's targets: half floats (window.F32 = 1: everything in full floats, to tell the two apart)
+const H4 = () => window.F32 ? 'RGBA32F' : 'RGBA16F', H2 = () => window.F32 ? 'RG32F' : 'RG16F', H1 = () => window.F32 ? 'R32F' : 'R16F';
 const fb = () => window.FB || (window.FB = gl.createFramebuffer());
 // GpuDevelop.attach: all 4 slots set on every pass
 function attach(outs) { for (let i = 0; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, i < outs.length ? outs[i].t : null, 0); }
@@ -103,7 +105,7 @@ async function run(dir, name) {
     J.rgb = {t};
   }
   const t0 = performance.now();
-  let m = tex(qw, qh, 'RGBA32F'); draw('mosaic', J, [m]);
+  let m = tex(qw, qh, 'RGBA32F'); draw('mosaic', J, [m]);   // full floats up to the highlight rebuild (its clip thresholds)
   if (plan.hl && plan.fw.length === 0) {
     // GpuDevelop: per-block statistics on the GPU, read back, the fill pyramid (RawDevelop.fillField) here
     const b = [0, 1, 2, 3].map(() => tex(plan.gw, plan.gh, 'RGBA32F'));
@@ -119,30 +121,30 @@ async function run(dir, name) {
     const fwT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fw)), fsT = tex(plan.gw * 6, plan.gh, 'R32F', new Float32Array(plan.fs));
     const m2 = tex(qw, qh, 'RGBA32F');
     draw('hlrebuild', J, [m2], {uGW: {i: [plan.gw, plan.gh]}, uBq: {i: [plan.bq]}, uGlob4: {v4: new Float32Array(plan.glob)}}, [['uM', m, 3], ['uFW', fwT, 4], ['uFS', fsT, 5]]);
-    draw('hlrim', J, [m], {}, [['uM', m2, 3]]); del(m2); del(fwT); del(fsT);
+    del(m); m = tex(qw, qh, H4()); draw('hlrim', J, [m], {}, [['uM', m2, 3]]); del(m2); del(fwT); del(fsT);
   }
   let gainT = null, ltmMul = 1;
   if (plan.ltm) {
     const g0 = plan.g; let gl_ = g0; const grid = plan.grid;
     for (let iter = 0; iter < 2; iter++) {
-      const l0 = tex(qw, qh, 'RGBA32F'); draw('ltmlevel0', J, [l0], {uCcm: {m3: plan.ccm}, uGs: gl_ / plan.ratio, uGl: gl_}, [['uM', m, 3]]);
+      const l0 = tex(qw, qh, H4()); draw('ltmlevel0', J, [l0], {uCcm: {m3: plan.ccm}, uGs: gl_ / plan.ratio, uGl: gl_}, [['uM', m, 3]]);
       const pyr = [l0];
       while (pyr[pyr.length - 1].w > 8 && pyr[pyr.length - 1].h > 8) {
         const s = pyr[pyr.length - 1], ow = (s.w + 1) >> 1, oh = (s.h + 1) >> 1;
-        const tmp = tex(ow, s.h, 'RGBA32F'); draw('down', J, [tmp], {uSrcN: {i: [s.w, s.h]}, uDir: {i: [1, 0]}}, [['uSrc', s, 3]]);
-        const d = tex(ow, oh, 'RGBA32F'); draw('down', J, [d], {uSrcN: {i: [tmp.w, tmp.h]}, uDir: {i: [0, 1]}}, [['uSrc', tmp, 3]]);
+        const tmp = tex(ow, s.h, H4()); draw('down', J, [tmp], {uSrcN: {i: [s.w, s.h]}, uDir: {i: [1, 0]}}, [['uSrc', s, 3]]);
+        const d = tex(ow, oh, H4()); draw('down', J, [d], {uSrcN: {i: [tmp.w, tmp.h]}, uDir: {i: [0, 1]}}, [['uSrc', tmp, 3]]);
         del(tmp); pyr.push(d);
       }
       const top = pyr.length - 1;
-      let acc = tex(pyr[top].w, pyr[top].h, 'R32F'); draw('ltmcollapse', J, [acc], {uTop: {i: [1]}}, [['uFine', pyr[top], 3], ['uCoarse', pyr[top], 4], ['uPrev', pyr[top], 5]]);
+      let acc = tex(pyr[top].w, pyr[top].h, H1()); draw('ltmcollapse', J, [acc], {uTop: {i: [1]}}, [['uFine', pyr[top], 3], ['uCoarse', pyr[top], 4], ['uPrev', pyr[top], 5]]);
       for (let l = top - 1; l >= 0; l--) {
-        const nx = tex(pyr[l].w, pyr[l].h, 'R32F');
+        const nx = tex(pyr[l].w, pyr[l].h, H1());
         draw('ltmcollapse', J, [nx], {uCoarseN: {i: [pyr[l + 1].w, pyr[l + 1].h]}, uTop: {i: [0]}}, [['uFine', pyr[l], 3], ['uCoarse', pyr[l + 1], 4], ['uPrev', acc, 5]]);
         del(acc); acc = nx;
       }
       for (let k = 1; k < pyr.length; k++) del(pyr[k]);
       del(gainT);
-      const gT = tex(qw, qh, 'RG32F'); draw('ltmgain', J, [gT], {uGl: gl_, uRatio: plan.ratio}, [['uFused', acc, 3], ['uLevel0', l0, 4]]);
+      const gT = tex(qw, qh, H2()); draw('ltmgain', J, [gT], {uGl: gl_, uRatio: plan.ratio}, [['uFused', acc, 3], ['uLevel0', l0, 4]]);
       del(acc); del(l0); gainT = gT;
       if (iter === 1) break;
       const [gx0, gy0, st, nx, ny] = grid;
@@ -159,22 +161,23 @@ async function run(dir, name) {
     }
     ltmMul = gl_ / g0;
   }
-  const dir2 = tex(qw, qh, 'RG32F'); draw('chdir', J, [dir2], {uNoise: plan.noise}, [['uM', m, 3]]);
-  let c = tex(qw, qh, 'RGBA32F'); const gpl = tex(qw, qh, 'RGBA32F');
+  const dir2 = tex(qw, qh, H2()); draw('chdir', J, [dir2], {uNoise: plan.noise}, [['uM', m, 3]]);
+  let c = tex(qw, qh, H4()); const gpl = tex(qw, qh, H4());
   draw('chgreen', J, [c, gpl], {uMerged: {i: [plan.merged ? 1 : 0]}, uCe: plan.ce}, [['uM', m, 3], ['uDir', dir2, 4]]);
   del(dir2); del(m);
-  let c2 = tex(qw, qh, 'RGBA32F'); draw('median', J, [c2], {}, [['uC', c, 3]]); [c, c2] = [c2, c];
+  let c2 = tex(qw, qh, H4()); draw('median', J, [c2], {}, [['uC', c, 3]]); [c, c2] = [c2, c];
   if (plan.denoise > 0) {
     const kc0 = 1 / (3 * 3 * plan.denoise * plan.denoise);
     for (let lv = 0; lv < 5; lv++) { draw('atrous', J, [c2], {uS: {i: [1 << lv]}, uNoise: plan.noise, uCe: plan.ce, uKy: 1 / 9, uKc: kc0 * (1 << lv)}, [['uC', c, 3]]); [c, c2] = [c2, c]; }
   }
-  // output in one strip (the harness has the memory); RGBA8 read back; framed as GpuDevelop does (window.CROP / ORIENT)
+  // output, framed as GpuDevelop does (window.CROP / ORIENT); read back as the 8-bit look (develop/box over 1x1 pixels)
   const crop = window.CROP || 1, rot = window.ORIENT || 0;
   const cw = crop > 1.01 ? Math.trunc(w / crop) : w, chh = crop > 1.01 ? Math.trunc(h / crop) : h, cx0 = (w - cw) >> 1, cy0 = (h - chh) >> 1;
   const OW = rot === 90 || rot === 270 ? chh : cw, OH = rot === 90 || rot === 270 ? cw : chh;
   const o8 = tex(OW, OH, 'RGBA8'), o16 = tex(OW, OH, 'RGBA16F');
-  draw('final', J, [o8, o16], {uLtm: {i: [gainT ? 1 : 0]}, uLtmMul: ltmMul, uCcm: {m3: plan.ccm}, uExpG: plan.g, uNoise: plan.noise, uCe: plan.ce, uWT: plan.wT, uY0: {i: [0]}, uOrient: {i: [rot]}, uCropOrg: {i: [cx0, cy0]}, uCropN: {i: [cw, chh]}},
+  draw('final', J, [o16], {uLtm: {i: [gainT ? 1 : 0]}, uLtmMul: ltmMul, uCcm: {m3: plan.ccm}, uExpG: plan.g, uNoise: plan.noise, uCe: plan.ce, uOrient: {i: [rot]}, uCropOrg: {i: [cx0, cy0]}, uCropN: {i: [cw, chh]}},
     [['uG', gpl, 3], ['uC', c, 4], ['uGain', gainT || gpl, 5]]);
+  draw('box', J, [o8], {uF: {i: [1]}, uWT: plan.wT}, [['uPic', o16, 3]]);
   gl.readBuffer(gl.COLOR_ATTACHMENT0);
   const out = new Uint8Array(OW * OH * 4); gl.readPixels(0, 0, OW, OH, gl.RGBA, gl.UNSIGNED_BYTE, out);
   // the CPU develop cropped and turned like CameraActivity.framed (Bitmap crop, then postRotate)

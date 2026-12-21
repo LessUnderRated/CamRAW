@@ -1368,7 +1368,7 @@ class CameraActivity : Activity() {
             configureFor(zoom)
             return
         }
-        Shared.meterShot = null; Shared.devShot = null
+        Shared.dropShot()
         if (burstSession) { takeBurst(); return }
         if (rawSession) { if (hdrLike) waitSteady { takeRaw(true) } else takeRaw(false); return }
         val d = device ?: return; val s = session ?: return; val r = jpegReader ?: return
@@ -1468,12 +1468,10 @@ class CameraActivity : Activity() {
                         val rot = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, android.graphics.Matrix().apply { postRotate(sensorOrientation.toFloat()) }, true)
                         bmp.recycle(); bmp = rot
                     }
-                    val f = File(cacheDir, "capture" + LosslessImage.EXT); LosslessImage.write(f, bmp)
                     val brk = if (res.shortUsed > 0) String.format(Locale.US, " + %d bracket (x%.1f)", res.shortUsed, res.ratio)
                         else if (!manual) " · no bracket: manual exposure unavailable" else String.format(Locale.US, " · no bracket (clip %.1f%%)", clip * 100)
-                    pend.complete(Shared.Pending(Uri.fromFile(f), false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
+                    pend.complete(Shared.Pending(bmp, 1f, false, "Merged ${res.used} frames$brk in ${res.ms} ms"))
                     AppLog.log(this, String.format(Locale.US, "HDR+ merged %d + %d bracket · ref %d · measured ratio x%.2f · %d ms · %dx%d", res.used, res.shortUsed, res.ref, res.ratio, res.ms, res.w, res.h))
-                    bmp.recycle()
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "HDR+ merge failed"); toast("Merge failed: ${t.message}"); pend.complete(null)
                 } finally { ui.post { burstBusy = false } }
@@ -1761,8 +1759,13 @@ class CameraActivity : Activity() {
         var hb: HdrBurst? = null; var hbGot = 0; var hbMeta: RawDevelop.Input? = null; var hbRes: TotalCaptureResult? = null
         var imgIdx = 0; var aeTs = 0L
         val hbDone = java.util.concurrent.atomic.AtomicBoolean(false)
+        // the phone's JPEG at a quarter of its size, decoded once, off the capture's way (in HDR beside the merge): its median
+        // brightness sets the exposure, its colours the colour match, its look the phone look
+        var small: java.util.concurrent.CompletableFuture<SmallJpeg>? = null
+        fun smallJpeg(jb: ByteArray) = small ?: java.util.concurrent.CompletableFuture.supplyAsync { SmallJpeg.of(jb) }.also { small = it }
         fun openEarly() {
             val jb = jpeg ?: return
+            smallJpeg(jb)
             if (earlyPend != null) return
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend; earlyPend = pend
             val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
@@ -1789,7 +1792,7 @@ class CameraActivity : Activity() {
          */
         fun finish(inp: RawDevelop.Input, u: Float, rres: TotalCaptureResult?, tag: String = "RAW") {
             val jb = jpeg ?: return
-            if (!done.compareAndSet(false, true)) return
+            if (!done.compareAndSet(false, true)) { inp.merged?.close(); return }
             try { stopReaders() } catch (_: Throwable) {}            // HDR: the camera may already be closed
             val early = earlyPend
             val pend = early ?: java.util.concurrent.CompletableFuture<Shared.Pending?>().also { Shared.pending = it }
@@ -1809,32 +1812,33 @@ class CameraActivity : Activity() {
                 return try {
                     RawDevelop().use { d ->
                         val a = d.stats(inp, crop); val b = d.stats(m0, crop)
-                        val ra = ArrayList<Float>(); val rb = ArrayList<Float>()
-                        for (i in 0 until minOf(a.size, b.size) / 3) {
+                        val nq = minOf(a.size, b.size) / 3; val ra = FloatArray(nq); val rb = FloatArray(nq); var k = 0
+                        for (i in 0 until nq) {
                             val g = b[i * 3 + 1]
-                            if (g > 0.003f && maxOf(b[i * 3], g, b[i * 3 + 2]) < 0.9f) { ra += a[i * 3 + 1]; rb += g }
+                            if (g > 0.003f && maxOf(b[i * 3], g, b[i * 3 + 2]) < 0.9f) { ra[k] = a[i * 3 + 1]; rb[k++] = g }
                         }
-                        if (ra.size < 50) Float.NaN else base - kotlin.math.log2(ra.sorted()[ra.size / 2] / rb.sorted()[rb.size / 2])
+                        ra.sort(0, k); rb.sort(0, k)
+                        if (k < 50) Float.NaN else base - kotlin.math.log2(ra[k / 2] / rb[k / 2])
                     }
                 } catch (_: Throwable) { Float.NaN }
             }
             Thread {
+                var prep: java.util.concurrent.Future<GpuDevelop>? = null; var kept = false
                 try {
                     val t0 = System.currentTimeMillis()
+                    val sj = smallJpeg(jb)
+                    // the GPU does the develop's first half - all that no exposure or colour changes - while the CPU measures the
+                    // exposure and colours (very large sensors: CPU develop, in superpixels)
+                    if (inp.w * inp.h <= 20_000_000) prep = Gpu.submit { c -> RawDevelop().use { d -> GpuDevelop(c, inp, d.plan(inp, 0f, crop = crop, gpuStats = true)) } }
                     val evCap = captureEv()
                     if (meter.saveDng && rres != null) try { AppLog.log(this, "RAW saved " + saveMeteredDng(inp, meta(rres), rch, shotMeter, evCap)) } catch (t: Throwable) { AppLog.log(this, "DNG save failed: ${t.message}") }
-                    // the phone's JPEG of this frame, small: its median brightness sets the exposure, its colours the colour match
-                    val jb0 = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 8 })
-                    val jw = jb0.width; val jh = jb0.height
-                    val px = IntArray(jw * jh); jb0.getPixels(px, 0, jw, 0, 0, jw, jh); jb0.recycle()
-                    val target = px.map { 0.2126f * ((it shr 16) and 255) + 0.7152f * ((it shr 8) and 255) + 0.0722f * (it and 255) }.sorted()[px.size / 2] / 255f
-                    val decT = FloatArray(256) { RawDevelop.dec(it / 255f) }
-                    val jlin = FloatArray(jw * jh * 3).also { a -> for (i in px.indices) { a[i * 3] = decT[(px[i] shr 16) and 255]; a[i * 3 + 1] = decT[(px[i] shr 8) and 255]; a[i * 3 + 2] = decT[px[i] and 255] } }
+                    val j = sj.get(); val target = j.median
                     // the HAL turns the JPEG's pixels by JPEG_ORIENTATION, or only tags it: a landscape JPEG was not turned
-                    val jrot = if ((sensorOrientation == 90 || sensorOrientation == 270) && jw > jh) 0 else sensorOrientation
-                    var matchInv: FloatArray? = null
+                    val jrot = if ((sensorOrientation == 90 || sensorOrientation == 270) && j.w > j.h) 0 else sensorOrientation
+                    var matchInv: FloatArray? = null; var phone: PhoneLook.Map? = null
+                    val rotJ = ((sensorOrientation - jrot) % 360 + 360) % 360
                     val out = RawDevelop().use { dev ->
-                        val cm = try { dev.matchColour(inp, crop, jlin, jw, jh, jrot) } catch (t: Throwable) { RawDevelop.ColourMatch(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), "colour match failed: ${t.message}") }
+                        val cm = try { dev.matchColour(inp, crop, j.linear(), j.w / 2, j.h / 2, jrot) } catch (t: Throwable) { RawDevelop.ColourMatch(floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f), "colour match failed: ${t.message}") }
                         AppLog.log(this, "RAW " + cm.info)
                         matchInv = RawDevelop.inverse3(cm.m)
                         val inpC = dev.withMatrix(inp, cm.m)
@@ -1846,20 +1850,39 @@ class CameraActivity : Activity() {
                             shotMeter.mode.label, shotMeter.evRender, evCap, shotMeter.yTarget, if (shotMeter.calMeasured) "" else " (uncalibrated)", meterEv))
                         val ev = meterEv ?: dev.solveExposure(st, FilmSim.cpu(this, FilmSim.PROVIA, true), target)
                         val wp = dev.whitePoint(st, ev)
-                        // HDR+ only: its exposure is set after the shot by developing the RAW again (the editor); the other modes
-                        // change exposure on the finished picture, at once
-                        if (tag.startsWith("HDR+")) Shared.devShot = Shared.DevShot(inpC, ev, st, sensorOrientation, crop)
-                        // GPU develop (GpuDevelop: the same develop as fragment passes, ~20x faster); the CPU develop if the
-                        // GPU can't (no float render targets, a driver error) or for very large sensors (superpixel mode)
-                        val gpu = if (inpC.w * inpC.h <= 20_000_000) try {
-                            GpuDevelop { n -> assets.open("shaders/$n").bufferedReader().readText() }.use { g -> g.develop(inpC, dev.plan(inpC, ev, white = wp, crop = crop, gpuStats = true), hdr = true, orient = sensorOrientation, crop = crop) }
-                        } catch (t: Throwable) { AppLog.log(this, "GPU develop failed ($t) - CPU develop instead"); null } else null
+                        var cpuIn: RawDevelop.Input? = null; var shot: GpuDevelop? = null
+                        val gpu = prep?.let { pr -> try {
+                            val g = pr.get(); val inv = PhoneLook.proviaInverse(this); val cells = j.cells(rotJ)
+                            val o = Gpu.run { c ->
+                                g.render(dev.replan(g.plan, ev, wp, ccm = inpC.ccm), sensorOrientation, crop)
+                                // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab), from the
+                                // picture where it is
+                                try {
+                                    val t1 = System.currentTimeMillis(); val cl = g.grid(PhoneLook.cell(g.size.first, g.size.second))
+                                    try { phone = GpuLook(c).build(cl, cells.a, cells.w, cells.h, inv) } finally { c.del(cl) }
+                                    AppLog.log(this, "RAW " + (phone?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
+                                } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}") }
+                                g.read().also { g.dropPicture() }
+                            }
+                            shot = g; o
+                        } catch (t: Throwable) {
+                            AppLog.log(this, "GPU develop failed (${(t as? java.util.concurrent.ExecutionException)?.cause ?: t}) - CPU develop instead")
+                            cpuIn = inpC.onCpu()            // the merged colours out of the GPU, if they can still be had
+                            Gpu.reset(); null
+                        } }
+                        // HDR+ only: its exposure is set after the shot by developing the RAW again (the editor), from the half
+                        // that is done; the other modes change exposure on the finished picture, at once
+                        if (tag.startsWith("HDR+")) {
+                            Shared.devShot = Shared.DevShot((cpuIn ?: inpC).mosaicOnly(), ev, st, sensorOrientation, crop).also { it.gpu = shot }
+                            kept = shot != null
+                        }
+                        inp.merged?.close()
                         // the half-float copy needs ~100 MB of native memory more: if memory runs out, the 8-bit develop
-                        gpu ?: try { dev.develop(inpC, ev, white = wp, crop = crop, hdr = true) }
+                        gpu ?: (cpuIn ?: inpC).let { ci -> try { dev.develop(ci, ev, white = wp, crop = crop, hdr = true) }
                         catch (e: OutOfMemoryError) {
                             AppLog.log(this, "RAW develop: out of memory with the half-float copy - 8-bit develop instead"); System.gc()
-                            dev.develop(inpC, ev, white = wp, crop = crop, hdr = false)
-                        }
+                            dev.develop(ci, ev, white = wp, crop = crop, hdr = false)
+                        } }
                     }
                     // the half-float develop (highlights above white kept) when there is one, else the 8-bit
                     fun framed(src: Bitmap): Bitmap {
@@ -1876,28 +1899,17 @@ class CameraActivity : Activity() {
                     }
                     // (the GPU develop writes it cropped and upright already: no bitmaps to crop and turn here)
                     fun fr(b: Bitmap) = if (out.upright) b else framed(b)
-                    var bmp = fr(out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
-                    // the 8-bit develop (through its shoulder) for the phone-look match: it compares pictures as displayed
-                    val sdr8 = if (out.f16 != null) fr(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
-                    // PHONE LOOK: the phone JPEG's large-scale look, registered to the develop (editor COLOR tab)
-                    val phone = try {
+                    val bmp = fr(out.f16?.let { val b = LosslessImage.f16Bitmap(out.w, out.h, it); NativeMem.free(it); b } ?: Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888))
+                    // (the CPU develop: the phone look from its 8-bit picture, on the CPU too)
+                    if (!out.upright) try {
                         val t1 = System.currentTimeMillis()
-                        val dv = sdr8; val fd = maxOf(1, (maxOf(dv.width, dv.height) + 383) / 384)
-                        val dev = PhoneLook.boxDown({ x, y, w, h, o -> dv.getPixels(o, 0, w, x, y, w, h) }, dv.width, dv.height, fd)
-                        var jbm = BitmapFactory.decodeByteArray(jb, 0, jb.size, BitmapFactory.Options().apply { inSampleSize = 4 })
-                        val rotJ = ((sensorOrientation - jrot) % 360 + 360) % 360
-                        if (rotJ != 0) { val r = Bitmap.createBitmap(jbm, 0, 0, jbm.width, jbm.height, android.graphics.Matrix().apply { postRotate(rotJ.toFloat()) }, true); jbm.recycle(); jbm = r }
-                        val jm = jbm; val fjp = maxOf(1, (maxOf(jm.width, jm.height) + 383) / 384)
-                        val jpg = PhoneLook.boxDown({ x, y, w, h, o -> jm.getPixels(o, 0, w, x, y, w, h) }, jm.width, jm.height, fjp)
-                        val m = PhoneLook.build(dev, dv.width / fd, dv.height / fd, jpg, jm.width / fjp, jm.height / fjp,
-                            PhoneLook.proviaInverse(this))
-                        jm.recycle()
-                        AppLog.log(this, "RAW " + (m?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
-                        m
-                    } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}"); null }
-                    // lossless to the editor (was a JPEG at 97, then saved as JPEG again: two lossy passes)
-                    val f = File(cacheDir, "capture_lin" + LosslessImage.EXT); LosslessImage.write(f, bmp, out.whiteT); bmp.recycle()
-                    if (sdr8 !== bmp) sdr8.recycle()
+                        val dv = if (out.f16 != null) fr(Bitmap.createBitmap(out.argb, out.w, out.h, Bitmap.Config.ARGB_8888)) else bmp
+                        val fd = PhoneLook.cell(dv.width, dv.height); val cells = j.cells(rotJ)
+                        val dc = PhoneLook.boxDown({ x, y, w, h, o -> dv.getPixels(o, 0, w, x, y, w, h) }, dv.width, dv.height, fd)
+                        phone = PhoneLook.build(dc, dv.width / fd, dv.height / fd, cells.a, cells.w, cells.h, PhoneLook.proviaInverse(this))
+                        if (dv !== bmp) dv.recycle()
+                        AppLog.log(this, "RAW " + (phone?.info ?: "phone look: JPEG did not line up with the develop") + " · ${System.currentTimeMillis() - t1} ms")
+                    } catch (t: Throwable) { AppLog.log(this, "RAW phone look failed: ${t.message}") }
                     val hl = (if (u > 1.2f) String.format(Locale.US, " · shot %.1f EV under for the highlights", -kotlin.math.log2(u)) else "") +
                         (shotMeter?.takeIf { meter.rawFromMeter && !evCap.isNaN() }?.let { String.format(Locale.US, " · metered %s EV %.1f", it.mode.label, it.evRender) } ?: "")
                     // every RAW-based shot keeps its light map, for metering in the editor afterwards. A fast HDR merge is read
@@ -1912,14 +1924,18 @@ class CameraActivity : Activity() {
                                 evData, LightMeter.read(g, LightMeter.Mode.MATRIX).ev, out.ev, g.yTarget))
                         }
                     } catch (t: Throwable) { AppLog.log(this, "No light map for this shot (${t.message})") }
-                    pend.complete(Shared.Pending(Uri.fromFile(f), true,
+                    pend.complete(Shared.Pending(bmp, out.whiteT, true,
                         String.format(Locale.US, "%s %dx%d · %+.1f EV%s · %d ms", tag, out.w, out.h, out.ev, hl, System.currentTimeMillis() - t0), matchInv, phone))
                     AppLog.log(this, String.format(Locale.US, "RAW developed %dx%d · target median %.3f · EV %+.2f · frame x%.2f under AE · zoom crop %.2f · %d ms · %s",
                         out.w, out.h, target, out.ev, u, crop, System.currentTimeMillis() - t0, out.info))
                     try { RawDevelop().use { AppLog.log(this, "RAW colour probe (linear sRGB, before exposure) · " + it.colourProbe(inp, crop)) } } catch (_: Throwable) {}
                 } catch (t: Throwable) {
                     CrashLog.record(this, t, "RAW develop failed"); toast("RAW develop failed — keeping JPEG"); pend.complete(null)
-                } finally { ui.post { burstBusy = false } }
+                } finally {
+                    ui.post { burstBusy = false }
+                    inp.merged?.close()
+                    if (!kept) prep?.let { p -> try { p.get().close() } catch (_: Throwable) {} }
+                }
             }.start()
         }
         /** HDR: the merged burst, developed like a single RAW frame (merge worker thread). */
@@ -2109,7 +2125,7 @@ class CameraActivity : Activity() {
             val black = rch.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)?.let { bp -> FloatArray(4) { bp.getOffsetForIndex(it and 1, it shr 1).toFloat() } } ?: FloatArray(4) { 64f }
             val white = (rch.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023).toFloat()
             val sync = gyroSync(rch)
-            hb = HdrBurst(this, p.frames + 1, rr.width, rr.height, rch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0, black, white,
+            hb = HdrBurst(p.frames + 1, rr.width, rr.height, rch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT) ?: 0, black, white,
                 if (sync) gyro else null, if (sync) geomOf(rch, rr.width) else null, p.u, { AppLog.log(this, it) }, p.bracket, p.nShort)
             AppLog.log(this, p.note + (if (sync) "" else " · gyroscope not synchronised with the camera clock") +
                 " · settings applied " + when (val l = rch.get(CameraCharacteristics.SYNC_MAX_LATENCY)) { 0 -> "per frame"; null, -1 -> "after an unknown number of frames"; else -> "within $l frames" })
@@ -2407,7 +2423,7 @@ class CameraActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == 7 && resultCode == RESULT_OK) data?.data?.let {
-            Shared.meterShot = null; Shared.devShot = null
+            Shared.dropShot()
             Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0); openEditor(it, 0f, null, true)
         }
     }

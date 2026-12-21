@@ -13,8 +13,7 @@ uniform float uFilterVeil;       // FILTER veiling glare, share of the mean scen
 uniform float uGhostBlur;        // ghost defocus radius in frame px: 2 x CoC at infinity
 uniform float uHood;             // 1 hood on, 0 off
 uniform float uWhiteT;          // RAW: the develop's shoulder white (RawDevelop.Output.whiteT, t-space); 1 = identity up to white
-uniform float uGainOut;         // 1: write the Ultra HDR gain map (log2 of HDR / SDR over log2 uHdrMax) instead of the picture;
-                                // 2: the picture undithered (RGBA16F target, 10-bit HEIC) with the linear HDR / SDR ratio in alpha
+uniform float uGainOut;         // 2: the picture undithered (RGBA16F target, 10-bit HEIC) with the linear HDR / SDR ratio in alpha
 uniform float uHdrMax;          // largest HDR / SDR ratio in the gain map
 uniform float uLightGain;        // clipped point light energy - 1, from HIGHLIGHTS (72 x highlights, as prep.frag)
 uniform sampler2D uGlowA, uGlowB;   // the frame blurred on the 360 px soft buffers: sigma 1% and 2.5% of the long side
@@ -68,7 +67,8 @@ uniform float uNoiseC;       // chroma grain sd
 uniform float uSrcPx;        // source pixels per output pixel
 uniform vec2 uGrainArea;     // correlation area (px^2) of the luma / chroma grain
 uniform float uNoiseAmt;     // 0 = off
-out vec4 o;
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 oGain;   // Ultra HDR gain map: log2 of HDR / SDR over log2 uHdrMax (kept only where a second target is bound)
 // Crop rendering (effect infograph): this target is the part uFrame (x, y, w, h in frame uv) of the frame, whose full
 // size at this pixel density is uFrameRes. Unset (0): the target is the whole frame.
 uniform vec4 uFrame;
@@ -463,10 +463,7 @@ void main() {
     // ULTRA HDR gain map: how much brighter than the SDR picture the scene is here (highlights the shoulder
     // compressed, boosted lights, bloom, flare), log-encoded 0..1 over 1..uHdrMax (Gainmap ratioMin 1, gamma 1)
     float gain = clamp(lumaL(max(col, vec3(0.0))) / max(lumaL(sdr), 1e-4), 1.0, uHdrMax);
-    if (uGainOut > 0.5 && uGainOut < 1.5) {
-        o = vec4(vec3(log2(gain) / log2(uHdrMax)), 1.0);
-        return;
-    }
+    oGain = vec4(log2(gain) / log2(max(uHdrMax, 1.001)));
     vec3 s;
     if (uAbs > 0.5) {
         s = addGrain(toSrgb(sdr), keep);                    // the develop's shoulder (the LUT takes 0..1)

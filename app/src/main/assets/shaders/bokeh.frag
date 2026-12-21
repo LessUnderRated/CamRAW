@@ -8,6 +8,7 @@
 precision highp float;
 uniform sampler2D uSrc;      // rgb linear, a = signed CoC px  (mipmapped: colour is read at the tap's footprint)
 uniform sampler2D uTileMax;  // dilated max |CoC|
+uniform sampler2D uArea;     // the disc's area share over the field (this file built with AREA_MAP): r in front of focus, g behind
 uniform vec2 uRes;
 uniform int uTaps;
 uniform float uSeed;
@@ -38,7 +39,6 @@ vec4 frameRect() { return uFrame.z > 0.0 ? uFrame : vec4(0.0, 0.0, 1.0, 1.0); }
 vec2 frameRes() { return uFrameRes.x > 0.0 ? uFrameRes : uRes; }
 vec2 toFrame(vec2 uv) { vec4 F = frameRect(); return F.xy + uv * F.zw; }
 
-const float GA = 2.39996323;
 const float PI = 3.14159265;
 
 float hash(vec2 p) {
@@ -100,6 +100,30 @@ float shapeR(vec2 u, vec2 q, float c) {
     return max(r, 0.05);
 }
 
+// AREA of the disc shape (pupil polygon / swirl / astigmatism / squeeze, cut by the cat's-eye rims) as a share of the
+// circle, at field position q0 (taps lie within the blur radius of it): a disc's light is spread over its real area, so a
+// clipped, bladed or squeezed disc isn't under-weighted (foreground coverage read low: 0.5 for a 2x squeeze or a deep
+// cat's eye). A 10 x 10 grid over the unit square.
+float areaShare(vec2 q0, float c) {
+    float inA = 0.0;
+    for (int gy = 0; gy < 10; gy++) for (int gx = 0; gx < 10; gx++) {
+        vec2 p = (vec2(float(gx), float(gy)) + 0.5) / 5.0 - 1.0;
+        float pl = length(p);
+        vec2 pu = pl > 1e-4 ? p / pl : vec2(1.0, 0.0);
+        if (pl <= shapeR(pu, q0, c) && catSd(p, q0) <= 0.0) inA += 1.0;
+    }
+    return max(inA / (100.0 * PI / 4.0), 0.05);
+}
+
+#ifdef AREA_MAP
+// without astigmatism the share depends only on where in the field a pixel is and on its side of focus: drawn once into a
+// small map, where the gather used to work it out again for every pixel (as much arithmetic as 60 of its taps)
+void main() {
+    vec2 FR = frameRes();
+    vec2 q0 = (toFrame(gl_FragCoord.xy / uRes) * 2.0 - 1.0) * vec2(FR.x / FR.y, 1.0) / length(vec2(FR.x / FR.y, 1.0));
+    o = vec4(areaShare(q0, -1.0), areaShare(q0, 1.0), 0.0, 1.0);
+}
+#else
 void main() {
     vec2 uv = gl_FragCoord.xy / uRes;
     vec4 cen = texelFetch(uSrc, ivec2(gl_FragCoord.xy), 0);
@@ -123,36 +147,30 @@ void main() {
     ivec2 lim = ivec2(uRes) - 1;
     vec3 kc = vec3(-0.5, 1.0, -0.5) * uDisp;
 
-    // AREA of the disc shape (pupil polygon / swirl / astigmatism / squeeze, cut by the cat's-eye rims) as a share of the
-    // circle, at this pixel's field position (taps lie within the blur radius of it): a disc's light is spread over its
-    // real area, so a clipped, bladed or squeezed disc isn't under-weighted (foreground coverage read low: 0.5 for a 2x
-    // squeeze or a deep cat's eye). A 10 x 10 grid over the unit square.
-    vec2 q0 = (toFrame(uv) * 2.0 - 1.0) * fieldScale;
-    float inA = 0.0;
-    for (int gy = 0; gy < 10; gy++) for (int gx = 0; gx < 10; gx++) {
-        vec2 p = (vec2(float(gx), float(gy)) + 0.5) / 5.0 - 1.0;
-        float pl = length(p);
-        vec2 pu = pl > 1e-4 ? p / pl : vec2(1.0, 0.0);
-        if (pl <= shapeR(pu, q0, cp) && catSd(p, q0) <= 0.0) inA += 1.0;
-    }
-    float areaF = max(inA / (100.0 * PI / 4.0), 0.05);
+    // the share of the circle the disc shape covers here. With astigmatism it depends on the blur itself: worked out per pixel
+    float areaF = uAstigPx > 0.0 ? areaShare((toFrame(uv) * 2.0 - 1.0) * fieldScale, cp)
+                                 : (cp < 0.0 ? texture(uArea, uv).r : texture(uArea, uv).g);
+    // no disc reaches farther than this many of its own radii (astigmatism stretches it, everything else cuts into it)
+    float reach = uAstigPx > 0.0 ? 3.0 : 1.0;
+    // the spiral's direction, turned by the golden angle from tap to tap (a sine and a cosine per tap otherwise)
+    vec2 dir = vec2(cos(rot), sin(rot));
+    const mat2 turn = mat2(-0.73736888, 0.67549029, -0.67549029, -0.73736888);
 
     for (int i = 0; i <= uTaps; i++) {
         vec2 off = vec2(0.0);
         if (i > 0) {
             float rr = sqrt((float(i) - 0.5) / float(uTaps)) * R;
-            float th = float(i) * GA + rot;
-            off = rr * vec2(cos(th), sin(th));
+            dir = turn * dir;
+            off = rr * dir;
         }
         vec2 suv = uv + off / uRes;
         float c = texelFetch(uSrc, clamp(ivec2(suv * uRes), ivec2(0), lim), 0).a;
-        // Pre-filter only as much as this sample's OWN blur allows: sharp samples (and the centre pixel)
-        // read full detail; strongly defocused ones read the footprint-averaged colour.
-        // (the centre tap too: a defocused light read at full detail at its own spot left a bright speck in its disc)
-        float tl = clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
-        vec4 s = vec4(textureLod(uSrc, suv, tl).rgb, c);
-        float kl = gA / (gA + exp2(2.0 * tl) - 1.0);        // a mip texel averages 4^tl pixels
         float d = length(off);
+        // most taps land on something whose own disc stops short of this pixel, or is hidden behind it: nothing to add,
+        // so neither its shape nor its colour is worked out
+        if (d > max(abs(c) + abs(uDisp), 0.5) * reach + 0.5) continue;
+        float vis = c > cp + 1.0 ? clamp(abs(cp) - d + 1.0, 0.0, 1.0) : 1.0;
+        if (vis <= 0.0) continue;
         vec2 u = d > 1e-4 ? -off / d : vec2(1.0, 0.0);
         vec2 q = (toFrame(suv) * 2.0 - 1.0) * fieldScale;
         float sr = shapeR(u, q, c);
@@ -163,29 +181,37 @@ void main() {
         vec2 pv = u * d;                                                   // source -> this pixel, px
         vec3 sdC = vec3(catSd(pv / rc.r, q) * rc.r, catSd(pv / rc.g, q) * rc.g, catSd(pv / rc.b, q) * rc.b);
         vec3 cov = clamp(edge - d + 0.5, 0.0, 1.0) * clamp(0.5 - sdC, 0.0, 1.0);
-        vec3 rn = clamp(d / edge, 0.0, 1.0);
+        if (max(cov.r, max(cov.g, cov.b)) <= 0.0) continue;
+        // Pre-filter only as much as this sample's OWN blur allows: sharp samples (and the centre pixel)
+        // read full detail; strongly defocused ones read the footprint-averaged colour.
+        // (the centre tap too: a defocused light read at full detail at its own spot left a bright speck in its disc)
+        float tl = clamp(log2(max(min(sqrt(tapArea), abs(c) * 0.7), 1.0)) - 0.5, 0.0, lod);
+        vec4 s = vec4(textureLod(uSrc, suv, tl).rgb, c);
+        float kl = gA / (gA + exp2(2.0 * tl) - 1.0);        // a mip texel averages 4^tl pixels
         float big = smoothstep(2.0, 6.0, abs(c));
-        // Spherical aberration (CLN35 p.36-39): on one side of focus a thin bright ring at the rim (flat inside), on the
-        // other a disc fading to its edge; both weaker the larger the blur. + = rim behind focus (over-corrected).
-        float sa = uRim * sign(c) * big / (1.0 + abs(c) / max(uSaC0, 1.0));
-        // the caustic ring widens with the aberration: thin for a slight rim, a broad bright band on soap-bubble lenses
-        // (Trioplan: rim ~2.2x the inside over ~10-15% of the radius, 35mmc / phillipreeve samples)
-        float rimW = 0.0064 * (1.0 + 4.0 * max(abs(uRim) - 0.5, 0.0));
-        vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / rimW);
-        vec3 prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
-        prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
-        // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
-        // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
-        // (OpticalLimits disc fields)
-        vec3 cutW = sdC / max(rc, vec3(1.0));                               // distance to the cut, share of the radius
-        // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
-        // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
-        prof *= 1.0 + 0.9 * big * exp(-cutW * cutW / 0.004) * step(cutW, vec3(0.0));
-        // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
-        // reads its light pre-averaged over ~0.06 R, which erased finer rings (9.5 per radius measured +-0.9%). Amplitude
-        // set so the rendered disc measures ~2.7% rms / 10% p-p at full strength, as real onion-ring discs do
-        prof *= 1.0 + uOnion * 0.10 * big * sin(rn * 40.0 + 1.7 * sin(rn * 15.0));
-        prof *= exp(-uApodA * big * rn * rn * rn * rn);                      // apodization (radial ND)
+        vec3 prof = vec3(1.0);
+        if (big > 0.0) {                                                   // a disc of a couple of pixels has no structure
+            vec3 rn = clamp(d / edge, 0.0, 1.0);
+            // Spherical aberration (CLN35 p.36-39): on one side of focus a thin bright ring at the rim (flat inside), on the
+            // other a disc fading to its edge; both weaker the larger the blur. + = rim behind focus (over-corrected).
+            float sa = uRim * sign(c) * big / (1.0 + abs(c) / max(uSaC0, 1.0));
+            // the caustic ring widens with the aberration: thin for a slight rim, a broad bright band on soap-bubble lenses
+            // (Trioplan: rim ~2.2x the inside over ~10-15% of the radius, 35mmc / phillipreeve samples)
+            float rimW = 0.0064 * (1.0 + 4.0 * max(abs(uRim) - 0.5, 0.0));
+            vec3 ring = exp(-(1.0 - rn) * (1.0 - rn) / rimW);
+            prof = sa > 0.0 ? 1.0 + 2.4 * sa * ring : max(vec3(0.05), 1.0 + 0.85 * sa * rn * rn);
+            prof *= 1.0 + uDiffRim * big * exp(-(1.0 - rn) * (1.0 - rn) / 0.0025);   // diffraction rim, stopped down
+            // the cut edge of a cat's-eye disc is outlined (it is the barrel's rim, focused differently from the stop): a
+            // bright edge on the clipped side only - Nokton 40, Summilux 35, Canon 50/0.95 (phillipreeve), XF corner lemons
+            // (OpticalLimits disc fields)
+            vec3 cutW = sdC / max(rc, vec3(1.0));                               // distance to the cut, share of the radius
+            prof *= 1.0 + 0.9 * big * exp(-cutW * cutW / 0.004) * step(cutW, vec3(0.0));
+            // onion rings: diamond-turning marks on aspherical moulds - concentric, slightly uneven rings. ~6 per radius: a tap
+            // reads its light pre-averaged over ~0.06 R, which erased finer rings (9.5 per radius measured +-0.9%). Amplitude
+            // set so the rendered disc measures ~2.7% rms / 10% p-p at full strength, as real onion-ring discs do
+            prof *= 1.0 + uOnion * 0.10 * big * sin(rn * 40.0 + 1.7 * sin(rn * 15.0));
+            prof *= exp(-uApodA * big * rn * rn * rn * rn);                      // apodization (radial ND)
+        }
         vec3 area = PI * rc * rc * areaF;
         // each spiral tap stands for tapArea pixels, the centre tap for the pixel itself: weighted alike it counted a
         // defocused light twice near its own position (a bright speck in the middle of every disc)
@@ -201,7 +227,6 @@ void main() {
             fgR += w.g * abs(c);
             fgA += w;
         } else {
-            float vis = (c > cp + 1.0) ? clamp(abs(cp) - d + 1.0, 0.0, 1.0) : 1.0;
             bgC += s.rgb * w * vis;
             bgW += w * vis;
             bgK += w.g * w.g * vis * vis * kl;
@@ -230,3 +255,4 @@ void main() {
     float keep = clamp((1.0 - a.g) * (1.0 - a.g) * kb + a.g * a.g * kf, 0.0, 1.0);
     o = vec4(mix(bg, fg, a), keep);
 }
+#endif
