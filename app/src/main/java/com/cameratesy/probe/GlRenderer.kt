@@ -316,7 +316,7 @@ class GlRenderer(private val ctx: Context) {
             "uStepM" to L.stepM, "uMinFocus" to L.minFocus,
             "uMatchInv" to (matchInv ?: IDENTITY3), "uMatchAmt" to (if (matchInv != null) 1f - p.colorMatch.coerceIn(0f, 1f) else 0f),
             "uPhoneAmt" to (if (pd != null) p.phoneLook else 0f), "uPhoneRes" to floatArrayOf((pd?.w ?: 1).toFloat(), (pd?.h ?: 1).toFloat()), "uPhoneCrop" to phoneCrop) + fu)
-        mips(prep)
+        mips(prep, key + "prep")
 
         val tw = ceil(w / 8.0).toInt(); val th = ceil(hh / 8.0).toInt()
         val t1 = target(key + "tile1", tw, th, GL_R16F, GL_NEAREST); val t2 = target(key + "tile2", tw, th, GL_R16F, GL_NEAREST)
@@ -340,9 +340,9 @@ class GlRenderer(private val ctx: Context) {
             val b1 = target("bloom1", bw, bh, GL_RGBA16F, GL_LINEAR_MIPMAP_LINEAR)
             val b2 = target("bloom2", sw, sh, GL_RGBA16F, GL_LINEAR); val b3 = target("bloom3", sw, sh, GL_RGBA16F, GL_LINEAR)
             val bres = floatArrayOf(bw.toFloat(), bh.toFloat()); val sres = floatArrayOf(sw.toFloat(), sh.toFloat())
-            mips(bok)
+            mips(bok, "bokeh")
             pass("bright", b1, listOf("uSrc" to bok, "uSharp" to prep), mapOf("uRes" to bres))
-            mips(b1)
+            mips(b1, "bright")
             val lod = kotlin.math.log2(max(1f, bw.toFloat() / sw))
             pass("blur", b2, listOf("uSrc" to b1), mapOf("uRes" to sres, "uDir" to floatArrayOf(1f, 0f), "uLod" to lod, "uStep" to 1f))
             pass("blur", b3, listOf("uSrc" to b2), mapOf("uRes" to sres, "uDir" to floatArrayOf(0f, 1f), "uLod" to 0f, "uStep" to 1f))
@@ -381,10 +381,11 @@ class GlRenderer(private val ctx: Context) {
      * [base, max], and sampling it would be a feedback loop), so each is made in a scratch texture with [t] limited to
      * the level above, then blitted into place.
      */
-    private fun mips(t: Tex) {
+    private fun mips(t: Tex, use: String) {
         glBindTexture(GL_TEXTURE_2D, t.id); glGenerateMipmap(GL_TEXTURE_2D)
         val sw = max(1, t.w / 2); val sh = max(1, t.h / 2)
-        val scr = target("mipScratch${sw}x$sh", sw, sh, GL_RGBA16F, GL_NEAREST)     // one per size: prep, bokeh and bright pass differ
+        // one per use, replaced when its size changes: one per size piled up with every zoom step (each view has its own)
+        val scr = target("mipScratch_$use", sw, sh, GL_RGBA16F, GL_NEAREST)
         if (mipFb == 0) { val f = IntArray(1); glGenFramebuffers(1, f, 0); mipFb = f[0] }
         val p = progs["mip"]!!
         var w = t.w; var h = t.h; var k = 0

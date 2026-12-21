@@ -200,7 +200,12 @@ class EditorActivity : Activity() {
             measureNoise(bmp)
             rebuild(bmp)
             setPill(p.note)
+            // from here the shot's RAW data can be developed again: a spot tapped while it was still merging applies now
+            // (cropped to the lens' field first, as the tap was made on that picture)
+            try { applyCrop() } catch (t: Throwable) { AppLog.log(this, "Crop after the swap: $t") }
+            merging = false
             applyMetering()
+            if (tapped) ui.post { noteRefresh?.invoke() }
             AppLog.log(this, "Editor swapped in ${p.uri.lastPathSegment} · linear ${p.linear} · ${p.note}")
         } catch (t: Throwable) { setPill("Swap failed: ${t.message}"); AppLog.log(this, "Editor swap failed: ${t.message}") }
         finally { merging = false; ui.post { requestRender(); overlay.invalidate() } }
@@ -586,7 +591,8 @@ class EditorActivity : Activity() {
                     renderInfo(f.bitmap, fullTaps)
                     synchronized(renderLock) { if (generation == gen) ui.post { if (synchronized(renderLock) { generation == gen }) { lastFrame = f.bitmap; hiShown = false; if (!comparing) show(f.bitmap); scheduleDetail(); scheduleHiRes() } } }
                 }
-            } finally {
+            } catch (t: Throwable) { setPill("Render error: ${t.message}") }
+            finally {
                 synchronized(renderLock) { renderRunning = false }
                 synchronized(renderLock) { if (generation != gen) ui.post { requestRender() } }
             }
@@ -605,13 +611,14 @@ class EditorActivity : Activity() {
             try {
                 r.setImage(f)
                 val t0 = System.currentTimeMillis()
-                val out = r.render(l, params.copy(), phoneEq, 384, strips = true).bitmap
+                // the photo, also while the DEPTH tab shows the depth map or its overlay
+                val out = r.render(l, params.copy(view = 0), phoneEq, 384, strips = true).bitmap
                 var note = ""
                 if (fmt == FMT_HEIC_HLG || fmt == FMT_HEIC_SDR) {
                     val heic = try { saveHeic(r, l, out.width, out.height, if (fmt == FMT_HEIC_HLG) Heif10.Tf.HLG else Heif10.Tf.SDR) }
                         catch (t: Throwable) { AppLog.log(this, "10-bit HEIC failed: $t"); setPill("10-bit HEIC failed (${t.message}) — saving Ultra HDR JPEG instead"); null }
                     if (heic != null) {
-                        r.trim(); r.setImage(pv); ui.post { requestRender() }
+                        r.trim(); r.setImage(preview ?: pv); ui.post { requestRender() }
                         AppLog.log(this, "Saved ${out.width}x${out.height} 10-bit HEIC $heic in ${System.currentTimeMillis() - t0} ms")
                         ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved 10-bit HEIC${if (fmt == FMT_HEIC_HLG) " (HLG)" else ""} to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
                         return@onWork
@@ -623,7 +630,7 @@ class EditorActivity : Activity() {
                     val gm = try { r.renderGainmap() } catch (t: Throwable) { AppLog.log(this, "Gain map failed: ${t.message}"); null }
                     if (gm != null) { GlRenderer.withGainmap(out, gm); note = " (Ultra HDR)" } else note = " (nothing over white: plain JPEG)"
                 }
-                r.trim(); r.setImage(pv); ui.post { requestRender() }    // the preview's buffers back (zoom detail needs them)
+                r.trim(); r.setImage(preview ?: pv); ui.post { requestRender() }    // the preview's buffers back (zoom detail needs them)
                 val name = "CamRaw_${l.id}_${System.currentTimeMillis()}.jpg"
                 val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, ContentValues().apply {
                     put(MediaStore.Images.Media.DISPLAY_NAME, name); put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
@@ -634,7 +641,7 @@ class EditorActivity : Activity() {
                 ui.post { spinner.visibility = View.GONE; Toast.makeText(this, "Saved$note to Pictures/CamRaw", Toast.LENGTH_SHORT).show() }
             } catch (t: Throwable) {
                 ui.post { spinner.visibility = View.GONE }; setPill("Save failed: ${t.message}")
-                try { r.trim(); r.setImage(pv) } catch (_: Throwable) {}
+                try { r.trim(); r.setImage(preview ?: pv) } catch (_: Throwable) {}
             }
         }
     }

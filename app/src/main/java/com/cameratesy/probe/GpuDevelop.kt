@@ -97,11 +97,18 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
         glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(target, t); glUniform1i(l, unit)
     }
 
+    /** [outs] on the framebuffer's colour attachments and nothing on the rest: every slot a pass can use (hlblock has 4
+     *  outputs; ES 3 guarantees at least 4), so no earlier pass's target stays attached. */
+    private fun attach(outs: List<Tex>) {
+        check(outs.size <= MAX_OUT) { "${outs.size} render targets" }
+        for (i in 0 until MAX_OUT) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, if (i < outs.size) outs[i].id else 0, 0)
+    }
+
     /** One pass into [outs] (MRT when more than one); [setup] sets the pass's own uniforms and textures (units 3..). */
     private fun draw(name: String, j: Job, outs: List<Tex>, w: Int = outs[0].w, h: Int = outs[0].h, setup: (Int) -> Unit = {}) {
         val p = progs.getValue(name)
         glBindFramebuffer(GL_FRAMEBUFFER, fbo)
-        for (i in 0 until 2) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, if (i < outs.size) outs[i].id else 0, 0)
+        attach(outs)
         glDrawBuffers(outs.size, IntArray(outs.size) { GL_COLOR_ATTACHMENT0 + it }, 0)
         val st = glCheckFramebufferStatus(GL_FRAMEBUFFER)
         check(st == GL_FRAMEBUFFER_COMPLETE) { "develop/$name target incomplete 0x${Integer.toHexString(st)}" }
@@ -176,8 +183,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
             val fld = FloatArray(plan.gw * plan.gh * 12); var n = 0.0; var nb = 0.0
             val rb = ByteBuffer.allocateDirect(plan.gw * plan.gh * 16).order(ByteOrder.nativeOrder())
             for (k in 0 until 4) {
-                glBindFramebuffer(GL_FRAMEBUFFER, fbo)
-                for (i in 0 until 2) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + i, GL_TEXTURE_2D, if (i == 0) b[k].id else 0, 0)
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo); attach(listOf(b[k]))
                 glReadBuffer(GL_COLOR_ATTACHMENT0); rb.position(0)
                 glReadPixels(0, 0, plan.gw, plan.gh, GL_RGBA, GL_FLOAT, rb); glErr("highlight blocks $k")
                 val fb = rb.asFloatBuffer()
@@ -369,6 +375,7 @@ class GpuDevelop(private val src: (String) -> String) : AutoCloseable {
     }
 
     companion object {
+        private const val MAX_OUT = 4
         val PASSES = listOf("mosaic", "hlblock", "hlrebuild", "hlrim", "ltmlevel0", "down", "ltmcollapse", "ltmgain", "ltmsample",
             "chdir", "chgreen", "median", "atrous", "final")
     }

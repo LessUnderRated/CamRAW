@@ -33,10 +33,12 @@ function tex(w, h, f, data = null) {
 }
 function del(T) { if (T) gl.deleteTexture(T.t); }
 const fb = () => window.FB || (window.FB = gl.createFramebuffer());
+// GpuDevelop.attach: all 4 slots set on every pass
+function attach(outs) { for (let i = 0; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, i < outs.length ? outs[i].t : null, 0); }
 // one pass: common uniforms (as GpuDevelop.draw) + the pass's own; texs [name, T, unit, target?]
 function draw(name, J, outs, u = {}, texs = [], w, h) {
   const p = P[name]; gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, fb());
-  for (let i = 0; i < 2; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, i < outs.length ? outs[i].t : null, 0);
+  attach(outs);
   gl.drawBuffers(outs.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
   const st = gl.checkFramebufferStatus(gl.FRAMEBUFFER); if (st !== gl.FRAMEBUFFER_COMPLETE) throw new Error(name + ' incomplete ' + st);
   gl.viewport(0, 0, w || outs[0].w, h || outs[0].h);
@@ -55,7 +57,7 @@ function draw(name, J, outs, u = {}, texs = [], w, h) {
   gl.drawArrays(gl.TRIANGLES, 0, 3);
   const e = gl.getError(); if (e) throw new Error(name + ' gl error ' + e);
 }
-function readF(T, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0); gl.readBuffer(gl.COLOR_ATTACHMENT0);
+function readF(T, w, h) { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); attach([T]); gl.readBuffer(gl.COLOR_ATTACHMENT0);
   const a = new Float32Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.FLOAT, a); return a; }
 
 // RawDevelop.fillField: push to FILL_LEVELS (3) coarser levels, then pull back with each parent's say at 1/4
@@ -105,29 +107,11 @@ async function run(dir, name) {
   if (plan.hl && plan.fw.length === 0) {
     // GpuDevelop: per-block statistics on the GPU, read back, the fill pyramid (RawDevelop.fillField) here
     const b = [0, 1, 2, 3].map(() => tex(plan.gw, plan.gh, 'RGBA32F'));
-    draw('hlblock', J, b.slice(0, 2), {uBq: {i: [plan.bq]}});   // WebGL2 harness: 2 targets per draw, twice
+    draw('hlblock', J, b, {uBq: {i: [plan.bq]}});
     const fld = new Float32Array(plan.gw * plan.gh * 12); let nb = 0;
-    const rd = T => { gl.bindFramebuffer(gl.FRAMEBUFFER, fb()); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, T.t, 0); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0); gl.readBuffer(gl.COLOR_ATTACHMENT0);
-      const a = new Float32Array(plan.gw * plan.gh * 4); gl.readPixels(0, 0, plan.gw, plan.gh, gl.RGBA, gl.FLOAT, a); return a; };
-    const r0 = rd(b[0]), r1 = rd(b[1]);
-    window.HLMRT = [r0, r1];
-    for (let i = 0; i < plan.gw * plan.gh; i++) for (let c = 0; c < 4; c++) { fld[i * 12 + c] = r0[i * 4 + c]; fld[i * 12 + 4 + c] = r1[i * 4 + c]; }
+    b.forEach((T, k) => { const r = readF(T, plan.gw, plan.gh);
+      for (let i = 0; i < plan.gw * plan.gh; i++) if (k < 3) for (let c = 0; c < 4; c++) fld[i * 12 + k * 4 + c] = r[i * 4 + c]; else nb += r[i * 4 + 1]; });
     b.forEach(del);
-    // outputs 2, 3 need a second draw with them on attachments 0, 1 (layout locations fixed): re-run with all four
-    const b4 = [0, 1, 2, 3].map(() => tex(plan.gw, plan.gh, 'RGBA32F'));
-    { const p = P['hlblock']; gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, fb());
-      for (let i = 0; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, b4[i].t, 0);
-      gl.drawBuffers([0, 1, 2, 3].map(i => gl.COLOR_ATTACHMENT0 + i)); gl.viewport(0, 0, plan.gw, plan.gh);
-      const L = n => gl.getUniformLocation(p, n);
-      gl.uniform4f(L('uBlack'), ...plan.black); gl.uniform4f(L('uScale'), ...plan.scale); gl.uniform4i(L('uPat'), ...plan.pat);
-      gl.uniform2i(L('uSize'), plan.w, plan.h); gl.uniform2i(L('uQ'), plan.w >> 1, plan.h >> 1); gl.uniform2i(L('uGB'), plan.gbw, plan.gbh); gl.uniform1i(L('uBq'), plan.bq);
-      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, J.raw.t); gl.uniform1i(L('uRaw'), 0);
-      gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, J.gains.t); gl.uniform1i(L('uGains'), 1);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      for (let i = 1; i < 4; i++) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, null, 0); gl.drawBuffers([gl.COLOR_ATTACHMENT0]); }
-    const r2 = rd(b4[2]), r3 = rd(b4[3]);
-    for (let i = 0; i < plan.gw * plan.gh; i++) { for (let c = 0; c < 4; c++) fld[i * 12 + 8 + c] = r2[i * 4 + c]; nb += r3[i * 4 + 1]; }
-    b4.forEach(del);
     window.HLNB = nb;
     if (nb > 0) { const [ew, es] = fillField(fld, plan.gw, plan.gh); plan.fw = Array.from(ew); plan.fs = Array.from(es); } else plan.hl = false;
   }

@@ -345,6 +345,9 @@ class Meter(private val ctx: Context, private val log: (String) -> Unit) {
         images.values.forEach { try { it.close() } catch (_: Throwable) {} }; images.clear(); results.clear(); kinds.clear()
     }
 
+    /** Run [job] once the frame being metered (if any) is done with; at once when the meter has ended. */
+    fun afterFrame(job: () -> Unit) { try { worker.execute(job) } catch (_: java.util.concurrent.RejectedExecutionException) { job() } }
+
     fun shutdown() { worker.shutdownNow(); images.values.forEach { try { it.close() } catch (_: Throwable) {} }; images.clear() }
 
     companion object {

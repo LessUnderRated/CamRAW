@@ -435,16 +435,19 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         parallel(qh) { a, b ->
             for (qy in a until b) for (qx in 0 until qw) { val i0 = qy * 2 * w + qx * 2; val q = qy * qw + qx; m[i0 + off(pr)] -= cr[q]; m[i0 + off(pb)] -= cb[q] }
         }
-        // merged burst: real green at every pixel and measured colour differences, where no sample of the quad clipped
+        // merged burst: real green at every pixel and measured colour differences, up to where the highlight
+        // reconstruction starts to act (FADE_FIRST); from there blended over to the reconstructed mosaic, which has
+        // taken over where a sample is near clipping (CLIP_LO) - a hard switch there showed the roll-off as an edge
         inp.rgb?.let { pl ->
-            val scale = scales(inp); val lim = IntArray(4) { (inp.black[it] + CLIP_LO * (inp.white - inp.black[it])).toInt() }
+            val scale = scales(inp)
             val bk = FloatArray(3) { c -> inp.black[pat.indexOf(c)] }; val sc = FloatArray(3) { c -> scale[pat.indexOf(c)] }
             parallel(qh) { a, b ->
                 for (qy in a until b) for (qx in 0 until qw) {
                     val i0 = qy * 2 * w + qx * 2
-                    var clipped = false
-                    for (p in 0 until 4) if ((inp.data[i0 + off(p)].toInt() and 0xFFFF) >= lim[p]) clipped = true
-                    if (clipped) continue
+                    var top = 0f
+                    for (p in 0 until 4) top = max(top, ((inp.data[i0 + off(p)].toInt() and 0xFFFF) - inp.black[p]) * scale[p])
+                    val mw = mergedWeight(top)
+                    if (mw <= 0f) continue
                     val go = (min(gg.bh - 1, qy / 4) * gg.bw + min(gg.bw - 1, qx / 4)) * 3
                     val gR = gg.g[go]; val gG = gg.g[go + 1]; val gB = gg.g[go + 2]
                     var sg = 0f; var sr = 0f; var sb = 0f
@@ -453,10 +456,10 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
                         val gv = min(((pl[1][i].toInt() and 0xFFFF) - bk[1]) * sc[1], 1f) * gG
                         val rv = min(((pl[0][i].toInt() and 0xFFFF) - bk[0]) * sc[0], 1f) * gR
                         val bv = min(((pl[2][i].toInt() and 0xFFFF) - bk[2]) * sc[2], 1f) * gB
-                        m[i] = gv; sg += gv; sr += rv - gv; sb += bv - gv
+                        m[i] += mw * (gv - m[i]); sg += gv; sr += rv - gv; sb += bv - gv
                     }
                     val q = qy * qw + qx
-                    g[q] = 0.25f * sg; cr[q] = 0.25f * sr; cb[q] = 0.25f * sb
+                    g[q] += mw * (0.25f * sg - g[q]); cr[q] += mw * (0.25f * sr - cr[q]); cb[q] += mw * (0.25f * sb - cb[q])
                 }
             }
         }
@@ -952,18 +955,24 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
      */
     fun binned(inp: Input): Input {
         val w = inp.w / 4 * 2; val h = inp.h / 4 * 2; val W = inp.w
+        // four samples -> their mean; where one of them clipped, towards the brightest: a mean of clipped and unclipped
+        // samples looks unclipped, so the highlight reconstruction skipped it and the blown colour showed (magenta rims)
+        fun bin(s: ShortArray, o: Int, dx: Int, dy: Int, lo: Float, hi: Float): Short {
+            val a = s[o].toInt() and 0xFFFF; val b = s[o + dx].toInt() and 0xFFFF; val c = s[o + dy].toInt() and 0xFFFF; val e = s[o + dx + dy].toInt() and 0xFFFF
+            val mean = (a + b + c + e + 2) shr 2; val top = max(max(a, b), max(c, e))
+            if (top <= lo) return mean.toShort()
+            return (mean + (top - mean) * min(1f, (top - lo) / (hi - lo))).toInt().toShort()
+        }
+        val pat = pattern(inp.cfa)
+        val lo = FloatArray(4) { inp.black[it] + CLIP_LO * (inp.white - inp.black[it]) }; val hi = FloatArray(4) { inp.black[it] + CLIP_HI * (inp.white - inp.black[it]) }
         val d = ShortArray(w * h)
         parallel(h) { a, b ->
             for (y in a until b) { val by = (y shr 1) * 4 + (y and 1)
-                for (x in 0 until w) { val bx = (x shr 1) * 4 + (x and 1)
-                    val o = by * W + bx
-                    val s = (inp.data[o].toInt() and 0xFFFF) + (inp.data[o + 2].toInt() and 0xFFFF) + (inp.data[o + 2 * W].toInt() and 0xFFFF) + (inp.data[o + 2 * W + 2].toInt() and 0xFFFF)
-                    d[y * w + x] = ((s + 2) shr 2).toShort() } }
+                for (x in 0 until w) { val p = (y and 1) * 2 + (x and 1)
+                    d[y * w + x] = bin(inp.data, by * W + (x shr 1) * 4 + (x and 1), 2, 2 * W, lo[p], hi[p]) } }
         }
-        val rgb = inp.rgb?.let { pl -> Array(3) { c -> val src = pl[c]; ShortArray(w * h).also { out ->
-            parallel(h) { a, b -> for (y in a until b) for (x in 0 until w) { val o = 2 * y * W + 2 * x
-                val s = (src[o].toInt() and 0xFFFF) + (src[o + 1].toInt() and 0xFFFF) + (src[o + W].toInt() and 0xFFFF) + (src[o + W + 1].toInt() and 0xFFFF)
-                out[y * w + x] = ((s + 2) shr 2).toShort() } } } } }
+        val rgb = inp.rgb?.let { pl -> Array(3) { c -> val p = pat.indexOf(c); ShortArray(w * h).also { out ->
+            parallel(h) { a, b -> for (y in a until b) for (x in 0 until w) out[y * w + x] = bin(pl[c], 2 * y * W + 2 * x, 1, W, lo[p], hi[p]) } } } }
         return Input(w, h, d, inp.cfa, inp.black, inp.white, inp.gains, inp.ccm, inp.shading, inp.mapW, inp.mapH, inp.dngDiv, rgb)
     }
 
@@ -1282,6 +1291,9 @@ class RawDevelop(threads: Int = Runtime.getRuntime().availableProcessors().coerc
         private const val HALF_ONE: Short = 0x3C00
         /** The develop's highlight shoulder start (final.frag applies the same curve to the half-float develop). */
         const val SHOULDER_START = SHOULDER
+        /** Say of a merged burst's measured colours in a quad whose highest sample is at [top] (share of the range): 1 up
+         *  to FADE_FIRST, 0 from CLIP_LO (develop/chgreen.frag has the same). */
+        private fun mergedWeight(top: Float): Float { val t = ((CLIP_LO - top) / (CLIP_LO - FADE_FIRST)).coerceIn(0f, 1f); return t * t * (3f - 2f * t) }
         fun dec(c: Float): Float = if (c <= 0.04045f) c / 12.92f else ((c + 0.055f) / 1.055f).pow(2.4f)
     }
 }

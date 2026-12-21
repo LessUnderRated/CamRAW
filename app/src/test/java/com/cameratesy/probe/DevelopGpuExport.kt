@@ -33,7 +33,7 @@ class DevelopGpuExport {
             val pat = when (cfa) { 1 -> intArrayOf(1, 0, 2, 1); 2 -> intArrayOf(1, 2, 0, 1); 3 -> intArrayOf(2, 1, 1, 0); else -> intArrayOf(0, 1, 1, 2) }
             val over = ShortArray(w * h) { i -> val p = ((i / w and 1) shl 1) or (i % w and 1); (black[p] + ((data[i].toInt() and 0xFFFF) - black[p]) * 4f).coerceIn(0f, white).toInt().toShort() }
             // merged burst stand-in: each colour plane from the nearest sample of that colour (any valid data exercises the path)
-            val planes = Array(3) { c -> ShortArray(w * h) { i -> val x = i % w; val y = i / w
+            fun planesOf(data: ShortArray) = Array(3) { c -> ShortArray(w * h) { i -> val x = i % w; val y = i / w
                 var best = data[i]; var bd = 99
                 for (dy in -1..1) for (dx in -1..1) { val xx = (x + dx).coerceIn(0, w - 1); val yy = (y + dy).coerceIn(0, h - 1)
                     if (pat[((yy and 1) shl 1) or (xx and 1)] == c) { val d = dx * dx + dy * dy; if (d < bd) { bd = d; best = data[yy * w + xx] } } }
@@ -41,10 +41,11 @@ class DevelopGpuExport {
             val cases = listOf(
                 Triple("asshot", base, ev),
                 Triple("over4", RawDevelop.Input(w, h, over, cfa, black, white, gains, ccm), ev - 2f),
-                Triple("merged", RawDevelop.Input(w, h, data, cfa, black, white, gains, ccm, rgb = planes), ev))
+                Triple("merged", RawDevelop.Input(w, h, data, cfa, black, white, gains, ccm, rgb = planesOf(data)), ev),
+                Triple("mergedover", RawDevelop.Input(w, h, over, cfa, black, white, gains, ccm, rgb = planesOf(over)), ev - 2f))
             for ((name, ip, e) in cases) {
                 val s2 = dev.stats(ip)
-                val wp = maxOf(dev.whitePoint(s2, e), if (name == "over4") 3f else 1f)
+                val wp = maxOf(dev.whitePoint(s2, e), if (name.endsWith("over4") || name == "mergedover") 3f else 1f)
                 val plan = dev.plan(ip, e, white = wp, gpuStats = System.getProperty("dev.gpustats") == "1")
                 val out = dev.develop(ip, e, white = wp)
                 File(dir, "raw_$name.u16").outputStream().use { o -> val b = ByteBuffer.allocate(w * h * 2).order(ByteOrder.LITTLE_ENDIAN); for (v in ip.data) b.putShort(v); o.write(b.array()) }

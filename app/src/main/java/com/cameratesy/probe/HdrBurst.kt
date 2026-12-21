@@ -15,7 +15,7 @@ import kotlin.math.roundToInt
  *    during its exposure (HDR+ picks the sharpest of the first frames; frame 0, whose JPEG the editor uses, wins ties)
  *  - each other frame: brightness ratio, alignment ([BurstAlign], gyroscope shift as a candidate), robustness (GPU)
  *  - [finish]: kernel-regression fusion of all of them ([GpuMerge]) into a RawDevelop input with real R, G, B at every
- *    pixel. Without a usable GPU: the earlier CPU merge ([RawMerge]).
+ *    pixel. Without a usable GPU, or when it fails part way: the earlier CPU merge ([RawMerge]).
  */
 class HdrBurst(
     private val ctx: Context,
@@ -44,6 +44,9 @@ class HdrBurst(
     private var gpu: GpuMerge? = null
     private var cpu: RawMerge? = null
     private val datas = arrayOfNulls<ShortArray>(n)
+    /** a copy of every frame outside the Java heap (25 MB each at 12 MP) until the merge is done: if the GPU fails part way,
+     *  the CPU merge starts over from them instead of losing the burst */
+    private val stash = arrayOfNulls<java.nio.ByteBuffer>(n)
     private val greys = arrayOfNulls<BurstAlign.Plane>(n)
     private val ts = LongArray(n); private val exps = LongArray(n); private val isos = IntArray(n)
     /** fusion weight per frame (HDR+: exposure over the reference's) */
@@ -105,6 +108,7 @@ class HdrBurst(
         try {
             if (k !in 0 until n || have[k]) return@onExec
             have[k] = true; ts[k] = tsNs; exps[k] = expNs; isos[k] = iso
+            if (gpu != null) stash[k] = try { NativeMem.alloc(w * h * 2, "burst").also { it.asShortBuffer().put(data) } } catch (_: Throwable) { null }
             pendingActual.remove(tsNs)?.let { applyActual(k, it.first, it.second) }
             gpu?.let { g -> try { g.upload(k, data) } catch (t: Throwable) { log("HDR GPU upload failed: ${t.message}"); gpuFailed() } }
             if (gpu != null && ga == null) greys[k] = al.grey(data, w, h, black, white)
@@ -115,7 +119,33 @@ class HdrBurst(
         } catch (t: Throwable) { log("HDR frame $k failed: ${t.message}") }
     }
 
-    private fun gpuFailed() { try { gpu?.close() } catch (_: Throwable) {}; gpu = null }
+    private fun unstash(k: Int): ShortArray? = datas[k] ?: stash[k]?.let { b -> ShortArray(w * h).also { b.asShortBuffer().get(it) } }
+    private fun dropStash() { for (k in 0 until n) { NativeMem.free(stash[k]); stash[k] = null } }
+
+    /** The GPU is out for this burst. With the reference already chosen, the CPU merge takes over from the start: the frames
+     *  so far again from their copies, the later ones as they come. */
+    private fun gpuFailed() {
+        try { gpu?.close() } catch (_: Throwable) {}
+        gpu = null; gRef = null; refHalf = null; refPyr = null; ggreys.fill(null)
+        if (ref >= 0 && cpu == null) {
+            val rd = unstash(ref) ?: run { log("HDR: no copy of the reference frame left"); return }
+            log("HDR: merging the burst on the CPU instead")
+            startCpu(rd)
+            for (k in 0 until n) if (k != ref && have[k] && done[k]) unstash(k)?.let { cpuAdd(k, it) }
+        }
+    }
+
+    private fun startCpu(rd: ShortArray) {
+        cpu = RawMerge(RawDevelop.Input(w, h, rd, cfa, black, white, floatArrayOf(1f, 1f, 1f, 1f), floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)))
+    }
+
+    private fun cpuAdd(k: Int, data: ShortArray) {
+        // the CPU merge matches a frame's brightness but doesn't know a clipped sample of a much brighter one: HDR+'s long
+        // frames stay out, the short ones (the reference's exposure) are merged
+        val mg = if (bracket) metaGain(k) else null
+        if (mg != null && mg !in 0.4f..2.5f) { log(String.format(Locale.US, "HDR frame %d left out of the CPU merge: x%.2f of the reference's exposure", k, 1f / mg)); return }
+        log("HDR merge (CPU) " + cpu!!.add(data)); gains[k] = 1f
+    }
 
     private fun mid(k: Int) = ts[k] + exps[k] / 2
 
@@ -162,7 +192,7 @@ class HdrBurst(
                 log("HDR $info")
             } catch (t: Throwable) { log("HDR GPU prepare failed: ${t.message}"); gpuFailed() }
         }
-        if (gpu == null) cpu = RawMerge(RawDevelop.Input(w, h, rd, cfa, black, white, floatArrayOf(1f, 1f, 1f, 1f), floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)))
+        if (gpu == null && cpu == null) startCpu(rd)
         for (k in 0 until n) if (k != ref && have[k] && !done[k]) datas[k]?.let { process(k, it) }
         for (k in 0 until n) if (k != ref) datas[k] = null
         datas[ref] = null
@@ -171,9 +201,12 @@ class HdrBurst(
     private fun process(k: Int, data: ShortArray) {
         if (done[k] || k == ref) return
         done[k] = true
-        val c = cpu
-        if (c != null) { log("HDR merge (CPU) " + c.add(data)); gains[k] = 1f; return }
+        if (cpu != null) { cpuAdd(k, data); return }
         val g = gpu ?: return
+        try { gpuProcess(g, k) } catch (t: Throwable) { log("HDR frame $k failed on the GPU: ${t.message}"); gpuFailed() }
+    }
+
+    private fun gpuProcess(g: GpuMerge, k: Int) {
         val tA = System.currentTimeMillis()
         val rg = refGrey!!
         val a = ga
@@ -227,7 +260,7 @@ class HdrBurst(
         val rig = al.rigidify(f)
         rigidShift[k] = floatArrayOf(rig.cx, rig.cy)
         val fl = al.flowTexture(f, rg.w, rg.h)
-        try { g.robustness(k, fl, f.tx, f.ty, gain) } catch (t: Throwable) { log("HDR robustness $k failed: ${t.message}"); gpuFailed(); return }
+        g.robustness(k, fl, f.tx, f.ty, gain)
         gains[k] = gain; clipSkip[k] = gain < 0.95f
         greys[k] = null
         val cs = al.centreShift(f)
@@ -246,7 +279,7 @@ class HdrBurst(
         if (exec.isShutdown) { out.complete(null); return out }
         onExec {
             try { out.complete(merge(meta)) } catch (t: Throwable) { log("HDR merge failed: ${t.message}"); out.complete(null) }
-            finally { try { gpu?.close() } catch (_: Throwable) {}; gpu = null }
+            finally { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; dropStash() }
         }
         return out
     }
@@ -256,12 +289,19 @@ class HdrBurst(
         if (ref < 0) return null
         for (k in 0 until n) if (k != ref && have[k] && !done[k]) datas[k]?.let { process(k, it) }
         val used = (0 until n).count { have[it] }
-        cpu?.let { c ->
-            val r = c.result(); c.close()
-            log(String.format(Locale.US, "HDR merged %d frames on the CPU · %.2f frames per pixel · %d ms", c.frames, c.meanFrames(), System.currentTimeMillis() - t0))
-            return RawDevelop.Input(w, h, r.data, cfa, r.black, r.white, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, r.dngDiv)
-        }
+        cpu?.let { return cpuResult(it, meta) }
         val g = gpu ?: return null
+        return try { gpuMerge(g, meta, used) }
+        catch (t: Throwable) { log("HDR GPU fusion failed: $t"); gpuFailed(); cpu?.let { cpuResult(it, meta) } }
+    }
+
+    private fun cpuResult(c: RawMerge, meta: RawDevelop.Input): RawDevelop.Input {
+        val r = c.result(); c.close(); cpu = null
+        log(String.format(Locale.US, "HDR merged %d frames on the CPU · %.2f frames per pixel · %d ms", c.frames, c.meanFrames(), System.currentTimeMillis() - t0))
+        return RawDevelop.Input(w, h, r.data, cfa, r.black, r.white, meta.gains, meta.ccm, meta.shading, meta.mapW, meta.mapH, r.dngDiv)
+    }
+
+    private fun gpuMerge(g: GpuMerge, meta: RawDevelop.Input, used: Int): RawDevelop.Input {
         val tF = System.currentTimeMillis()
         val gl = FloatArray(n) { if (it == ref) 1f else if (done[it] && gains[it] > 0f) gains[it] else 0f }
         for (k in outliers(gl)) gl[k] = 0f
@@ -352,7 +392,7 @@ class HdrBurst(
     }
 
     override fun close() {
-        onExec { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null }
+        onExec { try { gpu?.close() } catch (_: Throwable) {}; gpu = null; cpu?.close(); cpu = null; dropStash() }
         exec.shutdown(); pool.shutdown()
     }
 

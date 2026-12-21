@@ -124,16 +124,21 @@ class CameraActivity : Activity() {
     private var camSurface: Surface? = null
     private var liveSurface: Surface? = null
     private var liveOk = false   // separate backdrop stream no longer used: LiveRenderer composes the whole screen
-    private var device: CameraDevice? = null
-    private var session: CameraCaptureSession? = null
-    private var jpegReader: ImageReader? = null
+    @Volatile private var device: CameraDevice? = null
+    @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var jpegReader: ImageReader? = null
+    /** Counts opens and closes: a camera that finishes opening after it was closed again (app left, lens switched) is
+     *  closed at once instead of starting a session on readers that are gone. Guards [device] with [camLock]. */
+    private var camGen = 0
+    private val camLock = Any()
+    @Volatile private var resumed = false
     // ---- multi-frame (HDR+-style) capture: a burst of identical under-exposed YUV frames, aligned + merged (BurstMerge)
-    private var yuvReader: ImageReader? = null
+    @Volatile private var yuvReader: ImageReader? = null
     private var mode = MODE_HDR                // user setting (pill): HDR burst / single JPEG / RAW / METER / HDR+ bracket
     private val burstOn get() = hdrLike
     private val hdrLike get() = mode == MODE_HDR || mode == MODE_HDRP
     // ---- RAW mode: RAW_SENSOR + the phone's JPEG of the same frame -> RawDevelop (linear) -> absolute Fuji LUTs in the editor
-    private var rawReader: ImageReader? = null
+    @Volatile private var rawReader: ImageReader? = null
     // Ultra-wide in the RAW modes. A logical RAW stream pins the logical camera to its main sensor (AOSP multi-camera:
     // it "must not switch to physical sub-cameras with different sensor sizes"), and a physical RAW stream did not move
     // the preview to the ultra-wide on this phone either. What RAW apps do instead (Open Camera on Samsung): switch to
@@ -157,18 +162,19 @@ class CameraActivity : Activity() {
     private var physTeleId: String? = null               // the tele as a physical sub-camera advertising RAW
     private var physTeleChars: CameraCharacteristics? = null
     private var physTeleNative = 3f
-    private var physRawReader: ImageReader? = null
+    @Volatile private var physRawReader: ImageReader? = null
     @Volatile private var physRawBroken = false          // the HAL refused / never delivered it: optical tele without RAW
     @Volatile private var rawPhys: String? = null        // the running session's RAW is that physical stream
     @Volatile private var previewPhys: String? = null    // ... and the viewfinder too (Samsung keeps the main lens active)
     private var previewCropLogged = false
     private val UW_BELOW = 0.95f
-    private var switching = false                        // a camera hand-over is running (LiveRenderer.beginSwitch)
+    @Volatile private var switching = false                        // a camera hand-over is running (LiveRenderer.beginSwitch)
+    private var closing = false                          // ... and the running camera / session is about to be closed for it
     private var afterCover: (() -> Unit)? = null         // e.g. the zoom-out that continues on the new camera
     private var rawSession = false
     private val rawRefused = mutableSetOf<String>()       // cameras whose RAW session was refused
     private var burstSession = false           // the running session has the YUV output
-    private var burstBusy = false
+    @Volatile private var burstBusy = false
     private var lastExp = 0L; private var lastIso = 0; private var lastFocusDist: Float? = null
     /** the tele viewfinder's own exposure (physical stream), 0 when the viewfinder is not a physical stream */
     private var lastPhysExp = 0L; private var lastPhysIso = 0
@@ -470,11 +476,7 @@ class CameraActivity : Activity() {
             toast(listOf("Single shot", "RAW · one frame, Fuji film curves on the linear sensor data", "HDR · RAW burst merged, then developed",
                 "HDR+ · short frames for the highlights, long frames for the shadows, merged: the whole range, re-exposable",
                 "METER · RAW with the live light meter on")[mode])
-            configureFor(zoom)       // a RAW mode below 1x may need the ultra-wide camera (or a session without RAW)
-            // 1x <-> a RAW mode on the same camera: the session must change too (RAW output or not). configureFor only
-            // restarts it when the camera or lens changes, so at 1.00 the shutter still took a 1x JPEG in HDR+
-            if (sessionRaw != null && sessionRaw != rawModeOn() && targetFor(zoom).id == camId && !switching)
-                holdFrame(1) { camH.post { if (device != null) startSession() } }
+            configureFor(zoom)       // another camera, or a session with / without RAW
         }.apply { setOnLongClickListener { startActivity(Intent(this@CameraActivity, ProbeActivity::class.java)); true } }
         hdrBtn = probe
         row.addView(meterBtnV, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { setMargins((36 * dp).toInt(), 0, (28 * dp).toInt(), 0) })
@@ -786,6 +788,7 @@ class CameraActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (!started) return
+        resumed = true
         gyro.start()
         // back from the editor: follow a lens picked there
         getSharedPreferences("camraw", MODE_PRIVATE).getString("lens", null)?.let { id ->
@@ -796,7 +799,7 @@ class CameraActivity : Activity() {
         else if (camSurface != null && device == null) openCamera()
     }
 
-    override fun onPause() { if (!started) { super.onPause(); return }; gyro.stop(); ui.removeCallbacks(steadyTick); steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f); closeCamera(); super.onPause() }
+    override fun onPause() { if (!started) { super.onPause(); return }; resumed = false; gyro.stop(); ui.removeCallbacks(steadyTick); steadyWait = false; shakeGlow.update(false, 0f, 0f, 0f); closeCamera(); super.onPause() }
 
     override fun onRequestPermissionsResult(rc: Int, p: Array<out String>, g: IntArray) {
         if (g.firstOrNull() == PackageManager.PERMISSION_GRANTED) { if (camSurface != null) openCamera() }
@@ -805,7 +808,8 @@ class CameraActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun openCamera() {
-        if (device != null || camSurface == null || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        // not while the app is in the background (the viewfinder's surface can arrive late): onResume opens it
+        if (!resumed || device != null || camSurface == null || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
         val jpegSize = map.getOutputSizes(ImageFormat.JPEG).filter { it.width * 3 == it.height * 4 }
             .maxByOrNull { it.width.toLong() * it.height } ?: Size(4000, 3000)
@@ -820,23 +824,38 @@ class CameraActivity : Activity() {
         physRawReader = if (camId == logicalId) physTeleChars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW_SENSOR)
             ?.maxByOrNull { it.width.toLong() * it.height }?.let { ImageReader.newInstance(it.width, it.height, ImageFormat.RAW_SENSOR, 4) } else null
         manualSensor = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR) == true
-        mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
-            override fun onOpened(d: CameraDevice) { device = d; startSession() }
-            override fun onDisconnected(d: CameraDevice) { d.close(); device = null }
-            override fun onError(d: CameraDevice, e: Int) { d.close(); device = null; toast("Camera error $e") }
-        })
+        val gen = synchronized(camLock) { ++camGen }
+        try {
+            mgr.openCamera(camId, exec, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    val current = synchronized(camLock) { if (gen == camGen) { device = d; true } else false }
+                    if (current) startSession() else { AppLog.log(this@CameraActivity, "Camera ${d.id} opened after it was closed again: released"); d.close() }
+                }
+                private fun gone(d: CameraDevice) { d.close(); synchronized(camLock) { if (device === d) { device = null; session = null } } }
+                override fun onDisconnected(d: CameraDevice) = gone(d)
+                override fun onError(d: CameraDevice, e: Int) { gone(d); toast("Camera error $e") }
+            })
+        } catch (t: Throwable) { AppLog.log(this, "Camera $camId did not open: $t"); toast("Camera unavailable: ${t.message}") }
     }
 
+    /** Camera thread. The camera can be closed from the UI at any moment here (app left): that ends it quietly. */
     private fun startSession() {
         val d = device ?: return
-        val surf = camSurface ?: return
+        try { startSessionOn(d) } catch (t: Throwable) {
+            AppLog.log(this, "Session not started: $t")
+            if (device === d) toast("Camera session: ${t.message}")
+        }
+    }
+
+    private fun startSessionOn(d: CameraDevice) {
+        val surf = camSurface ?: return; val jr = jpegReader ?: return
         try { session?.close() } catch (_: Throwable) {}
         session = null
         val lb = if (liveOk) liveBackdrop.surfaceTexture?.let { lt ->
             lt.setDefaultBufferSize(backdropSize.width, backdropSize.height)
             liveSurface ?: Surface(lt).also { liveSurface = it }
         } else null
-        var base = listOf(OutputConfiguration(surf), OutputConfiguration(jpegReader!!.surface))
+        var base = listOf(OutputConfiguration(surf), OutputConfiguration(jr.surface))
         burstSession = false; rawSession = false
         val yr = yuvReader; val rr = rawReader
         val rawMode = (mode == MODE_RAW || hdrLike || mode == MODE_METER) && camId !in rawRefused
@@ -874,8 +893,9 @@ class CameraActivity : Activity() {
             if (ok) { base = yb; burstSession = true } else toast("HDR burst not supported here — single shot")
         }
         val cb = object : CameraCaptureSession.StateCallback() {
-            override fun onConfigured(s: CameraCaptureSession) { session = s; repeat() }
+            override fun onConfigured(s: CameraCaptureSession) { if (device !== d) { try { s.close() } catch (_: Throwable) {}; return }; session = s; repeat() }
             override fun onConfigureFailed(s: CameraCaptureSession) {
+                if (device !== d) return
                 if (rawPhys != null) { AppLog.log(this@CameraActivity, "Tele physical RAW session refused: optical tele without RAW"); physRawBroken = true; camH.post { startSession() }; return }
                 if (lb != null) { liveOk = false; ui.post { liveBackdrop.visibility = View.GONE }; camH.post { startSession() }; return }
                 // some phones list RAW but refuse it next to the viewfinder + JPEG: carry on without RAW on this camera
@@ -1152,7 +1172,7 @@ class CameraActivity : Activity() {
     private fun animateZoomTo(target: Float) {
         zoomAnim?.cancel()
         val tTo = targetFor(target)
-        if (tTo.id != camId && rawModeOn()) {
+        if (tTo.id != camId && rawModeOn() && !burstBusy && !steadyWait) {        // (busy: the picture zooms now, the lens follows after the shot)
             ui.removeCallbacks(reconfigure)
             if (tTo.native < curNative) {
                 // zoom out: the wider camera opens at the current view (it can crop in to it), then zooms out live
@@ -1160,7 +1180,7 @@ class CameraActivity : Activity() {
                 switchCamera(tTo)
             } else {
                 // zoom in: the current camera zooms in (digital) to the target view, then the longer lens takes over there
-                glideZoom(target) { ui.removeCallbacks(reconfigure); if (targetFor(zoom).id != camId) switchCamera(targetFor(zoom)) }
+                glideZoom(target) { configureFor(zoom) }
             }
             return
         }
@@ -1202,9 +1222,14 @@ class CameraActivity : Activity() {
 
     private val reconfigure = Runnable { configureFor(zoom) }
     private fun configureFor(z: Float) {
+        ui.removeCallbacks(reconfigure)
+        // a shot is being taken: closing its session or camera now would lose it. Switch when it is in.
+        if (burstBusy || steadyWait) { ui.postDelayed(reconfigure, 250); return }
         val t = targetFor(z)
         if (t.id != camId) switchCamera(t)
-        else if (camId == logicalId && sessionKind(z) != confKind && !switching) holdFrame(1) { camH.post { if (device != null) startSession() } }
+        // another lens group on the same camera, or 1x <-> a RAW mode (RAW output or not): a new session
+        else if (!switching && ((camId == logicalId && sessionKind(z) != confKind) || (sessionRaw != null && sessionRaw != rawModeOn())))
+            holdFrame(1) { camH.post { if (device != null) startSession() } }
     }
 
     /**
@@ -1218,7 +1243,8 @@ class CameraActivity : Activity() {
         if (l == null) { action(); return }
         switching = true
         ui.removeCallbacks(releaseCover); ui.postDelayed(releaseCover, 6000)        // never stuck
-        l.beginSwitch(kind) { preMs -> ui.postDelayed({ l.cameraClosing(); action() }, preMs) }
+        closing = true
+        l.beginSwitch(kind) { preMs -> ui.postDelayed({ closing = false; l.cameraClosing(); action() }, preMs) }
     }
 
     /** Close the open camera and open [t] (the zoom stays as it is: the new camera shows the same view). */
@@ -1333,10 +1359,13 @@ class CameraActivity : Activity() {
     }
 
     private fun takePicture() {
+        // the session is about to be closed for another lens or mode: a shot started now would be cut off
+        if (closing) { toast("Switching — one moment"); return }
+        if (burstBusy) return
         // the session isn't the one this mode needs yet (just switched): never shoot a 1x JPEG in a RAW mode instead
         if (sessionRaw != null && sessionRaw != rawModeOn()) {
             toast("Switching to ${MODE_NAMES[mode]} — one moment")
-            if (!switching) camH.post { if (device != null) startSession() }
+            configureFor(zoom)
             return
         }
         Shared.meterShot = null; Shared.devShot = null
@@ -1347,18 +1376,29 @@ class CameraActivity : Activity() {
         val eq = baseEq * zoom
         val focus = focusNorm.copyOf()
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
+        burstBusy = true                                       // no lens / mode switch until the JPEG is here
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun end(note: String?) { if (done.compareAndSet(false, true)) { burstBusy = false; if (note != null) { AppLog.log(this, "SINGLE capture: $note"); toast(note) } } }
         r.setOnImageAvailableListener({ rd ->
-            rd.acquireNextImage()?.use { img ->
-                val b = img.planes[0].buffer; val bytes = ByteArray(b.remaining()).also { b.get(it) }
-                val f = File(cacheDir, "capture.jpg").apply { writeBytes(bytes) }
-                ui.post { openEditor(Uri.fromFile(f), eq, focus, true) }
-            }
+            try {
+                rd.acquireNextImage()?.use { img ->
+                    val b = img.planes[0].buffer; val bytes = ByteArray(b.remaining()).also { b.get(it) }
+                    val f = File(cacheDir, "capture.jpg").apply { writeBytes(bytes) }
+                    ui.post { openEditor(Uri.fromFile(f), eq, focus, true) }
+                    end(null)
+                }
+            } catch (t: Throwable) { end("Capture failed: ${t.message}") }
         }, camH)
-        s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-            addTarget(r.surface); common()
-            set(CaptureRequest.JPEG_QUALITY, 97.toByte())
-            set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
-        }.build(), null, camH)
+        try {
+            s.capture(d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(r.surface); common()
+                set(CaptureRequest.JPEG_QUALITY, 97.toByte())
+                set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
+            }.build(), object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) = end("Capture failed (reason ${failure.reason})")
+            }, camH)
+            camH.postDelayed({ end("Capture timed out") }, 5000)
+        } catch (t: Throwable) { end("Capture failed: ${t.message}") }
     }
 
     /**
@@ -1369,6 +1409,7 @@ class CameraActivity : Activity() {
     private fun takeBurst() {
         val d = device ?: return; val s = session ?: return; val r = yuvReader ?: return
         if (burstBusy) return; burstBusy = true
+        val hdrPlus = mode == MODE_HDRP                         // the mode may be changed while the shot is processed
         val eq = baseEq * zoom; val focus = focusNorm.copyOf()
         Shared.lensId = lens?.id ?: "planar50"; Shared.params = params.copy(view = 0)
         val exp0 = lastExp; val iso0 = lastIso
@@ -1418,7 +1459,7 @@ class CameraActivity : Activity() {
                 // all frames are in: show the first one in the editor now, swap the merge in when it is done
                 try {
                     val q = quickLook(keep[0], gain)
-                    ui.post { openEditor(Uri.fromFile(q), eq, focus, true, pending = true) }
+                    ui.post { openEditor(Uri.fromFile(q), eq, focus, true, pending = true, hdrPlus = hdrPlus) }
                 } catch (t: Throwable) { CrashLog.record(this, t, "quick look failed") }
                 try {
                     val bm = BurstMerge(); val res = bm.merge(keep, gain, keepShort, shortRatio); bm.close()
@@ -1684,6 +1725,7 @@ class CameraActivity : Activity() {
         /** The RAW frame's own metadata: for the physical stream, that sub-camera's part of the result. */
         fun meta(res: TotalCaptureResult): CaptureResult = phys?.let { res.physicalCameraResults[it] } ?: res
         if (burstBusy) return; burstBusy = true
+        val hdrPlus = hdr && mode == MODE_HDRP               // the mode may be changed while the shot is processed
         // the meter's reading for this shot (DNG tags, RAW develop exposure); its RAW frames stop while the capture runs
         val shotMeter = if (meter.enabled) meter.shot() else null
         val meterDrives = driveExposure() != null
@@ -1715,7 +1757,7 @@ class CameraActivity : Activity() {
         var earlyPend: java.util.concurrent.CompletableFuture<Shared.Pending?>? = null
         // HDR, fast path: the whole burst goes in one request with the auto-exposed frame (no gap while that frame is
         // read and checked), at the preview's exposure split by motion metering; merged on the GPU (HdrBurst)
-        val plan = if (hdr && manualSensor) (if (mode == MODE_HDRP) planBracket(phys, rch, rr.width, rr.height) else planBurst(phys, rch, rr.width, rr.height)) else null
+        val plan = if (hdr && manualSensor) (if (hdrPlus) planBracket(phys, rch, rr.width, rr.height) else planBurst(phys, rch, rr.width, rr.height)) else null
         var hb: HdrBurst? = null; var hbGot = 0; var hbMeta: RawDevelop.Input? = null; var hbRes: TotalCaptureResult? = null
         var imgIdx = 0; var aeTs = 0L
         val hbDone = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -1724,7 +1766,7 @@ class CameraActivity : Activity() {
             if (earlyPend != null) return
             val pend = java.util.concurrent.CompletableFuture<Shared.Pending?>(); Shared.pending = pend; earlyPend = pend
             val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
-            ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
+            ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true, hdrPlus = hdrPlus) }
         }
         fun stopReaders() {
             camH.removeCallbacks(watchdog); jr.setOnImageAvailableListener(null, null); rr.setOnImageAvailableListener(null, null); rawImg?.close(); rawImg = null
@@ -1739,7 +1781,7 @@ class CameraActivity : Activity() {
             hb?.close()
             val jb = jpeg ?: run { ui.post { burstBusy = false }; toast("Capture failed"); return }
             val f = File(cacheDir, "capture.jpg"); f.writeBytes(jb)
-            ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true) }
+            ui.post { burstBusy = false; openEditor(Uri.fromFile(f), eq, focus, true, hdrPlus = hdrPlus) }
         }
         /**
          * Develop [inp] (shot [u] times under auto-exposure, capture result [rres]): open the editor on the phone's JPEG,
@@ -1753,7 +1795,7 @@ class CameraActivity : Activity() {
             val pend = early ?: java.util.concurrent.CompletableFuture<Shared.Pending?>().also { Shared.pending = it }
             if (early == null) {
                 val fj = File(cacheDir, "capture.jpg").apply { writeBytes(jb) }
-                ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true) }
+                ui.post { openEditor(Uri.fromFile(fj), eq, focus, true, pending = true, hdrPlus = hdrPlus) }
             }
             /**
              * EV this frame's data is exposed at: its own result's N, t, S; a fast HDR merge is scaled to whichever frame it
@@ -2101,6 +2143,15 @@ class CameraActivity : Activity() {
                     }
                     override fun onCaptureFailed(cs: CameraCaptureSession, rq: CaptureRequest, failure: android.hardware.camera2.CaptureFailure) {
                         if (rq === ae && !done.get()) { AppLog.log(this@CameraActivity, "HDR: auto-exposed frame failed (reason ${failure.reason})"); openJpeg() }
+                        else if (rq !== ae && !failure.wasImageCaptured()) lost("reason ${failure.reason}")
+                    }
+                    override fun onCaptureBufferLost(cs: CameraCaptureSession, rq: CaptureRequest, target: Surface, frameNumber: Long) {
+                        if (rq !== ae && target === rr.surface) lost("buffer lost")
+                    }
+                    /** A frame that will never come: counted as in, or the burst waits for the timeout (up to ~14 s). */
+                    private fun lost(why: String) {
+                        if (done.get() || hbDone.get()) return
+                        AppLog.log(this@CameraActivity, "HDR: a burst frame was lost ($why) - merging the others"); hbGot++; hbFinish()
                     }
                 }, camH)
             } catch (t: Throwable) {
@@ -2361,17 +2412,26 @@ class CameraActivity : Activity() {
         }
     }
 
-    private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false) {
+    private fun openEditor(uri: Uri, eq: Float, focus: FloatArray?, withSettings: Boolean, pending: Boolean = false, hdrPlus: Boolean = false) {
         if (!pending) Shared.pending = null
         startActivity(Intent(this, EditorActivity::class.java).setData(uri).putExtra("phoneEq", eq).putExtra("withSettings", withSettings)
-            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true); if (mode == MODE_HDRP) putExtra("hdrPlus", true) }
+            .apply { if (focus != null) putExtra("focus", focus); if (pending) putExtra("pending", true); if (hdrPlus) putExtra("hdrPlus", true) }
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
     }
 
     private fun closeCamera() {
-        try { session?.close() } catch (_: Throwable) {}
+        val (d, s) = synchronized(camLock) { camGen++; val p = device to session; device = null; session = null; p }
+        try { s?.close() } catch (_: Throwable) {}
         meter.reset(); meterStreaming = false; meterSince = 0L
-        session = null; device?.close(); device = null; jpegReader?.close(); jpegReader = null; rawReader?.close(); rawReader = null; physRawReader?.close(); physRawReader = null
+        try { d?.close() } catch (_: Throwable) {}
+        // closing a reader frees its images' memory at once, also while someone reads them (a native crash): their users
+        // are the camera thread (frames copied as they arrive) and the meter's worker, so it goes behind both
+        val readers = listOfNotNull(jpegReader, rawReader, physRawReader, yuvReader)
+        jpegReader = null; rawReader = null; physRawReader = null; yuvReader = null
+        if (readers.isNotEmpty()) {
+            val close = { meter.afterFrame { readers.forEach { try { it.close() } catch (_: Throwable) {} } } }
+            if (!camH.post(close)) close()
+        }
         liveSurface?.release(); liveSurface = null
     }
 

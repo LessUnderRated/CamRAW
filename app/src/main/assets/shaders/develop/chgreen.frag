@@ -44,9 +44,14 @@ void main() {
         if (p == 0) gp.x = v; else if (p == 1) gp.y = v; else if (p == 2) gp.z = v; else gp.w = v;
     }
     if (uMerged == 1) {
-        bool clipped = false;
-        for (int p = 0; p < 4; ++p) { ivec2 px = 2 * q + siteOf(p); float lim = floor(comp(uBlack, p) + CLIP_LO / comp(uScale, p)); if (rawAt(px) >= lim) clipped = true; }
-        if (!clipped) {
+        // the measured colours up to where the highlight reconstruction starts to act, then blended over to the
+        // reconstructed mosaic (RawDevelop.mergedWeight)
+        float top = 0.0;
+        for (int p = 0; p < 4; ++p) top = max(top, share(2 * q + siteOf(p)));
+        float mt = clamp((CLIP_LO - top) / (CLIP_LO - FADE_FIRST), 0.0, 1.0);
+        float mw = mt * mt * (3.0 - 2.0 * mt);
+        if (mw > 0.0) {
+            vec4 gm = vec4(0.0);
             vec3 gq = gainsAtBlock(q >> 2);
             int iR = pOfColour(0), iG = pOfColour(1), iB = pOfColour(2);
             float sg = 0.0, sr = 0.0, sb = 0.0;
@@ -55,10 +60,10 @@ void main() {
                 float gv = min((float(texelFetch(uRgb, ivec3(px, 1), 0).r) - comp(uBlack, iG)) * comp(uScale, iG), 1.0) * gq.g;
                 float rv = min((float(texelFetch(uRgb, ivec3(px, 0), 0).r) - comp(uBlack, iR)) * comp(uScale, iR), 1.0) * gq.r;
                 float bv = min((float(texelFetch(uRgb, ivec3(px, 2), 0).r) - comp(uBlack, iB)) * comp(uScale, iB), 1.0) * gq.b;
-                if (p == 0) gp.x = gv; else if (p == 1) gp.y = gv; else if (p == 2) gp.z = gv; else gp.w = gv;
+                if (p == 0) gm.x = gv; else if (p == 1) gm.y = gv; else if (p == 2) gm.z = gv; else gm.w = gv;
                 sg += gv; sr += rv - gv; sb += bv - gv;
             }
-            g = 0.25 * sg; cr = 0.25 * sr; cb = 0.25 * sb;
+            gp = mix(gp, gm, mw); g = mix(g, 0.25 * sg, mw); cr = mix(cr, 0.25 * sr, mw); cb = mix(cb, 0.25 * sb, mw);
         }
     }
     cr /= max(comp(gp, pr), 0.0) + uCe; cb /= max(comp(gp, pb), 0.0) + uCe;
